@@ -183,7 +183,10 @@ state machine + commit durability). Supporting modules: `store.rs` (MVCC row
 versions + visibility, plus the vector-index registry), `wal.rs` (engine-owned WAL
 op encoding), `db.rs` (shared `Database` + cross-handle registry + WAL replay),
 `group_commit.rs` (coalesces concurrent commits into one durable append — the W1
-lever), `catalog.rs`, `value.rs`, `vector.rs` (Phase 5: the HNSW access method).
+lever), `catalog.rs`, `value.rs`, `vector.rs` (Phase 5: the HNSW access method),
+`btree.rs` (#134: secondary B-tree indexes — composite/expression/partial/unique,
+PK/UNIQUE backing, the single-table index planner; derived from the rows like
+HNSW, never a visibility authority — see `pages/specs/02-engine-core.html#btree-indexes`).
 
 - **MVCC / snapshot isolation.** Every row version is stamped `create_lsn` /
   `delete_lsn`; readers capture a snapshot LSN and filter by visibility
@@ -296,7 +299,9 @@ These are deliberate, not omissions — don't "fix" them without checking the ro
   under `pages/docs/`.
 - Storage-trait changes must keep all C1–C8 conformance tests green (and the
   Phase-4 branching battery, `crates/storage/tests/branching.rs`) and bump
-  `STORAGE_TRAIT_VERSION` per the trait's versioning policy (currently `3`).
+  `STORAGE_TRAIT_VERSION` per the trait's versioning policy (currently `4` — v4 is
+  #139 physical erasure: `purge_history` / `scan_for_bytes` / retention marks, gated
+  by conformance C9 and the purge crash sweep in `crates/storage/tests/crash_safety.rs`).
 - Engine-behaviour or ABI changes: update `engine.h`, the Rust FFI tests
   (`crates/engine/tests/ffi.rs`), and re-run `bun test` against a fresh release build.
 

@@ -119,7 +119,7 @@ twilldb branch delete file://./app.db 2               # (or discard the preview)
 <h2>Generate TypeScript types</h2>
 <p><code>gen types</code> reflects the live schema and emits a TypeScript interface per table for the <a href="connect-bun.html"><code>@twilldb/bun</code></a> client, so your <code>db.query&lt;Row&gt;()</code> calls stay statically typed against the real schema:</p>
 <pre data-lang="bash"><code>twilldb gen types file://./app.db --out src/db-types.ts</code></pre>
-<p>Storage classes map to TS as you'd expect: <code>integer</code>/<code>real</code> → <code>number</code>, <code>text</code> and <code>numeric(p,s)</code> → <code>string</code> (an exact decimal is never narrowed to a float), <code>blob</code> → <code>Uint8Array</code>, and a <code>vector(N)</code> column → <code>number[]</code>. A nullable column is widened with <code>| null</code>. Without <code>--out</code> the types print to stdout.</p>
+<p>Storage classes map to TS as you'd expect: <code>integer</code>/<code>real</code> → <code>number</code>, <code>text</code> and <code>numeric(p,s)</code> → <code>string</code> (an exact decimal is never narrowed to a float), <code>date</code>/<code>time</code>/<code>timestamp</code>/<code>timestamptz</code>/<code>interval</code> → <code>string</code> (the embedded client returns PostgreSQL text), <code>blob</code> → <code>Uint8Array</code>, and a <code>vector(N)</code> column → <code>number[]</code>. A nullable column is widened with <code>| null</code>. Without <code>--out</code> the types print to stdout.</p>
 </section>
 
 <section>
@@ -156,6 +156,16 @@ twilldb serve file://./app.db --listen 127.0.0.1:5433</code></pre>
 twilldb schema dump file:///srv/app.db --read-only &gt; schema.sql
 twilldb shell 'gs://acme-prod/app?mode=ro'</code></pre>
 <p>Writes through a read-only open are rejected with a clear <code>read-only connection</code> error, and the write commands (<code>migrate</code>, <code>seed</code>, <code>db reset</code>, <code>branch</code>, <code>serve</code>) refuse the flag up front. The snapshot is fixed at open time — each CLI invocation is a fresh open, so it always reflects the latest commit. See <a href="read-only.html">Read-only snapshots</a> for the consistency model and the cold-read cost on object storage.</p>
+</section>
+
+<section id="erasure">
+<h2>Erase old history (GDPR retention)</h2>
+<p>A <code>DELETE</code> keeps the old row in durable history until a purge passes it. <code>db purge</code> rewrites history so deleted and overwritten values are stored nowhere; <code>db verify-erased</code> proves it (and exits non-zero if not). Both are embedded-only — run them against a stopped database, or run the purge inside the serving process via the lifecycle controller.</p>
+<pre data-lang="bash"><code>twilldb db purge file://./app.db --retention 30d          # schedule daily
+twilldb db purge file://./app.db --all-history            # erase now
+twilldb db purge file://./app.db --all-history --drop-expired-branches
+twilldb db verify-erased file://./app.db --text 'alice@example.com'</code></pre>
+<p>A branch forked before the purge horizon would read erased history, so the purge refuses while one exists unless <code>--drop-expired-branches</code> is given. See <a href="erasure.html">Erasure &amp; data retention</a> for the guarantee and its time bound.</p>
 </section>
 
 <section id="live">

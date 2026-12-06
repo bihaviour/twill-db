@@ -49,6 +49,7 @@ window.SECTION = {
       { file: "read-only.html",     title: "Read-only snapshots" },
       { file: "scale-to-zero.html", title: "Scale-to-zero & lifecycle" },
       { file: "hot-row.html",       title: "Hot-row contention" },
+      { file: "erasure.html",       title: "Erasure & data retention" },
     ]},
     { label: "Compose", items: [
       { file: "auth.html",     id: "AUTH", title: "Auth (better-auth)" },

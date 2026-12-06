@@ -74,6 +74,14 @@ pub enum WalOp {
         table: String,
         policy: Policy,
     },
+    /// `CREATE [UNIQUE] INDEX … [USING btree]` (#134): an additive catalog fact
+    /// carrying the original statement text, re-parsed on replay (like a view);
+    /// the index entries are rebuilt from the rows. Dropped by [`WalOp::DropIndex`].
+    CreateBtreeIndex {
+        name: String,
+        table: String,
+        sql: String,
+    },
     /// `DROP POLICY <name> ON <table>` (Phase 7 RLS).
     DropPolicy {
         table: String,
@@ -115,6 +123,9 @@ const OP_DROP_VIEW: u8 = 13;
 const OP_CREATE_POLICY: u8 = 14;
 const OP_DROP_POLICY: u8 = 15;
 const OP_SET_RLS: u8 = 16;
+/// #134 B-tree index definition. Tags 17–31 are left free for other additive
+/// catalog facts landing in parallel (e.g. FK enforcement, #133).
+const OP_CREATE_BTREE_INDEX: u8 = 32;
 // #133 foreign-key ops. Deliberately numbered away from the dense 1..=16 run so
 // op tags added concurrently by other work cannot collide with them silently.
 const OP_ADD_FOREIGN_KEY: u8 = 40;
@@ -329,6 +340,12 @@ impl WalOp {
                 put_str(&mut b, table);
                 b.push(*enabled as u8);
             }
+            WalOp::CreateBtreeIndex { name, table, sql } => {
+                b.push(OP_CREATE_BTREE_INDEX);
+                put_str(&mut b, name);
+                put_str(&mut b, table);
+                put_str(&mut b, sql);
+            }
             WalOp::Commit => b.push(OP_COMMIT),
         }
         WalRecord::new(b)
@@ -362,6 +379,11 @@ impl WalOp {
 /// within the cyclomatic-complexity gate. Errors on an unknown tag.
 fn decode_catalog_op(tag: u8, c: &mut Cursor) -> Result<WalOp> {
     Ok(match tag {
+        OP_CREATE_BTREE_INDEX => WalOp::CreateBtreeIndex {
+            name: c.str()?,
+            table: c.str()?,
+            sql: c.str()?,
+        },
         OP_ALTER_DROP => WalOp::AlterDropColumn {
             table: c.str()?,
             column: c.str()?,
@@ -649,6 +671,8 @@ fn put_coltype(b: &mut Vec<u8>, ty: ColumnType) {
             put_u32(b, p as u32);
             put_u32(b, s as u32);
         }
+        // Tag 6 (+ kind byte) is new with #137; older logs never contain it.
+        ColumnType::Temporal(k) => b.push(k.tag()),
         _ => {}
     }
 }
@@ -684,6 +708,22 @@ fn put_value(b: &mut Vec<u8>, v: &Value) {
         Value::Numeric(d) => {
             b.push(6);
             put_str(b, &d.to_string());
+        }
+        // Native date/time (#137): value tag 7, a kind byte, then the binary
+        // payload (UTC for timestamptz). Older logs never contain tag 7.
+        Value::Temporal(t) => {
+            use crate::temporal::Temporal as T;
+            b.push(7);
+            b.push(t.kind().tag());
+            match *t {
+                T::Date(d) => put_u32(b, d as u32),
+                T::Time(us) | T::Timestamp(us) | T::TimestampTz(us, _) => put_u64(b, us as u64),
+                T::Interval(ivl) => {
+                    put_u32(b, ivl.months as u32);
+                    put_u32(b, ivl.days as u32);
+                    put_u64(b, ivl.micros as u64);
+                }
+            }
         }
     }
 }
@@ -753,6 +793,22 @@ impl<'a> Cursor<'a> {
                     .map_err(|_| EngineError::internal("bad numeric in WAL"))?;
                 Value::Numeric(d)
             }
+            7 => {
+                use crate::temporal::{Interval, Temporal as T, TemporalKind as K};
+                let kind = K::from_tag(self.u8()?)
+                    .ok_or_else(|| EngineError::internal("bad temporal kind in WAL"))?;
+                Value::Temporal(match kind {
+                    K::Date => T::Date(self.u32()? as i32),
+                    K::Time => T::Time(self.u64()? as i64),
+                    K::Timestamp => T::Timestamp(self.u64()? as i64),
+                    K::TimestampTz => T::TimestampTz(self.u64()? as i64, None),
+                    K::Interval => T::Interval(Interval {
+                        months: self.u32()? as i32,
+                        days: self.u32()? as i32,
+                        micros: self.u64()? as i64,
+                    }),
+                })
+            }
             other => return Err(EngineError::internal(format!("bad value tag {other}"))),
         })
     }
@@ -765,6 +821,10 @@ impl<'a> Cursor<'a> {
         } else if tag == 5 {
             let (p, s) = (self.u32()?, self.u32()?);
             Ok(ColumnType::Numeric((p > 0).then_some((p as u16, s as u16))))
+        } else if tag == 6 {
+            crate::temporal::TemporalKind::from_tag(self.u8()?)
+                .map(ColumnType::Temporal)
+                .ok_or_else(|| EngineError::internal("bad temporal column kind in WAL"))
         } else {
             Ok(ColumnType::from_tag(tag))
         }
@@ -853,5 +913,95 @@ mod numeric_tests {
             panic!("not a CreateTable");
         };
         assert_eq!(schema.columns[0].ty, ColumnType::Real);
+    }
+}
+
+#[cfg(test)]
+mod temporal_tests {
+    //! #137: the date/time column type (tag 6 + kind) and value (tag 7 + kind)
+    //! codecs are additive; a pre-#137 record (a `TIMESTAMP` column recorded
+    //! with the TEXT tag, its values as text) still decodes as TEXT.
+    use super::*;
+    use crate::catalog::Column;
+    use crate::temporal::{Interval, Temporal, TemporalKind as K};
+
+    fn column(name: &str, ty: ColumnType) -> Column {
+        Column {
+            name: name.to_string(),
+            ty,
+            primary_key: false,
+            not_null: false,
+            unique: false,
+            autoincrement: false,
+            default_sql: None,
+        }
+    }
+
+    #[test]
+    fn temporal_type_and_value_round_trip() {
+        let kinds = [K::Date, K::Time, K::Timestamp, K::TimestampTz, K::Interval];
+        let schema = TableSchema {
+            name: "t".into(),
+            columns: kinds
+                .iter()
+                .map(|k| column(k.sql_name(), ColumnType::Temporal(*k)))
+                .collect(),
+            foreign_keys: vec![],
+            checks: vec![],
+            uniques: vec![],
+            rls_enabled: false,
+            policies: vec![],
+        };
+        let rec = WalOp::CreateTable { schema }.encode();
+        let WalOp::CreateTable { schema } = WalOp::decode(&rec.bytes).unwrap() else {
+            panic!("not a CreateTable");
+        };
+        let tys: Vec<ColumnType> = schema.columns.iter().map(|c| c.ty).collect();
+        assert_eq!(tys, kinds.map(ColumnType::Temporal).to_vec());
+
+        let ivl = Interval {
+            months: -14,
+            days: 3,
+            micros: -4_000_001,
+        };
+        let vals = vec![
+            Value::Temporal(Temporal::Date(-36_524)),
+            Value::Temporal(Temporal::Time(86_399_999_999)),
+            Value::Temporal(Temporal::Timestamp(i64::MAX)),
+            Value::Temporal(Temporal::TimestampTz(-1, Some(3600))),
+            Value::Temporal(Temporal::Interval(ivl)),
+        ];
+        let rec = WalOp::Insert {
+            table: "t".into(),
+            vid: 1,
+            values: vals.clone(),
+        }
+        .encode();
+        let WalOp::Insert { values, .. } = WalOp::decode(&rec.bytes).unwrap() else {
+            panic!("not an Insert");
+        };
+        assert_eq!(values, vals);
+        // The display stamp is not persisted; the interval fields are exact.
+        assert!(matches!(
+            values[3],
+            Value::Temporal(Temporal::TimestampTz(-1, None))
+        ));
+        assert!(matches!(values[4], Value::Temporal(Temporal::Interval(i)) if i == ivl));
+    }
+
+    #[test]
+    fn pre_temporal_record_keeps_text_affinity() {
+        // A CreateTable as written before #137: `at TIMESTAMP` recorded with
+        // the TEXT tag (2), and an Insert carrying its value as text.
+        let mut b = vec![OP_CREATE];
+        put_str(&mut b, "legacy");
+        put_u32(&mut b, 1);
+        put_str(&mut b, "at");
+        b.push(ColumnType::Text.tag());
+        b.push(0);
+        let WalOp::CreateTable { schema } = WalOp::decode(&b).unwrap() else {
+            panic!("not a CreateTable");
+        };
+        assert_eq!(schema.columns[0].ty, ColumnType::Text);
     }
 }

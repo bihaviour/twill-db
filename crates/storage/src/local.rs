@@ -21,7 +21,17 @@
 //! of N records consumes N consecutive LSNs (the last is the commit boundary); a
 //! page image consumes one. Metadata frames (fence/retention/branch) consume
 //! none, keeping the data LSN sequence gap-free.
+//!
+//! ## Erasure (#139, format 2)
+//!
+//! [`Storage::purge_history`] rewrites the whole file (see [`purge`]): a
+//! *checkpoint* frame carries the engine's base image with explicit LSNs
+//! (`H-n+1 ..= H`), a *skip* frame stands in for erased page images above the
+//! horizon so later LSNs are unchanged, and *mark* frames hold the retention
+//! clock. A file containing any of them is stamped format 2 so an older build
+//! refuses it loudly instead of truncating at the "unknown" frame.
 
+use crate::erasure::{ErasureScan, PurgeOutcome, RetentionMark};
 use crate::types::*;
 use crate::Storage;
 use async_trait::async_trait;
@@ -32,8 +42,12 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+mod purge;
+
 const MAGIC: &[u8; 8] = b"BYDESIGN";
 const FORMAT_VERSION: u32 = 1;
+/// Format stamped once a file holds an erasure frame (checkpoint/skip/mark).
+const FORMAT_ERASURE: u32 = 2;
 const HEADER_SIZE: u64 = 64;
 const FENCE_LEASE: Duration = Duration::from_secs(10);
 
@@ -47,6 +61,12 @@ const T_FENCE: u8 = 3;
 const T_RETENTION: u8 = 4;
 const T_BRANCH: u8 = 5;
 const T_BRANCH_DEL: u8 = 6;
+/// Erasure checkpoint: the base image standing in for the purged prefix (#139).
+const T_CHECKPOINT: u8 = 7;
+/// Erased LSNs (page images dropped by a purge): consumes `count` LSNs.
+const T_SKIP: u8 = 8;
+/// Retention-clock mark `lsn | unix_ms` (#139); consumes no LSN.
+const T_MARK: u8 = 9;
 
 /// A parsed frame with its replay-assigned LSN(s).
 enum Frame {
@@ -73,6 +93,19 @@ enum Frame {
     BranchDel {
         id: u64,
     },
+    /// The base image of an erased prefix: `records` carry explicit LSNs ending
+    /// at `horizon`; the next LSN after this frame is `horizon + 1`.
+    Checkpoint {
+        horizon: u64,
+        next_branch_id: u64,
+        records: Vec<(Lsn, WalRecord)>,
+    },
+    /// `first..=last` erased LSNs (page images dropped by a purge).
+    Skip {
+        first: u64,
+        last: u64,
+    },
+    Mark(RetentionMark),
 }
 
 struct Inner {
@@ -93,6 +126,10 @@ struct Inner {
     /// the rest of `Inner` — `stats()` is sampled at scenario boundaries, never
     /// on a hot inner loop, so the brief lock is fine.
     stats: StorageStats,
+    /// Retention-clock marks (#139), ascending by LSN.
+    marks: Vec<RetentionMark>,
+    /// The header's format version (1, or 2 once an erasure frame exists).
+    format: u32,
 }
 
 /// Pure-embedded backend persisting all state in one `.db` file.
@@ -132,6 +169,8 @@ impl LocalFileStorage {
                 branches: HashMap::new(),
                 next_branch_id: 1,
                 stats: StorageStats::default(),
+                marks: Vec::new(),
+                format: FORMAT_VERSION,
             }
         } else {
             recover(file)?
@@ -195,6 +234,8 @@ impl LocalFileStorage {
                 branches: HashMap::new(),
                 next_branch_id: 1,
                 stats: StorageStats::default(),
+                marks: Vec::new(),
+                format: FORMAT_VERSION,
             }
         } else {
             recover(file)?
@@ -234,6 +275,26 @@ impl Inner {
 
         self.end += buf.len() as u64;
         self.stats.fsyncs += 1;
+        Ok(())
+    }
+
+    /// Stamp the header format 2 before the first erasure frame is appended, so
+    /// an older build refuses the file instead of truncating at the new frame.
+    /// A single in-place 4-byte write + fsync of the header.
+    fn ensure_erasure_format(&mut self) -> Result<(), StorageError> {
+        if self.format >= FORMAT_ERASURE {
+            return Ok(());
+        }
+        self.file
+            .seek(SeekFrom::Start(8))
+            .map_err(|e| StorageError::Transient(e.to_string()))?;
+        self.file
+            .write_all(&FORMAT_ERASURE.to_le_bytes())
+            .map_err(|e| StorageError::DurabilityUnconfirmed(e.to_string()))?;
+        self.file
+            .sync_all()
+            .map_err(|e| StorageError::DurabilityUnconfirmed(e.to_string()))?;
+        self.format = FORMAT_ERASURE;
         Ok(())
     }
 }
@@ -337,23 +398,35 @@ impl Storage for LocalFileStorage {
         // Recovery read: re-parse the durable log and return WAL records past
         // `after`. Called once at engine open; not on the hot path.
         let path = self.path.clone();
-        let mut file = OpenOptions::new()
-            .read(true)
-            .open(&path)
-            .map_err(|e| StorageError::Transient(e.to_string()))?;
-        // A file whose header is not yet durable holds no records (only reachable
-        // through a read-only open racing a brand-new writer; see `open_read_only`).
-        if file.metadata().map(|m| m.len()).unwrap_or(0) < HEADER_SIZE {
-            return Ok(Vec::new());
-        }
-        let (frames, _end, _next) = read_log(&mut file)?;
+        let read = || -> Result<ParsedLog, StorageError> {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .open(&path)
+                .map_err(|e| StorageError::Transient(e.to_string()))?;
+            // A file whose header is not yet durable holds no records (only reachable
+            // through a read-only open racing a brand-new writer; see `open_read_only`).
+            if file.metadata().map(|m| m.len()).unwrap_or(0) < HEADER_SIZE {
+                return Ok((Vec::new(), HEADER_SIZE, 1, 0));
+            }
+            read_log(&mut file)
+        };
+        // A purge (#139) by another handle can replace the file between our open
+        // and read, zero-filling the inode we opened; the path then names the new
+        // file, so one re-open settles it.
+        let (frames, _end, _next, _fmt) = match read() {
+            Err(StorageError::Corruption(_)) => read()?,
+            other => other?,
+        };
         let mut out = Vec::new();
         for f in frames {
-            if let Frame::Wal { records, .. } = f {
-                for (lsn, rec) in records {
-                    if lsn.0 > after.0 {
-                        out.push(LogEntry { lsn, record: rec });
-                    }
+            // A checkpoint's base image (#139) replays exactly like WAL records.
+            let records = match f {
+                Frame::Wal { records, .. } | Frame::Checkpoint { records, .. } => records,
+                _ => continue,
+            };
+            for (lsn, rec) in records {
+                if lsn.0 > after.0 {
+                    out.push(LogEntry { lsn, record: rec });
                 }
             }
         }
@@ -502,6 +575,44 @@ impl Storage for LocalFileStorage {
     fn stats(&self) -> StorageStats {
         self.inner.lock().unwrap().stats
     }
+
+    async fn purge_history(
+        &self,
+        token: &FenceToken,
+        horizon: Lsn,
+        base: &[WalRecord],
+    ) -> Result<PurgeOutcome, StorageError> {
+        let mut g = self.inner.lock().unwrap();
+        purge::purge(&self.path, &mut g, token, horizon.0, base)
+    }
+
+    async fn scan_for_bytes(&self, needle: &[u8]) -> Result<ErasureScan, StorageError> {
+        purge::scan_files(&self.path, needle)
+    }
+
+    async fn record_retention_mark(
+        &self,
+        token: &FenceToken,
+        mark: RetentionMark,
+    ) -> Result<(), StorageError> {
+        let mut g = self.inner.lock().unwrap();
+        check_fence(&g, token)?;
+        if g.marks.contains(&mark) {
+            return Ok(());
+        }
+        g.ensure_erasure_format()?;
+        let mut payload = Vec::with_capacity(16);
+        payload.extend_from_slice(&mark.lsn.0.to_le_bytes());
+        payload.extend_from_slice(&mark.unix_ms.to_le_bytes());
+        g.append_frame(T_MARK, &payload)?;
+        g.marks.push(mark);
+        g.marks.sort_by_key(|m| m.lsn);
+        Ok(())
+    }
+
+    async fn retention_marks(&self) -> Result<Vec<RetentionMark>, StorageError> {
+        Ok(self.inner.lock().unwrap().marks.clone())
+    }
 }
 
 fn check_fence(g: &Inner, token: &FenceToken) -> Result<(), StorageError> {
@@ -527,10 +638,7 @@ fn parse_file_url(url: &str) -> Result<PathBuf, StorageError> {
 }
 
 fn write_header(file: &mut File) -> Result<(), StorageError> {
-    let mut header = [0u8; HEADER_SIZE as usize];
-    header[0..8].copy_from_slice(MAGIC);
-    header[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-    header[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+    let header = header_bytes(FORMAT_VERSION);
     file.seek(SeekFrom::Start(0))
         .map_err(|e| StorageError::Transient(e.to_string()))?;
     file.write_all(&header)
@@ -540,15 +648,51 @@ fn write_header(file: &mut File) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// The 64-byte file header for format `version`.
+fn header_bytes(version: u32) -> [u8; HEADER_SIZE as usize] {
+    let mut header = [0u8; HEADER_SIZE as usize];
+    header[0..8].copy_from_slice(MAGIC);
+    header[8..12].copy_from_slice(&version.to_le_bytes());
+    header[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+    header
+}
+
+/// Encode one frame (`len | tag | payload | crc`) into `out`.
+fn encode_frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
+    out.extend_from_slice(&((payload.len() + 1) as u32).to_le_bytes());
+    out.push(tag);
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&crc32_pair(tag, payload).to_le_bytes());
+}
+
 /// Read and validate the header + every good frame, returning the parsed frames,
-/// the offset of the end of the last good frame, and the next LSN to assign.
-fn read_log(file: &mut File) -> Result<(Vec<Frame>, u64, u64), StorageError> {
+/// the offset of the end of the last good frame, the next LSN to assign, and the
+/// header's format version.
+type ParsedLog = (Vec<Frame>, u64, u64, u32);
+fn read_log(file: &mut File) -> Result<ParsedLog, StorageError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|e| StorageError::Transient(e.to_string()))?;
     let mut all = Vec::new();
     file.read_to_end(&mut all)
         .map_err(|e| StorageError::Transient(e.to_string()))?;
+    let fmt = check_header(&all)?;
 
+    let mut frames = Vec::new();
+    let mut pos = HEADER_SIZE as usize;
+    let mut next_lsn: u64 = 1;
+    while let Some((tag, payload, frame_end)) = next_good_frame(&all, pos) {
+        let Some(frame) = parse_frame(tag, payload, &mut next_lsn) else {
+            break; // malformed payload / unknown tag: treat as torn boundary
+        };
+        frames.push(frame);
+        pos = frame_end;
+    }
+
+    Ok((frames, pos as u64, next_lsn, fmt))
+}
+
+/// Validate the 64-byte header, returning its format version.
+fn check_header(all: &[u8]) -> Result<u32, StorageError> {
     if all.len() < HEADER_SIZE as usize {
         return Err(StorageError::Corruption("file shorter than header".into()));
     }
@@ -556,7 +700,7 @@ fn read_log(file: &mut File) -> Result<(Vec<Frame>, u64, u64), StorageError> {
         return Err(StorageError::Corruption("bad magic".into()));
     }
     let fmt = u32::from_le_bytes(all[8..12].try_into().unwrap());
-    if fmt != FORMAT_VERSION {
+    if fmt != FORMAT_VERSION && fmt != FORMAT_ERASURE {
         return Err(StorageError::Invalid(format!(
             "unsupported format version {fmt} (expected {FORMAT_VERSION})"
         )));
@@ -567,118 +711,165 @@ fn read_log(file: &mut File) -> Result<(Vec<Frame>, u64, u64), StorageError> {
             "page size mismatch: file {ps} vs build {PAGE_SIZE}"
         )));
     }
+    Ok(fmt)
+}
 
-    let mut frames = Vec::new();
-    let mut pos = HEADER_SIZE as usize;
-    let mut next_lsn: u64 = 1;
-    let total = all.len();
-
-    while pos + 4 <= total {
-        let len = u32::from_le_bytes(all[pos..pos + 4].try_into().unwrap()) as usize;
-        let frame_end = pos + 4 + len + 4;
-        if len == 0 || frame_end > total {
-            break; // torn / truncated trailing frame
-        }
-        let body = &all[pos + 4..pos + 4 + len];
-        let crc_stored = u32::from_le_bytes(all[pos + 4 + len..frame_end].try_into().unwrap());
-        if crc32(body) != crc_stored {
-            break; // torn frame; stop here
-        }
-        let tag = body[0];
-        let payload = &body[1..];
-        match tag {
-            T_WAL => {
-                if payload.len() < 4 {
-                    break;
-                }
-                let count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
-                let mut p = 4;
-                let mut records = Vec::with_capacity(count);
-                let mut torn = false;
-                for _ in 0..count {
-                    if p + 4 > payload.len() {
-                        torn = true;
-                        break;
-                    }
-                    let rlen = u32::from_le_bytes(payload[p..p + 4].try_into().unwrap()) as usize;
-                    p += 4;
-                    if p + rlen > payload.len() {
-                        torn = true;
-                        break;
-                    }
-                    let lsn = Lsn(next_lsn);
-                    next_lsn += 1;
-                    records.push((lsn, WalRecord::new(payload[p..p + rlen].to_vec())));
-                    p += rlen;
-                }
-                if torn || records.len() != count {
-                    break;
-                }
-                let commit_lsn = records.last().map(|(l, _)| *l).unwrap_or(Lsn::ZERO);
-                frames.push(Frame::Wal {
-                    records,
-                    commit_lsn,
-                });
-            }
-            T_PAGE => {
-                if payload.len() < 8 {
-                    break;
-                }
-                let page_id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                let image = payload[8..].to_vec();
-                let lsn = Lsn(next_lsn);
-                next_lsn += 1;
-                frames.push(Frame::Page {
-                    lsn,
-                    page_id,
-                    image,
-                });
-            }
-            T_FENCE => {
-                if payload.len() < 8 {
-                    break;
-                }
-                let epoch = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                frames.push(Frame::Fence { epoch });
-            }
-            T_RETENTION => {
-                if payload.len() < 8 {
-                    break;
-                }
-                let floor = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                frames.push(Frame::Retention { floor });
-            }
-            T_BRANCH => {
-                if payload.len() < 24 {
-                    break;
-                }
-                let id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                let base_lsn = u64::from_le_bytes(payload[8..16].try_into().unwrap());
-                let parent = u64::from_le_bytes(payload[16..24].try_into().unwrap());
-                frames.push(Frame::Branch {
-                    id,
-                    base_lsn,
-                    parent,
-                });
-            }
-            T_BRANCH_DEL => {
-                if payload.len() < 8 {
-                    break;
-                }
-                let id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                frames.push(Frame::BranchDel { id });
-            }
-            _ => break, // unknown tag: treat as torn boundary
-        }
-        pos = frame_end;
+/// The CRC-valid frame starting at `pos` as `(tag, payload, frame_end)`, or
+/// `None` at the end of the log or a torn / truncated / corrupt trailing frame.
+fn next_good_frame(all: &[u8], pos: usize) -> Option<(u8, &[u8], usize)> {
+    if pos + 4 > all.len() {
+        return None;
     }
+    let len = u32::from_le_bytes(all[pos..pos + 4].try_into().unwrap()) as usize;
+    let frame_end = pos + 4 + len + 4;
+    if len == 0 || frame_end > all.len() {
+        return None; // torn / truncated trailing frame
+    }
+    let body = &all[pos + 4..pos + 4 + len];
+    let crc_stored = u32::from_le_bytes(all[pos + 4 + len..frame_end].try_into().unwrap());
+    if crc32(body) != crc_stored {
+        return None; // torn frame; stop here
+    }
+    Some((body[0], &body[1..], frame_end))
+}
 
-    Ok((frames, pos as u64, next_lsn))
+/// Little-endian `u64` at `off`, or `None` if the payload is too short.
+fn le_u64(payload: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(
+        payload.get(off..off + 8)?.try_into().unwrap(),
+    ))
+}
+
+/// Parse one frame payload by tag, advancing `next_lsn` for LSN-consuming
+/// frames. `None` = malformed payload or unknown tag (a torn boundary).
+fn parse_frame(tag: u8, payload: &[u8], next_lsn: &mut u64) -> Option<Frame> {
+    match tag {
+        T_WAL => parse_wal(payload, next_lsn),
+        T_PAGE => {
+            let page_id = le_u64(payload, 0)?;
+            let lsn = Lsn(*next_lsn);
+            *next_lsn += 1;
+            Some(Frame::Page {
+                lsn,
+                page_id,
+                image: payload[8..].to_vec(),
+            })
+        }
+        T_FENCE => Some(Frame::Fence {
+            epoch: le_u64(payload, 0)?,
+        }),
+        T_RETENTION => Some(Frame::Retention {
+            floor: le_u64(payload, 0)?,
+        }),
+        T_BRANCH => parse_branch(payload),
+        T_BRANCH_DEL => Some(Frame::BranchDel {
+            id: le_u64(payload, 0)?,
+        }),
+        T_CHECKPOINT => {
+            let f = parse_checkpoint(payload, *next_lsn)?;
+            if let Frame::Checkpoint { horizon, .. } = &f {
+                *next_lsn = horizon + 1;
+            }
+            Some(f)
+        }
+        T_SKIP => parse_skip(payload, next_lsn),
+        T_MARK => Some(Frame::Mark(RetentionMark {
+            lsn: Lsn(le_u64(payload, 0)?),
+            unix_ms: le_u64(payload, 8)?,
+        })),
+        _ => None, // unknown tag: treat as torn boundary
+    }
+}
+
+/// A WAL batch `count | (len | bytes)*`; each record consumes one LSN.
+fn parse_wal(payload: &[u8], next_lsn: &mut u64) -> Option<Frame> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let mut p = 4;
+    let mut records = Vec::with_capacity(count);
+    for _ in 0..count {
+        if p + 4 > payload.len() {
+            return None;
+        }
+        let rlen = u32::from_le_bytes(payload[p..p + 4].try_into().unwrap()) as usize;
+        p += 4;
+        if p + rlen > payload.len() {
+            return None;
+        }
+        let lsn = Lsn(*next_lsn);
+        *next_lsn += 1;
+        records.push((lsn, WalRecord::new(payload[p..p + rlen].to_vec())));
+        p += rlen;
+    }
+    let commit_lsn = records.last().map(|(l, _)| *l).unwrap_or(Lsn::ZERO);
+    Some(Frame::Wal {
+        records,
+        commit_lsn,
+    })
+}
+
+/// A branch pointer `id | base_lsn | parent`.
+fn parse_branch(payload: &[u8]) -> Option<Frame> {
+    Some(Frame::Branch {
+        id: le_u64(payload, 0)?,
+        base_lsn: le_u64(payload, 8)?,
+        parent: le_u64(payload, 16)?,
+    })
+}
+
+/// A run of `count` erased LSNs (#139).
+fn parse_skip(payload: &[u8], next_lsn: &mut u64) -> Option<Frame> {
+    let count = le_u64(payload, 0)?;
+    if count == 0 {
+        return None;
+    }
+    let f = Frame::Skip {
+        first: *next_lsn,
+        last: *next_lsn + count - 1,
+    };
+    *next_lsn += count;
+    Some(f)
+}
+
+/// Parse a checkpoint payload `horizon | next_branch_id | count | (len | bytes)*`.
+/// `None` on a malformed payload or one that would move the LSN stream backwards.
+fn parse_checkpoint(payload: &[u8], next_lsn: u64) -> Option<Frame> {
+    if payload.len() < 20 {
+        return None;
+    }
+    let horizon = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+    let next_branch_id = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+    let count = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as u64;
+    if count == 0 || count > horizon || horizon + 1 < next_lsn {
+        return None;
+    }
+    let mut p = 20;
+    let mut records = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        if p + 4 > payload.len() {
+            return None;
+        }
+        let rlen = u32::from_le_bytes(payload[p..p + 4].try_into().unwrap()) as usize;
+        p += 4;
+        if p + rlen > payload.len() {
+            return None;
+        }
+        let lsn = Lsn(horizon - count + 1 + i);
+        records.push((lsn, WalRecord::new(payload[p..p + rlen].to_vec())));
+        p += rlen;
+    }
+    Some(Frame::Checkpoint {
+        horizon,
+        next_branch_id,
+        records,
+    })
 }
 
 /// Rebuild [`Inner`] from a non-empty file.
 fn recover(mut file: File) -> Result<Inner, StorageError> {
-    let (frames, end, next_lsn) = read_log(&mut file)?;
+    let (frames, end, next_lsn, format) = read_log(&mut file)?;
     let mut durable_lsn = 0u64;
     let mut commit_lsn = 0u64;
     let mut epoch = 0u64;
@@ -686,6 +877,7 @@ fn recover(mut file: File) -> Result<Inner, StorageError> {
     let mut pages: HashMap<u64, PageChain> = HashMap::new();
     let mut branches: HashMap<u64, BranchRef> = HashMap::new();
     let mut next_branch_id = 1u64;
+    let mut marks: Vec<RetentionMark> = Vec::new();
 
     for f in frames {
         match f {
@@ -725,8 +917,24 @@ fn recover(mut file: File) -> Result<Inner, StorageError> {
             Frame::BranchDel { id } => {
                 branches.remove(&id);
             }
+            Frame::Checkpoint {
+                horizon,
+                next_branch_id: nb,
+                ..
+            } => {
+                durable_lsn = durable_lsn.max(horizon);
+                commit_lsn = commit_lsn.max(horizon);
+                next_branch_id = next_branch_id.max(nb);
+            }
+            Frame::Skip { last, .. } => durable_lsn = durable_lsn.max(last),
+            Frame::Mark(m) => {
+                if !marks.contains(&m) {
+                    marks.push(m);
+                }
+            }
         }
     }
+    marks.sort_by_key(|m| m.lsn);
 
     Ok(Inner {
         file,
@@ -740,6 +948,8 @@ fn recover(mut file: File) -> Result<Inner, StorageError> {
         branches,
         next_branch_id,
         stats: StorageStats::default(),
+        marks,
+        format,
     })
 }
 

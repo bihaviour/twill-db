@@ -131,6 +131,11 @@ pub struct Database {
     /// Set once a lease renewal observes that a newer writer fenced us; commits
     /// then fail fast (the storage append would reject them anyway).
     fenced: AtomicBool,
+    /// Set once this process purged history (#139): the in-memory store may
+    /// still hold row versions the purge erased from durable storage, so vector
+    /// page checkpoints — which would copy them back out — are suppressed until
+    /// the next open rebuilds the store from the purged log.
+    pub(crate) purged: AtomicBool,
     /// VH-1 observability: vector indexes warmed from a page checkpoint (rather
     /// than rebuilt from the rows) on this database's cold open. Purely a counter
     /// for tests / stats; the warm result is identical either way.
@@ -263,6 +268,7 @@ impl Database {
                 url: url.to_string(),
                 branch: None,
                 fenced: AtomicBool::new(false),
+                purged: AtomicBool::new(false),
                 index_pages_loaded: AtomicU64::new(loaded),
                 read_only: false,
             })
@@ -295,6 +301,7 @@ impl Database {
                 url: url.to_string(),
                 branch: Some(branch),
                 fenced: AtomicBool::new(false),
+                purged: AtomicBool::new(false),
                 index_pages_loaded: AtomicU64::new(loaded),
                 read_only: false,
             })
@@ -337,6 +344,7 @@ impl Database {
             fenced: AtomicBool::new(false),
             index_pages_loaded: AtomicU64::new(loaded),
             read_only: true,
+            purged: AtomicBool::new(false),
         }))
     }
 
@@ -355,6 +363,9 @@ impl Database {
     /// Best-effort: any failure (an unpageable graph, a storage error) leaves the
     /// WAL-derived rebuild path as the source of truth.
     pub(crate) fn checkpoint_vector_index(&self, name: &str, reflected_lsn: u64) {
+        if self.purged.load(Ordering::SeqCst) {
+            return; // see `Database::purged` (#139)
+        }
         let frames = self
             .store
             .read()
@@ -457,6 +468,17 @@ impl Database {
     pub fn is_fenced(&self) -> bool {
         self.fenced.load(Ordering::SeqCst)
     }
+
+    /// Whether branch `id` of this database is open in this process (#139: an
+    /// expired branch must not be deleted under a live handle).
+    pub(crate) fn branch_is_open(&self, id: BranchId) -> bool {
+        let key = format!("{}#branch={}", self.key, id.0);
+        registry()
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|w| w.strong_count() > 0)
+    }
 }
 
 impl Drop for Database {
@@ -503,6 +525,7 @@ fn replay(storage: &dyn Storage, store: &mut Store) -> Result<()> {
     // checkpoint can be matched against the exact replayed head — see
     // [`warm_vector_indexes`].
     store.rebuild_autoinc();
+    store.sort_rows_by_vid();
     Ok(())
 }
 
@@ -567,7 +590,7 @@ fn load_index_pages(
     crate::vector::VectorIndex::from_page_frames(def.clone(), &frames)
 }
 
-fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
+pub(crate) fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
     match op {
         WalOp::CreateTable { schema } => store.replay_create(schema),
         WalOp::DropTable { name } => store.replay_drop(&name),
@@ -580,6 +603,11 @@ fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
         WalOp::CreateIndex { def } => store.register_index(def),
         WalOp::DropIndex { name } => {
             store.drop_index(&name);
+        }
+        // B-tree index (#134): re-parse the definition and build from the rows
+        // replayed so far; later rows are maintained as they replay.
+        WalOp::CreateBtreeIndex { name, table, sql } => {
+            crate::btree::replay_create(store, &name, &table, &sql)
         }
         // Schema-evolution ops reshape the catalog and rows (stage 6D).
         op @ (WalOp::AlterAddColumn { .. }

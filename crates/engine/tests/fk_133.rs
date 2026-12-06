@@ -81,7 +81,9 @@ fn orphan_insert_and_update_rejected() {
     assert!(
         e.message.starts_with(
             "insert or update on table \"payment\" violates foreign key constraint \"payment_invoice_id_fkey\""
-        )
+        ),
+        "{}",
+        e.message
     );
     assert!(e
         .message
@@ -139,7 +141,9 @@ fn no_action_and_restrict_block_referenced_parent() {
         assert!(
             e.message.starts_with(
                 "update or delete on table \"invoice\" violates foreign key constraint \"payment_invoice_id_fkey\" on table \"payment\""
-            )
+            ),
+            "{}",
+            e.message
         );
         assert!(e.message.contains("Key (id)=(1) is still referenced"));
         let e = err(&mut c, "UPDATE invoice SET id = 5 WHERE id = 2");
@@ -204,7 +208,7 @@ fn cascade_delete_multi_level() {
     c.exec("INSERT INTO audit VALUES (1002)").unwrap();
     let e = err(&mut c, "DELETE FROM invoice WHERE id = 2");
     assert_eq!(e.status, EngineStatus::ErrConstraint);
-    assert!(e.message.contains("on table \"audit\""));
+    assert!(e.message.contains("on table \"audit\""), "{}", e.message);
     assert_eq!(count(&mut c, "invoice"), 1);
     assert_eq!(count(&mut c, "payment"), 1);
     assert_eq!(count(&mut c, "allocation"), 1);
@@ -257,7 +261,11 @@ fn set_null_and_set_default() {
     c.exec("INSERT INTO strict_child VALUES (1, 1)").unwrap();
     let e = err(&mut c, "DELETE FROM strict_parent");
     assert_eq!(e.status, EngineStatus::ErrConstraint);
-    assert!(e.message.starts_with("NOT NULL constraint failed"));
+    assert!(
+        e.message.starts_with("NOT NULL constraint failed"),
+        "{}",
+        e.message
+    );
     assert_eq!(count(&mut c, "strict_parent"), 1);
     assert_eq!(
         rows(&mut c, "SELECT p FROM strict_child"),
@@ -284,7 +292,7 @@ fn composite_keys_update_cascade_and_match_simple() {
         .unwrap();
     // (1, 3) has no parent.
     let e = err(&mut c, "INSERT INTO entry VALUES (3, 1, 3)");
-    assert!(e.message.contains("Key (org, num)=(1, 3)"));
+    assert!(e.message.contains("Key (org, num)=(1, 3)"), "{}", e.message);
     // MATCH SIMPLE: a partial NULL key is not checked.
     c.exec("INSERT INTO entry VALUES (4, NULL, 99), (5, 77, NULL)")
         .unwrap();
@@ -367,8 +375,7 @@ fn write_skew_child_insert_vs_parent_delete() {
             e.status,
             EngineStatus::ErrConstraint | EngineStatus::ErrConflict
         ),
-        "{:?}",
-        e.status
+        "{e:?}"
     );
     a.exec("ROLLBACK").unwrap();
     assert_eq!(count(&mut a, "invoice"), 2);
@@ -385,8 +392,7 @@ fn write_skew_child_insert_vs_parent_delete() {
             e.status,
             EngineStatus::ErrConstraint | EngineStatus::ErrConflict
         ),
-        "{:?}",
-        e.status
+        "{e:?}"
     );
     a.exec("COMMIT").unwrap();
     assert_eq!(count(&mut a, "payment WHERE invoice_id = 1"), 0);
@@ -400,7 +406,7 @@ fn write_skew_child_insert_vs_parent_delete() {
     let _ = rows(&mut a, "SELECT count(*) FROM invoice");
     b.exec("INSERT INTO payment VALUES (51, 2, 1)").unwrap();
     let e = err(&mut a, "DELETE FROM invoice WHERE id = 2");
-    assert_eq!(e.status, EngineStatus::ErrConflict);
+    assert_eq!(e.status, EngineStatus::ErrConflict, "{}", e.message);
     a.exec("ROLLBACK").unwrap();
     assert_eq!(count(&mut a, "payment WHERE invoice_id = 2"), 2);
 }
@@ -438,7 +444,7 @@ fn concurrent_writers_never_orphan() {
                         Ok(()) => break,
                         Err(e) if e.status == EngineStatus::ErrConflict => continue,
                         Err(e) if e.status == EngineStatus::ErrConstraint => break,
-                        Err(e) => panic!("unexpected status: {:?}", e.status),
+                        Err(e) => panic!("unexpected: {e:?}"),
                     }
                 }
             }
@@ -519,9 +525,12 @@ fn ddl_surface() {
     let (p, mut c) = fresh("ddl");
     ledger(&mut c, "");
     let e = err(&mut c, "DROP TABLE invoice");
-    assert!(e
-        .message
-        .starts_with("cannot drop table invoice because other objects depend on it"));
+    assert!(
+        e.message
+            .starts_with("cannot drop table invoice because other objects depend on it"),
+        "{}",
+        e.message
+    );
     // Renames carry the constraint along.
     c.exec("ALTER TABLE invoice RENAME TO bill").unwrap();
     c.exec("ALTER TABLE bill RENAME COLUMN id TO bill_id")
@@ -549,7 +558,7 @@ fn ddl_surface() {
         &mut c,
         "ALTER TABLE payment ADD CONSTRAINT pay_fk FOREIGN KEY (bill) REFERENCES bill (bill_id) ON DELETE CASCADE",
     );
-    assert_eq!(e.status, EngineStatus::ErrConstraint);
+    assert_eq!(e.status, EngineStatus::ErrConstraint, "{}", e.message);
     c.exec("DELETE FROM payment WHERE id = 78").unwrap();
     c.exec(
         "ALTER TABLE payment ADD CONSTRAINT pay_fk FOREIGN KEY (bill) REFERENCES bill (bill_id) ON DELETE CASCADE",
@@ -677,6 +686,50 @@ fn savepoint_interplay() {
     assert_eq!(count(&mut c, "payment"), 3);
 }
 
+/// #133 × #135: FK keys compare by value across INTEGER and exact NUMERIC (a
+/// `NUMERIC(10,0)` column referencing an `INTEGER` key, and `1.5` = `1.50`), as
+/// Postgres equality does; violations render the key as SQL text.
+#[test]
+fn fk_keys_match_across_integer_and_numeric() {
+    let (p, mut db) = fresh("numeric");
+    db.exec("CREATE TABLE inv (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    db.exec("INSERT INTO inv VALUES (1), (2)").unwrap();
+    db.exec(
+        "CREATE TABLE pay (id INTEGER PRIMARY KEY, \
+         inv_id NUMERIC(10,0) REFERENCES inv(id) ON DELETE CASCADE)",
+    )
+    .unwrap();
+    db.exec("INSERT INTO pay VALUES (10, 1), (11, 2.0)")
+        .unwrap();
+    let err = db.exec("INSERT INTO pay VALUES (12, 3)").unwrap_err();
+    assert_eq!(err.status, EngineStatus::ErrConstraint);
+    assert!(
+        err.message.contains("Key (inv_id)=(3)"),
+        "got: {}",
+        err.message
+    );
+    db.exec("DELETE FROM inv WHERE id = 1").unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT id FROM pay"),
+        vec![vec!["11".to_string()]]
+    );
+
+    db.exec("CREATE TABLE code (c NUMERIC(6,2) PRIMARY KEY)")
+        .unwrap();
+    db.exec("INSERT INTO code VALUES (1.5)").unwrap();
+    db.exec("CREATE TABLE ref (id INTEGER PRIMARY KEY, c NUMERIC(6,1) REFERENCES code(c))")
+        .unwrap();
+    db.exec("INSERT INTO ref VALUES (1, 1.50)").unwrap();
+    let err = db.exec("INSERT INTO ref VALUES (2, 2.5)").unwrap_err();
+    assert!(
+        err.message.contains("Key (c)=(2.5)"),
+        "got: {}",
+        err.message
+    );
+    let _ = fs::remove_file(&p);
+}
+
 /// #135 interplay: FK keys compare by numeric value across INTEGER / NUMERIC /
 /// REAL, as Postgres does — a NUMERIC(10,0) column referencing an INTEGER PK,
 /// and a NUMERIC PK referenced by an INTEGER column.
@@ -710,7 +763,7 @@ fn numeric_and_integer_keys_match_by_value() {
         .unwrap();
     c.exec("INSERT INTO line VALUES (1, 8)").unwrap();
     let e = err(&mut c, "INSERT INTO line VALUES (2, 9)");
-    assert!(e.message.contains("Key (code)=(9)"));
+    assert!(e.message.contains("Key (code)=(9)"), "{}", e.message);
     assert_eq!(
         err(&mut c, "DELETE FROM acct WHERE code = 8.00").status,
         EngineStatus::ErrConstraint

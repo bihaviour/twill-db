@@ -362,7 +362,7 @@ fn values_and_typmod_survive_replay() {
 #[test]
 fn real_and_integer_columns_keep_float_behaviour() {
     let (mut db, p) = open("compat");
-    db.exec("CREATE TABLE t (r REAL, d FLOAT8, i INTEGER)")
+    db.exec("CREATE TABLE t (r REAL, d DOUBLE PRECISION, i INTEGER)")
         .unwrap();
     db.exec("INSERT INTO t VALUES (1.5, 0.1, 2.0)").unwrap();
     let rs = db.query("SELECT r, d, i FROM t").unwrap();

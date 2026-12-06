@@ -209,3 +209,20 @@ test("NUMERIC is exact and surfaces as a string (never a lossy float)", () => {
   // Overflow is a typed SQL error with the Postgres message.
   expect(() => db.exec("INSERT INTO pay VALUES (3, 1e30)")).toThrow(/numeric field overflow/);
 });
+
+test("date/time columns: Date params in, Postgres text out (#137)", () => {
+  using db = open(url);
+  db.exec("CREATE TABLE ev (id INTEGER PRIMARY KEY, due DATE, at TIMESTAMPTZ)");
+  db.query("INSERT INTO ev VALUES (?, ?, ?)", [1, "2024-01-31", new Date("2024-01-31T03:00:00Z")]);
+  const rows = db.query<{ next: string; at: string; early: string }>(
+    "SELECT due + INTERVAL '1 month' AS next, at, at - INTERVAL '30 days' AS early FROM ev",
+  );
+  expect(rows).toEqual([
+    { next: "2024-02-29 00:00:00", at: "2024-01-31 03:00:00+00", early: "2024-01-01 03:00:00+00" },
+  ]);
+  // The Postgres text form round-trips through Date.
+  expect(new Date(rows[0]!.at).toISOString()).toBe("2024-01-31T03:00:00.000Z");
+  db.exec("SET TIME ZONE 'Asia/Jakarta'");
+  expect(db.query<{ at: string }>("SELECT at FROM ev")).toEqual([{ at: "2024-01-31 10:00:00+07" }]);
+  expect(() => db.exec("INSERT INTO ev (id, due) VALUES (2, 'soon')")).toThrow(/invalid input syntax/);
+});

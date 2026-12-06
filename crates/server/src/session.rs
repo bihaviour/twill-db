@@ -10,7 +10,7 @@ use crate::introspect::{self, Canned, SERVER_VERSION};
 use crate::protocol::{read_message, read_startup, Frontend, Out, Startup};
 use crate::reflect;
 use crate::types::{
-    column_type_oid, decode_param, encode_value, infer_column_oid, type_len, OID_TEXT,
+    column_type_oid, decode_param_typed, encode_value, infer_column_oid, type_len, OID_TEXT,
 };
 use engine::{Connection, EngineError, EngineStatus, Value};
 use std::collections::HashMap;
@@ -133,6 +133,9 @@ pub fn serve(mut stream: impl Read + Write, db_url: &str) -> io::Result<()> {
     out.parameter_status("server_encoding", "UTF8");
     out.parameter_status("client_encoding", "UTF8");
     out.parameter_status("DateStyle", "ISO, MDY");
+    out.parameter_status("IntervalStyle", "postgres");
+    out.parameter_status("TimeZone", "UTC");
+    out.parameter_status("integer_datetimes", "on");
     out.parameter_status("standard_conforming_strings", "on");
     out.parameter_status(
         "application_name",
@@ -249,6 +252,9 @@ impl Session {
         match introspect::intercept(sql, &self.user, &self.database) {
             Canned::Reflect(kind) => reflect::reflect(kind, &self.conn.catalog()),
             Canned::Stats => introspect::stats_rows(&self.conn.stats()),
+            Canned::Catalog(introspect::CatalogKind::Indexes) => {
+                introspect::indexes_rows(&self.conn.indexes())
+            }
             Canned::Catalog(kind) => introspect::catalog_reflect(kind, &self.conn.catalog()),
             other => other,
         }
@@ -452,10 +458,19 @@ impl Session {
                 &format!("unknown prepared statement '{stmt}'"),
             );
         }
+        // A param the client typed as a date/time OID decodes as such (#137).
+        let oids = self
+            .stmts
+            .get(&stmt)
+            .map(|p| p.param_oids.clone())
+            .unwrap_or_default();
         let values: Vec<Value> = params
             .iter()
             .enumerate()
-            .map(|(i, raw)| decode_param(raw, fmt_at(&param_formats, i)))
+            .map(|(i, raw)| {
+                let oid = oids.get(i).copied().unwrap_or(0);
+                decode_param_typed(raw, fmt_at(&param_formats, i), oid)
+            })
             .collect();
         self.portals.insert(
             portal,
@@ -1424,8 +1439,21 @@ fn data_exception(msg: &str) -> Option<&'static str> {
         Some("22003") // numeric_value_out_of_range
     } else if msg.starts_with("division by zero") {
         Some("22012") // division_by_zero
+    } else if msg.starts_with("invalid input syntax for type timestamp")
+        || msg.starts_with("invalid input syntax for type date")
+        || msg.starts_with("invalid input syntax for type time")
+    {
+        Some("22007") // invalid_datetime_format (#137)
     } else if msg.starts_with("invalid input syntax for type") {
         Some("22P02") // invalid_text_representation
+    } else if msg.starts_with("date/time field value out of range")
+        || msg.starts_with("timestamp out of range")
+        || msg.starts_with("date out of range")
+        || msg.starts_with("interval out of range")
+    {
+        Some("22008") // datetime_field_overflow
+    } else if msg.starts_with("time zone \"") || msg.starts_with("invalid value for parameter") {
+        Some("22023") // invalid_parameter_value
     } else {
         None
     }
