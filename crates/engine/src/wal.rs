@@ -411,26 +411,7 @@ fn decode_catalog_op(tag: u8, c: &mut Cursor) -> Result<WalOp> {
             table: c.str()?,
             enabled: c.u8()? != 0,
         },
-        OP_ADD_FOREIGN_KEY => {
-            let table = c.str()?;
-            let name = c.str()?;
-            let foreign_table = c.str()?;
-            let columns = decode_str_list(c)?;
-            let foreign_columns = decode_str_list(c)?;
-            let on_delete = FkAction::from_tag(c.u8()?);
-            let on_update = FkAction::from_tag(c.u8()?);
-            WalOp::AddForeignKey {
-                table,
-                fk: ForeignKey {
-                    name,
-                    columns,
-                    foreign_table,
-                    foreign_columns,
-                    on_delete,
-                    on_update,
-                },
-            }
-        }
+        OP_ADD_FOREIGN_KEY => decode_add_foreign_key(c)?,
         OP_DROP_CONSTRAINT => WalOp::DropConstraint {
             table: c.str()?,
             name: c.str()?,
@@ -606,6 +587,28 @@ fn decode_foreign_keys(c: &mut Cursor) -> Result<Vec<ForeignKey>> {
         });
     }
     Ok(foreign_keys)
+}
+
+/// Decode an `AddForeignKey` op body (#133): table + one FK with its actions.
+fn decode_add_foreign_key(c: &mut Cursor) -> Result<WalOp> {
+    let table = c.str()?;
+    let name = c.str()?;
+    let foreign_table = c.str()?;
+    let columns = decode_str_list(c)?;
+    let foreign_columns = decode_str_list(c)?;
+    let on_delete = FkAction::from_tag(c.u8()?);
+    let on_update = FkAction::from_tag(c.u8()?);
+    Ok(WalOp::AddForeignKey {
+        table,
+        fk: ForeignKey {
+            name,
+            columns,
+            foreign_table,
+            foreign_columns,
+            on_delete,
+            on_update,
+        },
+    })
 }
 
 /// Decode the #133 per-FK action section, if present. A record written before
