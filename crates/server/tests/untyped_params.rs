@@ -365,3 +365,34 @@ fn declared_oids_still_win_at_bind() {
         vec![Some("5".into()), Some("05".into())]
     );
 }
+
+#[test]
+fn untyped_params_resolve_to_temporal_columns_and_casts() {
+    // #161 x #137: a date/time column or cast types an OID-0 parameter as its
+    // temporal OID, and the value decodes through the temporal path.
+    const DATE: i32 = 1082;
+    const TIMESTAMPTZ: i32 = 1184;
+    let addr = start_server();
+    let mut c = Client::connect(&addr);
+    ok(&c.simple("CREATE TABLE ev (id INTEGER PRIMARY KEY, at TIMESTAMP WITH TIME ZONE, d DATE)"));
+    assert_eq!(
+        c.describe_params("INSERT INTO ev VALUES ($1, $2, $3)", &[0, 0, 0]),
+        vec![INT8, TIMESTAMPTZ, DATE]
+    );
+    assert_eq!(
+        c.describe_params("SELECT $1::date, $2::bytea", &[0, 0]),
+        vec![DATE, 17]
+    );
+    ok(&c.untyped(
+        "INSERT INTO ev VALUES ($1, $2, $3)",
+        &["1", "2021-07-04 12:30:45+00", "2021-07-04"],
+    ));
+    let r = c.simple("SELECT d FROM ev WHERE id = 1");
+    assert_eq!(one(&r), vec![Some("2021-07-04".into())]);
+    // A malformed date for an inferred date column is rejected, not stored.
+    let r = c.untyped(
+        "INSERT INTO ev (id, d) VALUES ($1, $2)",
+        &["2", "not-a-date"],
+    );
+    assert!(!error_codes(&r).is_empty(), "{r:?}");
+}

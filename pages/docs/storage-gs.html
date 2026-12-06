@@ -38,6 +38,10 @@
 using db = open("gs://my-bucket/mydb");</code></pre>
 <pre data-lang="bash"><code>cargo run -p twill-server -- --listen 0.0.0.0:5433 --db gs://my-bucket/mydb</code></pre>
 <p><strong>Breakdown:</strong> <code>gs://&lt;bucket&gt;/&lt;db-prefix&gt;</code> names the GCS bucket and key prefix. The scheme is the only thing selecting this backend.</p>
+<div class="callout warning">
+<p class="callout-title">Status: no native GCS client yet</p>
+<p>Today <code>gs://bucket/db</code> runs the object-storage backend over the directory-backed object floor rooted at <code>$TWILL_OBJECT_ROOT</code> (default: a temp dir) — the same code path a native client will use, but not a direct GCS connection. Pointing <code>TWILL_OBJECT_ROOT</code> at a Cloud Storage FUSE mount works for development, but the floor's compare-and-swap lock is not shared across machines through FUSE, so two overlapping instances are not fenced. For a production single writer on Cloud Run today, use <code>file://</code> on a Filestore (NFS) volume — see <a href="deploy-cloud-run.html">Deploy on Cloud Run</a>. A native client using GCS conditional writes (<code>ifGenerationMatch</code>) is a tracked follow-up.</p>
+</div>
 </section>
 
 <section>
@@ -56,8 +60,10 @@ using db = open("gs://my-bucket/mydb");</code></pre>
 <h2>What you gain (same as S3)</h2>
 <ul>
 <li><strong>Scale-to-zero</strong> — stateless compute idling to nothing; cold starts warm by WAL replay. See <a href="scale-to-zero.html">Scale-to-zero</a>.</li>
-<li><strong>Durable single-writer lease</strong> — CAS-epoch fencing against split brain.</li>
+<li><strong>Durable single-writer lease</strong> — CAS-epoch fencing against split brain, with a lease handoff for rollouts: <code>lease=wait|takeover|fail</code>, <code>lease_ttl_ms</code>, and <code>drain()</code> on SIGTERM. See <a href="deploy-cloud-run.html">Deploy on Cloud Run</a>.</li>
+<li><strong>Cold starts read the whole commit log</strong> — one GET per commit-log segment, twice per open; budget ~70 ms per commit ever made under a same-region GCS latency model. See the <a href="deploy-cloud-run.html#cold-start-budget">cold-start budget</a>.</li>
 <li><strong>Copy-on-write branching</strong> — child key-prefix overlays, no page copies. See <a href="branching.html">Branching</a>.</li>
+<li><strong>Read-only snapshots</strong> — <code>gs://bucket/db?mode=ro</code> (or <code>twilldb … --read-only</code>) reads a live database beside its writer without taking the lease; each open is a cold replay of the commit log (one LIST + a GET per segment). See <a href="read-only.html">Read-only snapshots</a>.</li>
 </ul>
 </section>
 

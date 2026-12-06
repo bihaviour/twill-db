@@ -13,7 +13,7 @@
 //! clients like node-postgres send for every value.
 
 use crate::types::{
-    decode_param, OID_BOOL, OID_BYTEA, OID_FLOAT8, OID_INT4, OID_INT8, OID_NUMERIC, OID_TEXT,
+    decode_param_typed, OID_BOOL, OID_BYTEA, OID_FLOAT8, OID_INT4, OID_INT8, OID_NUMERIC, OID_TEXT,
 };
 use engine::{ColumnType, Decimal, Value};
 
@@ -76,6 +76,9 @@ fn param_type_oid(ty: ColumnType) -> Option<i32> {
         ColumnType::Numeric(_) => Some(OID_NUMERIC),
         ColumnType::Text => Some(OID_TEXT),
         ColumnType::Blob => Some(OID_BYTEA),
+        // A date/time column (#137): its OID routes through the temporal
+        // decoder (`types::decode_param_typed`), text or binary.
+        ColumnType::Temporal(_) => Some(crate::types::column_type_oid(ty)),
         ColumnType::Vector(_) => None,
     }
 }
@@ -95,7 +98,9 @@ pub fn decode_typed(
         return Ok(Value::Null);
     };
     if !is_modelled(oid) {
-        return Ok(decode_param(bytes, format));
+        // Date/time OIDs (#137) decode in `types`; the rest fall back to the
+        // untyped heuristic there.
+        return Ok(decode_param_typed(bytes, format, oid));
     }
     if format == 1 {
         decode_binary(b, oid).ok_or_else(|| {

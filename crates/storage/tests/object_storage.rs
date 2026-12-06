@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use twill_storage::conformance::run_conformance;
 use twill_storage::{
-    block_on, FsObjectStore, MemObjectStore, ObjectConfig, ObjectError, ObjectStorage, ObjectStore,
-    PageId, Storage, StorageError, WalRecord, WriterId,
+    block_on, FsObjectStore, Lsn, MemObjectStore, ObjectConfig, ObjectError, ObjectStorage,
+    ObjectStore, PageId, Storage, StorageError, WalRecord, WriterId,
 };
 
 fn unique_root(tag: &str) -> std::path::PathBuf {
@@ -87,9 +87,14 @@ fn two_writers_resolve_to_one_survivor_via_cas() {
     );
     block_on(b.append_wal(&tb, &[rec("from-B")])).expect("current writer commits");
 
-    // Exactly one segment exists in the log — no split-brain double-claim.
+    // Exactly one data record exists in the log — no split-brain double-claim.
+    // (B's take-over of A's live lease also seals the tail with one empty
+    // barrier segment, #141, so the log holds that barrier plus B's data.)
     let segs = block_on(store.list("db/test/log/")).unwrap();
-    assert_eq!(segs.len(), 1, "single legitimate writer => one log slot");
+    assert_eq!(segs.len(), 2, "one take-over barrier + one data segment");
+    let wal = block_on(b.scan_wal(Lsn::ZERO)).unwrap();
+    assert_eq!(wal.len(), 1, "single legitimate writer => one record");
+    assert_eq!(wal[0].record.bytes, b"from-B".to_vec());
 }
 
 #[test]

@@ -4,10 +4,11 @@
 //! DML + queries + transaction control); anything outside it is rejected with
 //! `ENGINE_ERR_SQL` rather than silently mis-parsed.
 
-use crate::catalog::PolicyCommand;
+use crate::catalog::{FkAction, PolicyCommand};
 use crate::decimal::{check_typmod, Decimal};
 use crate::error::{EngineError, Result};
 use crate::lex::{lex, Tok};
+use crate::temporal::TemporalKind;
 use crate::value::{ColumnType, Value};
 use crate::vector::{IndexParams, Metric};
 
@@ -38,12 +39,20 @@ pub enum Stmt {
     DropTable {
         name: String,
         if_exists: bool,
+        /// `DROP TABLE … CASCADE` (#133): also drop the foreign-key constraints
+        /// of other tables that reference it (the referencing tables stay).
+        cascade: bool,
     },
     CreateIndex {
         name: String,
         table: String,
         column: String,
         params: IndexParams,
+        if_not_exists: bool,
+    },
+    /// `CREATE [UNIQUE] INDEX … [USING btree] (keys) [WHERE …]` (#134).
+    CreateBtreeIndex {
+        def: Box<crate::btree::BtreeDef>,
         if_not_exists: bool,
     },
     DropIndex {
@@ -100,8 +109,8 @@ pub enum Stmt {
     Explain(Box<Stmt>),
     /// `CREATE [OR REPLACE] VIEW name [(cols)] AS <select>` (deferred 6B item).
     /// `sql` is the full statement text, stored verbatim so the view can be
-    /// re-parsed on WAL replay (a new additive durable catalog fact). DDL stays
-    /// autocommit-only.
+    /// re-parsed on WAL replay (a new additive durable catalog fact). DDL is
+    /// transactional (#136, see `ddl.rs`).
     CreateView {
         name: String,
         query: Box<SelectStmt>,
@@ -118,7 +127,7 @@ pub enum Stmt {
     /// `SET twill.rls.bypass`) that the connection applies to its principal
     /// (Phase 7 RLS). Other `SET`/`PRAGMA`/… variants stay [`Stmt::Noop`].
     SetSession(SessionSet),
-    /// `CREATE POLICY … ON <table> …` (Phase 7 RLS). DDL, autocommit-only.
+    /// `CREATE POLICY … ON <table> …` (Phase 7 RLS). DDL, transactional (#136).
     CreatePolicy(PolicyDef),
     /// `DROP POLICY [IF EXISTS] <name> ON <table>` (Phase 7 RLS).
     DropPolicy {
@@ -137,6 +146,9 @@ pub enum SessionSet {
     Claims(Option<String>),
     /// `SET twill.rls.bypass = on|off` — the explicit RLS bypass.
     Bypass(bool),
+    /// `SET TIME ZONE …` / `SET timezone = …` (#137); `None` resets to UTC.
+    /// The spec has already been validated by the parser.
+    TimeZone(Option<String>),
 }
 
 /// A parsed `CREATE POLICY` (Phase 7 RLS). The `using`/`check` predicates are the
@@ -194,9 +206,11 @@ pub struct ColumnSpec {
     /// An inline `REFERENCES <table>[(<col>)]` constraint: the referenced table
     /// and, optionally, the referenced column (defaulting to its primary key).
     pub references: Option<(String, Option<String>)>,
+    /// The inline reference's `(ON DELETE, ON UPDATE)` actions (#133).
+    pub ref_actions: (FkAction, FkAction),
 }
 
-/// One `ALTER TABLE` action (stage 6D). DDL stays autocommit-only.
+/// One `ALTER TABLE` action (stage 6D). Transactional like all DDL (#136).
 #[derive(Debug)]
 pub enum AlterAction {
     AddColumn(ColumnSpec),
@@ -213,6 +227,13 @@ pub enum AlterAction {
     },
     /// `{ENABLE|DISABLE} ROW LEVEL SECURITY` (Phase 7 RLS).
     SetRls(bool),
+    /// `ADD [CONSTRAINT n] FOREIGN KEY (…) REFERENCES …` (#133).
+    AddForeignKey(ForeignKeySpec),
+    /// `DROP CONSTRAINT [IF EXISTS] n` (#133; foreign keys only).
+    DropConstraint {
+        name: String,
+        if_exists: bool,
+    },
 }
 
 /// A foreign key as parsed from `CREATE TABLE` (inline or table-level). The
@@ -224,6 +245,8 @@ pub struct ForeignKeySpec {
     pub columns: Vec<String>,
     pub foreign_table: String,
     pub foreign_columns: Vec<String>,
+    pub on_delete: FkAction,
+    pub on_update: FkAction,
 }
 
 #[derive(Debug, Clone)]
@@ -443,6 +466,9 @@ pub enum Expr {
         query: Box<SelectStmt>,
         negated: bool,
     },
+    /// A window function call `f(…) OVER (…)` (#138). Valid only in the select
+    /// list / ORDER BY; evaluated by `window.rs`.
+    Window(Box<crate::window::WindowCall>),
 }
 
 /// The storage class a `::type` cast coerces to. Types we don't specifically
@@ -456,6 +482,12 @@ pub enum CastTarget {
     Bool,
     /// `::numeric` / `::numeric(p,s)` / `::decimal(p,s)` — exact decimal (#135).
     Numeric(Option<(u16, u16)>),
+    /// `::bytea` (#140): Postgres hex-format text (`'\\x0aff'`) decodes to a
+    /// blob, so a logical dump's blob literals restore; other text keeps the
+    /// pre-#140 text pass-through.
+    Bytea,
+    /// `::date` / `::timestamp[tz]` / `::time` / `::interval` (#137).
+    Temporal(TemporalKind),
     Passthrough,
 }
 
@@ -468,8 +500,14 @@ impl CastTarget {
             "real" | "float" | "float4" | "float8" | "double" => CastTarget::Real,
             "numeric" | "decimal" | "dec" => CastTarget::Numeric(None),
             "text" | "varchar" | "character" | "char" | "name" | "json" | "jsonb" | "uuid"
-            | "citext" | "bytea" | "bpchar" => CastTarget::Text,
+            | "citext" | "bpchar" => CastTarget::Text,
+            "bytea" => CastTarget::Bytea,
             "bool" | "boolean" => CastTarget::Bool,
+            "date" => CastTarget::Temporal(TemporalKind::Date),
+            "time" | "timetz" => CastTarget::Temporal(TemporalKind::Time),
+            "timestamp" => CastTarget::Temporal(TemporalKind::Timestamp),
+            "timestamptz" => CastTarget::Temporal(TemporalKind::TimestampTz),
+            "interval" => CastTarget::Temporal(TemporalKind::Interval),
             _ => CastTarget::Passthrough,
         }
     }
@@ -687,6 +725,9 @@ struct Parser {
     max_param: usize,
     /// Index assigned to each `:name`, so a repeated name reuses its slot.
     named_params: std::collections::HashMap<String, usize>,
+    /// The `WINDOW` definitions of the select core parsed last, so the
+    /// enclosing `select()` can resolve `OVER name` in its `ORDER BY` (#138).
+    window_defs: Vec<(String, crate::window::WindowSpec)>,
 }
 
 impl Parser {
@@ -698,6 +739,7 @@ impl Parser {
             next_param: 1,
             max_param: 0,
             named_params: std::collections::HashMap::new(),
+            window_defs: Vec::new(),
         }
     }
 
@@ -833,7 +875,10 @@ impl Parser {
 
     fn statement(&mut self) -> Result<Stmt> {
         if self.is_kw("create") {
-            if self.next_is_kw("index") {
+            if self.next_is_kw("index")
+                || (self.next_is_kw("unique")
+                    && matches!(self.toks.get(self.pos + 2), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("index")))
+            {
                 self.create_index()
             } else if self.next_is_kw("policy") {
                 self.create_policy()
@@ -929,7 +974,20 @@ impl Parser {
             self.skip_to_end();
             return Ok(Stmt::SetSession(SessionSet::Role(role)));
         }
+        if self.is_kw("time") && self.next_is_kw("zone") {
+            self.bump();
+            self.bump();
+            let tz = self.time_zone_value()?;
+            self.skip_to_end();
+            return Ok(Stmt::SetSession(SessionSet::TimeZone(tz)));
+        }
         let name = self.dotted_name().to_ascii_lowercase();
+        if name == "timezone" {
+            let _ = self.skip(Tok::Eq) || self.eat_kw("to");
+            let tz = self.time_zone_value()?;
+            self.skip_to_end();
+            return Ok(Stmt::SetSession(SessionSet::TimeZone(tz)));
+        }
         let stmt = match name.as_str() {
             // The trusted claims blob (`request.jwt.claims` is PostgREST's GUC).
             "twill.jwt.claims" | "request.jwt.claims" => {
@@ -967,8 +1025,13 @@ impl Parser {
             self.skip_to_end();
             return Ok(Stmt::SetSession(SessionSet::Role(None)));
         }
+        if self.is_kw("time") && self.next_is_kw("zone") {
+            self.skip_to_end();
+            return Ok(Stmt::SetSession(SessionSet::TimeZone(None)));
+        }
         let name = self.dotted_name().to_ascii_lowercase();
         let stmt = match name.as_str() {
+            "timezone" => Stmt::SetSession(SessionSet::TimeZone(None)),
             "twill.jwt.claims" | "request.jwt.claims" => Stmt::SetSession(SessionSet::Claims(None)),
             "twill.rls.bypass" => Stmt::SetSession(SessionSet::Bypass(false)),
             VECTOR_EF_SEARCH_GUC => Stmt::SetVectorEf(None),
@@ -999,6 +1062,58 @@ impl Parser {
     }
 
     /// Read a `SET name [=|TO] value` right-hand side as a single value token.
+    /// The value of `SET TIME ZONE` / `SET timezone`: a zone string or word
+    /// (validated now), `LOCAL`/`DEFAULT` (→ UTC), a signed number of hours or
+    /// an `INTERVAL '…'` (ISO east-positive offsets, as in Postgres).
+    fn time_zone_value(&mut self) -> Result<Option<String>> {
+        let neg = self.skip(Tok::Minus);
+        let _ = !neg && self.skip(Tok::Plus);
+        let spec = match self.bump() {
+            Tok::Int(n) => {
+                let h = if neg { -n } else { n };
+                return Ok(Some(crate::tz::posix_for_iso_offset(h * 3600)));
+            }
+            Tok::Real(r) => {
+                let h: f64 = r.parse().unwrap_or(0.0);
+                let secs = (h * 3600.0).round() as i64;
+                return Ok(Some(crate::tz::posix_for_iso_offset(if neg {
+                    -secs
+                } else {
+                    secs
+                })));
+            }
+            Tok::Word(w)
+                if w.eq_ignore_ascii_case("local") || w.eq_ignore_ascii_case("default") =>
+            {
+                return Ok(None)
+            }
+            Tok::Word(w) if w.eq_ignore_ascii_case("interval") => {
+                let Tok::Str(text) = self.bump() else {
+                    return Err(EngineError::sql("expected an interval string"));
+                };
+                // An optional `HOUR TO MINUTE` qualifier.
+                while matches!(self.peek(), Tok::Word(_)) {
+                    self.bump();
+                }
+                let iv = crate::temporal::parse_interval(&text)?;
+                let off = iv.micros / crate::temporal::USECS_PER_SEC;
+                return Ok(Some(crate::tz::posix_for_iso_offset(off)));
+            }
+            Tok::Str(s) | Tok::Word(s) => s,
+            other => {
+                return Err(EngineError::sql(format!(
+                    "invalid value for parameter \"TimeZone\": {other:?}"
+                )))
+            }
+        };
+        if crate::tz::resolve(&spec).is_none() {
+            return Err(EngineError::sql(format!(
+                "invalid value for parameter \"TimeZone\": \"{spec}\""
+            )));
+        }
+        Ok(Some(spec))
+    }
+
     fn read_set_value(&mut self) -> SetVal {
         let _ = self.skip(Tok::Eq) || self.eat_kw("to");
         match self.peek().clone() {
@@ -1125,6 +1240,8 @@ impl Parser {
                         columns: vec![col.name.clone()],
                         foreign_table: ft,
                         foreign_columns: fc.into_iter().collect(),
+                        on_delete: col.ref_actions.0,
+                        on_update: col.ref_actions.1,
                     });
                 }
                 if let Some(c) = &col.check_sql {
@@ -1159,15 +1276,9 @@ impl Parser {
         let _ = self.eat_kw("if") && self.eat_kw("exists");
         let table = self.ident()?;
         let action = if self.eat_kw("add") {
-            let _ = self.eat_kw("column");
-            AlterAction::AddColumn(self.column_spec()?)
+            self.alter_add()?
         } else if self.eat_kw("drop") {
-            let _ = self.eat_kw("column");
-            let if_exists = self.eat_kw("if") && self.eat_kw("exists");
-            AlterAction::DropColumn {
-                name: self.ident()?,
-                if_exists,
-            }
+            self.alter_drop()?
         } else if self.eat_kw("rename") {
             if self.eat_kw("to") {
                 AlterAction::RenameTable { to: self.ident()? }
@@ -1198,31 +1309,44 @@ impl Parser {
         Ok(Stmt::AlterTable { table, action })
     }
 
+    /// `ALTER TABLE … ADD`: a column, or a foreign-key constraint (#133).
+    fn alter_add(&mut self) -> Result<AlterAction> {
+        if self.is_kw("constraint") || self.is_kw("foreign") {
+            return self.alter_add_constraint();
+        }
+        let _ = self.eat_kw("column");
+        Ok(AlterAction::AddColumn(self.column_spec()?))
+    }
+
+    /// `ALTER TABLE … DROP`: `CONSTRAINT [IF EXISTS] n` (#133) or `[COLUMN]
+    /// [IF EXISTS] c`.
+    fn alter_drop(&mut self) -> Result<AlterAction> {
+        if self.eat_kw("constraint") {
+            let if_exists = self.eat_kw("if") && self.eat_kw("exists");
+            let name = self.ident()?;
+            // `RESTRICT` is the default; `CASCADE` has nothing further to drop
+            // for a foreign key, so both are accepted.
+            let _ = self.eat_kw("restrict") || self.eat_kw("cascade");
+            return Ok(AlterAction::DropConstraint { name, if_exists });
+        }
+        let _ = self.eat_kw("column");
+        let if_exists = self.eat_kw("if") && self.eat_kw("exists");
+        Ok(AlterAction::DropColumn {
+            name: self.ident()?,
+            if_exists,
+        })
+    }
+
     fn column_spec(&mut self) -> Result<ColumnSpec> {
         let name = self.ident()?;
         // Optional type name (one or more words, optional (n) / (n,m)). SERIAL
         // family declares an integer autoincrement column.
-        let mut ty = ColumnType::Text;
-        let mut autoincrement = false;
-        if let Some(w) = self.peek_word() {
-            if !is_constraint_kw(w) {
-                let tyname = self.ident()?;
-                if is_serial_type(&tyname) {
-                    ty = ColumnType::Integer;
-                    autoincrement = true;
-                } else {
-                    ty = ColumnType::from_sql(&tyname);
-                }
-                // Multi-word type names (`double precision`, `character
-                // varying`, `timestamp with time zone`) — same as `::` casts.
-                self.eat_type_modifiers(&tyname);
-                ty = self.parse_type_size(ty)?;
-            }
-        }
+        let (ty, mut autoincrement) = self.column_type()?;
         let mut primary_key = false;
         let mut not_null = false;
         let mut unique = false;
         let mut references = None;
+        let mut ref_actions = (FkAction::NoAction, FkAction::NoAction);
         let mut default_sql = None;
         let mut check_sql = None;
         loop {
@@ -1249,6 +1373,7 @@ impl Parser {
                 check_sql = Some(self.capture_paren_expr_sql()?);
             } else if self.eat_kw("references") {
                 references = Some(self.references_target()?);
+                ref_actions = self.ref_actions()?;
             } else if self.eat_kw("collate") {
                 let _ = self.ident()?; // collation name accepted and ignored
             } else if self.eat_kw("generated") {
@@ -1267,6 +1392,7 @@ impl Parser {
             default_sql,
             check_sql,
             references,
+            ref_actions,
         })
     }
 
@@ -1301,6 +1427,93 @@ impl Parser {
         Ok((table, column))
     }
 
+    /// The optional clauses after a `REFERENCES` target (#133): `MATCH SIMPLE`,
+    /// `ON DELETE <action>`, `ON UPDATE <action>` in any order, plus the
+    /// non-deferrable spellings. Returns `(on_delete, on_update)`, defaulting to
+    /// `NO ACTION`. `MATCH FULL`/`PARTIAL` and deferrable constraints are
+    /// rejected as unsupported rather than silently weakened.
+    fn ref_actions(&mut self) -> Result<(FkAction, FkAction)> {
+        let mut on_delete = FkAction::NoAction;
+        let mut on_update = FkAction::NoAction;
+        loop {
+            if self.eat_kw("match") {
+                if !self.eat_kw("simple") {
+                    return Err(EngineError::sql(
+                        "foreign key MATCH FULL / MATCH PARTIAL is not supported (MATCH SIMPLE only)",
+                    ));
+                }
+            } else if self.is_kw("on") {
+                let is_delete = self.next_is_kw("delete");
+                if !is_delete && !self.next_is_kw("update") {
+                    break;
+                }
+                self.bump();
+                self.bump();
+                let action = self.fk_action()?;
+                if is_delete {
+                    on_delete = action;
+                } else {
+                    on_update = action;
+                }
+            } else if self.is_kw("not") && self.next_is_kw("deferrable") {
+                self.bump();
+                self.bump();
+            } else if self.is_kw("deferrable") {
+                return Err(EngineError::sql(
+                    "DEFERRABLE foreign keys are not supported",
+                ));
+            } else if self.eat_kw("initially") {
+                if !self.eat_kw("immediate") {
+                    return Err(EngineError::sql(
+                        "INITIALLY DEFERRED foreign keys are not supported",
+                    ));
+                }
+            } else {
+                break;
+            }
+        }
+        Ok((on_delete, on_update))
+    }
+
+    /// One referential action: `NO ACTION | RESTRICT | CASCADE | SET NULL | SET DEFAULT`.
+    fn fk_action(&mut self) -> Result<FkAction> {
+        if self.eat_kw("no") {
+            self.expect_kw("action")?;
+            Ok(FkAction::NoAction)
+        } else if self.eat_kw("restrict") {
+            Ok(FkAction::Restrict)
+        } else if self.eat_kw("cascade") {
+            Ok(FkAction::Cascade)
+        } else if self.eat_kw("set") {
+            if self.eat_kw("null") {
+                Ok(FkAction::SetNull)
+            } else if self.eat_kw("default") {
+                Ok(FkAction::SetDefault)
+            } else {
+                Err(EngineError::sql("expected NULL or DEFAULT after SET"))
+            }
+        } else {
+            Err(EngineError::sql(format!(
+                "expected a referential action (NO ACTION, RESTRICT, CASCADE, SET NULL, SET DEFAULT), found {:?}",
+                self.peek()
+            )))
+        }
+    }
+
+    /// `ALTER TABLE … ADD [CONSTRAINT n] FOREIGN KEY (cols) REFERENCES t [(cols)]
+    /// [actions]` (#133). Other table constraints are not addable after creation.
+    fn alter_add_constraint(&mut self) -> Result<AlterAction> {
+        let (mut fks, mut pks, mut uniques, mut checks) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        self.table_constraint(&mut fks, &mut pks, &mut uniques, &mut checks)?;
+        match fks.pop() {
+            Some(fk) => Ok(AlterAction::AddForeignKey(fk)),
+            None => Err(EngineError::sql(
+                "ALTER TABLE … ADD CONSTRAINT supports FOREIGN KEY only (PRIMARY KEY / UNIQUE / CHECK are not supported after CREATE TABLE)",
+            )),
+        }
+    }
+
     /// Does the next token begin a table-level constraint clause?
     fn peek_table_constraint(&self) -> bool {
         self.peek_word().is_some_and(|w| {
@@ -1333,11 +1546,14 @@ impl Parser {
             } else {
                 Vec::new()
             };
+            let (on_delete, on_update) = self.ref_actions()?;
             fks.push(ForeignKeySpec {
                 name,
                 columns,
                 foreign_table,
                 foreign_columns,
+                on_delete,
+                on_update,
             });
             return Ok(());
         }
@@ -1370,6 +1586,53 @@ impl Parser {
     /// Parse an optional `(n)` / `(p,s)` type suffix. For a vector type the first
     /// integer is the declared dimension; for any other type the suffix is parsed
     /// and ignored (affinity is name-based).
+    /// `TIMESTAMP [(p)] WITH[OUT] TIME ZONE` / `TIME … ZONE` (#137): the
+    /// trailing words pick `timestamptz` (or keep the zone-less type).
+    /// The optional type name of a column definition (one or more words,
+    /// optional `(n)` / `(n,m)`) and whether it is a SERIAL-family
+    /// autoincrement integer. No type word means TEXT affinity.
+    fn column_type(&mut self) -> Result<(ColumnType, bool)> {
+        match self.peek_word() {
+            Some(w) if !is_constraint_kw(w) => {}
+            _ => return Ok((ColumnType::Text, false)),
+        }
+        let tyname = self.ident()?;
+        let serial = is_serial_type(&tyname);
+        let mut ty = if serial {
+            ColumnType::Integer
+        } else {
+            ColumnType::from_sql(&tyname)
+        };
+        // Multi-word type names (`double precision`, `character varying`,
+        // `timestamp with time zone`) — same as `::` casts. The zone words
+        // decide the kind, so `with time zone` must not be dropped.
+        if self.eat_type_modifiers(&tyname) && ty == ColumnType::Temporal(TemporalKind::Timestamp) {
+            ty = ColumnType::Temporal(TemporalKind::TimestampTz);
+        }
+        ty = self.parse_type_size(ty)?;
+        Ok((self.temporal_type_suffix(ty), serial))
+    }
+
+    fn temporal_type_suffix(&mut self, ty: ColumnType) -> ColumnType {
+        let ColumnType::Temporal(k @ (TemporalKind::Timestamp | TemporalKind::Time)) = ty else {
+            return ty;
+        };
+        let with = if self.is_kw("with") && self.next_is_kw("time") {
+            true
+        } else if self.is_kw("without") && self.next_is_kw("time") {
+            false
+        } else {
+            return ty;
+        };
+        self.bump();
+        self.bump();
+        let _ = self.eat_kw("zone");
+        match (k, with) {
+            (TemporalKind::Timestamp, true) => ColumnType::Temporal(TemporalKind::TimestampTz),
+            _ => ty,
+        }
+    }
+
     fn parse_type_size(&mut self, ty: ColumnType) -> Result<ColumnType> {
         if !self.skip(Tok::LParen) {
             return Ok(ty);
@@ -1398,11 +1661,15 @@ impl Parser {
         Ok(ty)
     }
 
-    /// `CREATE INDEX [IF NOT EXISTS] name ON table USING hnsw (col [opclass])
+    /// `CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] [name] ON table
+    /// [USING btree|hnsw] (…)`. B-tree (the default, #134) takes key expressions
+    /// and an optional partial `WHERE`; HNSW takes `(col [opclass])
     /// [WITH (m=.., ef_construction=.., ef_search=.., metric='cosine')]`.
     fn create_index(&mut self) -> Result<Stmt> {
         self.expect_kw("create")?;
+        let unique = self.eat_kw("unique");
         self.expect_kw("index")?;
+        let _ = self.eat_kw("concurrently");
         let if_not_exists = if self.eat_kw("if") {
             self.expect_kw("not")?;
             self.expect_kw("exists")?;
@@ -1410,16 +1677,31 @@ impl Parser {
         } else {
             false
         };
-        let name = self.ident()?;
+        // Postgres allows omitting the name: `CREATE INDEX ON t (…)`.
+        let name = if self.is_kw("on") {
+            None
+        } else {
+            Some(self.ident()?)
+        };
         self.expect_kw("on")?;
         let table = self.ident()?;
-        self.expect_kw("using")?;
-        let method = self.ident()?;
+        let method = if self.eat_kw("using") {
+            self.ident()?
+        } else {
+            "btree".to_string()
+        };
+        if method.eq_ignore_ascii_case("btree") {
+            return self.btree_index(unique, name, table, if_not_exists);
+        }
         if !method.eq_ignore_ascii_case("hnsw") {
             return Err(EngineError::sql(format!(
-                "unsupported index method '{method}'; only HNSW is supported"
+                "unsupported index method '{method}'; supported: btree, hnsw"
             )));
         }
+        if unique {
+            return Err(EngineError::sql("an HNSW index cannot be UNIQUE"));
+        }
+        let name = name.ok_or_else(|| EngineError::sql("an HNSW index needs a name"))?;
         self.expect(Tok::LParen)?;
         let column = self.ident()?;
         let mut params = IndexParams::default();
@@ -1439,6 +1721,74 @@ impl Parser {
             table,
             column,
             params,
+            if_not_exists,
+        })
+    }
+
+    /// The B-tree tail of `CREATE INDEX` (#134): `(key [ASC|DESC] [NULLS
+    /// FIRST|LAST], …) [WHERE predicate]`. A key is a column or a parenthesized
+    /// expression; a trailing `*_ops` opclass is accepted and ignored.
+    fn btree_index(
+        &mut self,
+        unique: bool,
+        name: Option<String>,
+        table: String,
+        if_not_exists: bool,
+    ) -> Result<Stmt> {
+        use crate::btree::{BtreeDef, BtreeOrigin, KeyPart};
+        self.expect(Tok::LParen)?;
+        let mut keys = Vec::new();
+        loop {
+            let expr = self.expr()?;
+            if self
+                .peek_word()
+                .is_some_and(|w| w.to_ascii_lowercase().ends_with("_ops"))
+            {
+                self.bump();
+            }
+            let desc = if self.eat_kw("desc") {
+                true
+            } else {
+                let _ = self.eat_kw("asc");
+                false
+            };
+            // Default NULL placement mirrors ORDER BY (first on ASC, last on DESC).
+            let mut nulls_first = !desc;
+            if self.eat_kw("nulls") {
+                if self.eat_kw("first") {
+                    nulls_first = true;
+                } else {
+                    self.expect_kw("last")?;
+                    nulls_first = false;
+                }
+            }
+            keys.push(KeyPart {
+                expr,
+                desc,
+                nulls_first,
+            });
+            if !self.skip(Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(Tok::RParen)?;
+        let predicate = if self.eat_kw("where") {
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        let sql = self.src.trim().trim_end_matches(';').trim().to_string();
+        let name = name.unwrap_or_else(|| crate::btree::default_name(&table, &keys));
+        Ok(Stmt::CreateBtreeIndex {
+            def: Box::new(BtreeDef {
+                name,
+                table,
+                unique,
+                keys,
+                predicate,
+                origin: BtreeOrigin::User,
+                sql,
+            }),
             if_not_exists,
         })
     }
@@ -1516,7 +1866,15 @@ impl Parser {
             false
         };
         let name = self.ident()?;
-        Ok(Stmt::DropTable { name, if_exists })
+        let cascade = self.eat_kw("cascade");
+        if !cascade {
+            let _ = self.eat_kw("restrict");
+        }
+        Ok(Stmt::DropTable {
+            name,
+            if_exists,
+            cascade,
+        })
     }
 
     /// Whether the `CREATE` at the cursor introduces a view: `CREATE [OR REPLACE]
@@ -1806,6 +2164,7 @@ impl Parser {
         let with = self.parse_with()?;
         let mut q = self.select_core()?;
         q.with = with;
+        let window_defs = std::mem::take(&mut self.window_defs);
         loop {
             let op = if self.eat_kw("union") {
                 SetOp::Union
@@ -1833,6 +2192,7 @@ impl Parser {
             });
         }
         q.order_by = self.parse_order_by()?;
+        crate::window::resolve_named_keys(&mut q.order_by, &window_defs)?;
         let (limit, offset) = self.parse_limit_offset()?;
         q.limit = limit;
         q.offset = offset;
@@ -1897,6 +2257,21 @@ impl Parser {
         } else {
             None
         };
+        // `WINDOW w AS (…), …` — named windows, resolved into the calls here.
+        let mut defs: Vec<(String, crate::window::WindowSpec)> = Vec::new();
+        if self.eat_kw("window") {
+            loop {
+                let name = self.ident()?;
+                self.expect_kw("as")?;
+                let spec = self.window_spec()?;
+                defs.push((name, crate::window::resolve_def(spec, &defs)?));
+                if !self.skip(Tok::Comma) {
+                    break;
+                }
+            }
+        }
+        crate::window::resolve_named_items(&mut items, &defs)?;
+        self.window_defs = defs;
         Ok(SelectStmt {
             with: Vec::new(),
             distinct,
@@ -2446,7 +2821,7 @@ impl Parser {
     }
 
     fn mul_expr(&mut self) -> Result<Expr> {
-        let mut left = self.unary_expr()?;
+        let mut left = self.at_tz_expr()?;
         loop {
             let op = match self.peek() {
                 Tok::Star => BinOp::Mul,
@@ -2455,7 +2830,7 @@ impl Parser {
                 _ => break,
             };
             self.bump();
-            let right = self.unary_expr()?;
+            let right = self.at_tz_expr()?;
             left = Expr::Binary {
                 op,
                 l: Box::new(left),
@@ -2463,6 +2838,24 @@ impl Parser {
             };
         }
         Ok(left)
+    }
+
+    /// `expr AT TIME ZONE zone` (#137) — left-associative, binding tighter
+    /// than `*` and looser than unary minus, as in Postgres. Desugars to the
+    /// `timezone(zone, expr)` function.
+    fn at_tz_expr(&mut self) -> Result<Expr> {
+        let mut e = self.unary_expr()?;
+        while self.is_kw("at") && self.next_is_kw("time") {
+            self.bump();
+            self.bump();
+            self.expect_kw("zone")?;
+            let zone = self.unary_expr()?;
+            e = Expr::Func {
+                name: "timezone".to_string(),
+                args: vec![zone, e],
+            };
+        }
+        Ok(e)
     }
 
     fn unary_expr(&mut self) -> Result<Expr> {
@@ -2482,7 +2875,16 @@ impl Parser {
     /// Parse a primary then any trailing `::type` casts (left-associative; binds
     /// tighter than unary minus, matching Postgres so `-1::int` == `-(1::int)`).
     fn cast_expr(&mut self) -> Result<Expr> {
-        let mut e = self.primary()?;
+        // Date/time typed literals and niladic `CURRENT_*` (#137) first.
+        let word = self.peek_word().map(str::to_owned);
+        let temporal = match word {
+            Some(w) => self.temporal_primary(&w)?,
+            None => None,
+        };
+        let mut e = match temporal {
+            Some(e) => e,
+            None => self.primary()?,
+        };
         while self.skip(Tok::DColon) {
             let target = self.parse_cast_type()?;
             e = Expr::Cast {
@@ -2502,7 +2904,10 @@ impl Parser {
             word = self.ident()?; // schema-qualified: `pg_catalog.text`
         }
         let mut target = CastTarget::from_word(&word);
-        self.eat_type_modifiers(&word);
+        if self.eat_type_modifiers(&word) && target == CastTarget::Temporal(TemporalKind::Timestamp)
+        {
+            target = CastTarget::Temporal(TemporalKind::TimestampTz);
+        }
         if self.skip(Tok::LParen) {
             // precision/scale, e.g. `(255)` or `(10, 2)` — consume balanced
             let mut ints = Vec::new();
@@ -2527,26 +2932,139 @@ impl Parser {
 
     /// Consume the trailing words of a multi-word type name (e.g. the
     /// `precision` of `double precision`, the `with time zone` of `timestamp`).
-    fn eat_type_modifiers(&mut self, word: &str) {
-        match word.to_ascii_lowercase().as_str() {
+    /// Returns `true` when a `WITH TIME ZONE` suffix was consumed.
+    fn eat_type_modifiers(&mut self, word: &str) -> bool {
+        let lower = word.to_ascii_lowercase();
+        if matches!(lower.as_str(), "timestamp" | "time") && self.peek() == &Tok::LParen {
+            // `timestamp(3) with time zone`: precision before the zone words.
+            let _ = self.parse_type_size(ColumnType::Text);
+        }
+        if matches!(lower.as_str(), "timestamp" | "time") && self.is_kw("with") {
+            self.bump();
+            self.eat_kw("time");
+            self.eat_kw("zone");
+            return true;
+        }
+        match lower.as_str() {
             "double" => {
                 self.eat_kw("precision");
             }
             "character" | "bit" => {
                 self.eat_kw("varying");
             }
-            "timestamp" | "time" if self.eat_kw("with") || self.eat_kw("without") => {
+            "timestamp" | "time" if self.eat_kw("without") => {
                 self.eat_kw("time");
                 self.eat_kw("zone");
             }
             _ => {}
         }
+        false
     }
 
     /// Parse the argument list of a call; the function name `name` has been
     /// consumed and the cursor sits on `(`. Aggregate names produce
     /// [`Expr::Aggregate`]; everything else a scalar [`Expr::Func`].
     fn func_call(&mut self, name: String) -> Result<Expr> {
+        let call = self.plain_func_call(name)?;
+        if self.eat_kw("over") {
+            let spec = if self.peek() == &Tok::LParen {
+                self.window_spec()?
+            } else {
+                crate::window::WindowSpec {
+                    base: Some(self.ident()?),
+                    ..Default::default()
+                }
+            };
+            return crate::window::make_call(call, spec);
+        }
+        Ok(call)
+    }
+
+    /// `( [name] [PARTITION BY …] [ORDER BY …] [frame] )` — a window spec; the
+    /// cursor sits on `(`.
+    fn window_spec(&mut self) -> Result<crate::window::WindowSpec> {
+        use crate::window::WindowSpec;
+        self.expect(Tok::LParen)?;
+        let mut spec = WindowSpec::default();
+        if let Some(w) = self.peek_word() {
+            let clause = ["partition", "order", "rows", "range", "groups"]
+                .iter()
+                .any(|k| w.eq_ignore_ascii_case(k));
+            if !clause {
+                spec.base = Some(self.ident()?);
+            }
+        }
+        if self.eat_kw("partition") {
+            self.expect_kw("by")?;
+            loop {
+                spec.partition_by.push(self.expr()?);
+                if !self.skip(Tok::Comma) {
+                    break;
+                }
+            }
+        }
+        spec.order_by = self.parse_order_by()?;
+        if self.is_kw("rows") || self.is_kw("range") || self.is_kw("groups") {
+            spec.frame = Some(self.window_frame()?);
+        }
+        self.expect(Tok::RParen)?;
+        Ok(spec)
+    }
+
+    /// `{ROWS|RANGE} {bound | BETWEEN bound AND bound}`.
+    fn window_frame(&mut self) -> Result<crate::window::Frame> {
+        let rows = if self.eat_kw("rows") {
+            true
+        } else if self.eat_kw("range") {
+            false
+        } else {
+            return Err(EngineError::sql("GROUPS window frames are not supported"));
+        };
+        let (start, end) = if self.eat_kw("between") {
+            let s = self.frame_bound()?;
+            self.expect_kw("and")?;
+            (s, self.frame_bound()?)
+        } else {
+            (self.frame_bound()?, crate::window::Bound::CurrentRow)
+        };
+        if self.is_kw("exclude") {
+            return Err(EngineError::sql("window frame EXCLUDE is not supported"));
+        }
+        Ok(crate::window::Frame { rows, start, end })
+    }
+
+    fn frame_bound(&mut self) -> Result<crate::window::Bound> {
+        use crate::window::Bound;
+        if self.eat_kw("unbounded") {
+            return if self.eat_kw("preceding") {
+                Ok(Bound::UnboundedPreceding)
+            } else {
+                self.expect_kw("following")?;
+                Ok(Bound::UnboundedFollowing)
+            };
+        }
+        if self.eat_kw("current") {
+            self.expect_kw("row")?;
+            return Ok(Bound::CurrentRow);
+        }
+        let n = match self.bump() {
+            Tok::Int(n) if n >= 0 => n as u64,
+            other => {
+                return Err(EngineError::sql(format!(
+                    "frame offset must be a non-negative integer literal, got {other:?}"
+                )))
+            }
+        };
+        if self.eat_kw("preceding") {
+            Ok(Bound::Preceding(n))
+        } else {
+            self.expect_kw("following")?;
+            Ok(Bound::Following(n))
+        }
+    }
+
+    /// A function or aggregate call (no `OVER`); cursor sits on `(`.
+    fn plain_func_call(&mut self, name: String) -> Result<Expr> {
         if let Some(func) = agg_func(&name) {
             return self.aggregate_call(func);
         }
@@ -2558,12 +3076,27 @@ impl Parser {
             if self.peek() == &Tok::Star {
                 self.bump();
             } else {
+                let mut named: Vec<(String, Expr)> = Vec::new();
                 loop {
-                    args.push(self.expr()?);
+                    // `name => value` named notation (#137: `make_interval`).
+                    if let (Some(Tok::Word(p)), Some(Tok::Eq), Some(Tok::Gt)) = (
+                        self.toks.get(self.pos),
+                        self.toks.get(self.pos + 1),
+                        self.toks.get(self.pos + 2),
+                    ) {
+                        let p = p.to_ascii_lowercase();
+                        self.pos += 3;
+                        named.push((p, self.expr()?));
+                    } else {
+                        args.push(self.expr()?);
+                    }
                     if self.skip(Tok::Comma) {
                         continue;
                     }
                     break;
+                }
+                if !named.is_empty() {
+                    args = crate::temporal::bind_named_args(&name, args, named)?;
                 }
             }
         }
@@ -2758,6 +3291,56 @@ impl Parser {
                 "unexpected token in expression: {other:?}"
             ))),
         }
+    }
+
+    /// Date/time primaries (#137): a typed literal (`DATE '2024-01-01'`,
+    /// `TIMESTAMPTZ '…'`, `INTERVAL '30 days'`, `INTERVAL '30' DAY`) or a bare
+    /// SQL-standard niladic function (`CURRENT_DATE`, `CURRENT_TIMESTAMP`,
+    /// `CURRENT_TIME`, `LOCALTIMESTAMP`, `LOCALTIME`). `None` if `w` starts
+    /// neither (nothing consumed).
+    fn temporal_primary(&mut self, w: &str) -> Result<Option<Expr>> {
+        let lower = w.to_ascii_lowercase();
+        let next_is_str = matches!(self.toks.get(self.pos + 1), Some(Tok::Str(_)));
+        if let (CastTarget::Temporal(kind), true) = (CastTarget::from_word(&lower), next_is_str) {
+            self.bump();
+            let Tok::Str(mut text) = self.bump() else {
+                unreachable!("checked a string follows");
+            };
+            if kind == TemporalKind::Interval {
+                // SQL-standard `INTERVAL '30' DAY [TO SECOND]` qualifier.
+                if let Some(unit) = self.peek_word().map(str::to_ascii_lowercase) {
+                    let units = ["year", "month", "day", "hour", "minute", "second"];
+                    if units.contains(&unit.as_str()) {
+                        self.bump();
+                        if text.trim().parse::<f64>().is_ok() {
+                            text = format!("{text} {unit}");
+                        }
+                        if self.eat_kw("to") {
+                            self.bump();
+                        }
+                    }
+                }
+            }
+            return Ok(Some(Expr::Cast {
+                e: Box::new(Expr::Str(text)),
+                target: CastTarget::Temporal(kind),
+            }));
+        }
+        let niladic = [
+            "current_date",
+            "current_timestamp",
+            "current_time",
+            "localtimestamp",
+            "localtime",
+        ];
+        if niladic.contains(&lower.as_str()) && !self.next_is_lparen() {
+            self.bump();
+            return Ok(Some(Expr::Func {
+                name: lower,
+                args: Vec::new(),
+            }));
+        }
+        Ok(None)
     }
 
     /// A `[a, b, c]` vector literal of numeric (optionally signed) components.
@@ -2962,6 +3545,7 @@ fn is_clause_kw(w: &str) -> bool {
         "union",
         "intersect",
         "except",
+        "window",
     ]
     .iter()
     .any(|k| w.eq_ignore_ascii_case(k))
@@ -2988,6 +3572,7 @@ fn is_from_boundary_kw(w: &str) -> bool {
         "union",
         "intersect",
         "except",
+        "window",
         "as",
     ]
     .iter()

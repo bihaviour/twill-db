@@ -62,6 +62,7 @@
 <ul class="reqs">
 <li><span class="req-tag must">Local / stopped database</span> → manage embedded (<code>file://</code> directly).</li>
 <li><span class="req-tag must">Live deployment</span> → manage over <code>postgres://</code>, so the server remains the sole writer and the CLI is just a client.</li>
+<li><span class="req-tag may">Live embedded database, read-only</span> → <code>--read-only</code> (or <code>?mode=ro</code>) on the inspect commands (<code>sql</code>, <code>shell</code>, <code>tables</code>, <code>describe</code>, <code>stats</code>, <code>gen types</code>, <code>schema dump</code>) opens a snapshot at the latest durable commit <em>without</em> the writer lease (#142), so the CLI is not a participant. Writes are rejected; the write commands refuse the flag. The transport entry point is <code>manage::open_read_only(url)</code>, the foundation for a lease-free <code>twilldb dump</code>.</li>
 </ul>
 </div>
 </section>
@@ -83,6 +84,9 @@
 <tr><td><code>twilldb seed &lt;url&gt; &lt;file.sql&gt;</code></td><td>run a seed script</td><td><code>exec</code></td><td><span class="req-tag must">STRAIGHTFORWARD</span></td></tr>
 <tr><td><code>twilldb db reset &lt;url&gt;</code></td><td>fresh database → replay all migrations → seed</td><td><code>exec</code> + branching/fresh open</td><td><span class="req-tag should">DOABLE</span></td></tr>
 <tr><td><code>twilldb schema dump &lt;url&gt;</code></td><td>print reconstructed DDL (and optionally data) </td><td><code>catalog()</code> + <code>query</code></td><td><span class="req-tag should">DOABLE</span></td></tr>
+<tr><td><code>twilldb dump &lt;url&gt; [--out p|gs://b/k] [--target twill|postgres] [--verify]</code></td><td>logical backup: schema + data as SQL from one read-only snapshot (#140)</td><td><code>open_read_only</code> + <code>catalog()</code>/<code>constraints()</code>/<code>views()</code>/<code>indexes()</code>/<code>vector_indexes()</code>/<code>policies()</code> + <code>query</code></td><td><span class="req-tag must">IMPLEMENTED</span></td></tr>
+<tr><td><code>twilldb restore &lt;url&gt; &lt;dump&gt;</code></td><td>load a dump into a fresh database in one transaction, then verify (#140)</td><td><code>exec</code> in one txn + checksum</td><td><span class="req-tag must">IMPLEMENTED</span></td></tr>
+<tr><td><code>twilldb db checksum &lt;url&gt;</code></td><td>per-table row counts + deterministic, type-aware data checksum (#140)</td><td><code>query</code> (embedded, wire, or stock Postgres via <code>information_schema</code>)</td><td><span class="req-tag must">IMPLEMENTED</span></td></tr>
 <tr><td><code>twilldb branch create|list|delete &lt;url&gt;</code></td><td>manage copy-on-write branches</td><td><code>branch()</code> / <code>open_branch</code></td><td><span class="req-tag should">DOABLE</span> — differentiator</td></tr>
 <tr><td><code>twilldb serve &lt;url&gt;</code></td><td>run the engine behind pgwire (wrap <code>engine-server</code>)</td><td><code>twill-server</code></td><td><span class="req-tag should">DOABLE</span></td></tr>
 <tr><td><code>twilldb stats &lt;url&gt;</code></td><td>print EngineStats/StorageStats (or <code>SHOW twill.stats</code> over pgwire)</td><td><code>stats()</code></td><td><span class="req-tag must">STRAIGHTFORWARD</span></td></tr>
@@ -114,14 +118,14 @@
 <h3>Apply semantics</h3>
 <ul class="reqs">
 <li><span class="req-tag must">MUST</span> apply pending versions (those not in the tracking table) in ascending order, one file at a time, recording each in <code>_twilldb_migrations</code> on success.</li>
-<li><span class="req-tag must">MUST</span> split a file into statements and run them in order. DML-only files run inside one transaction; a file containing DDL runs its DDL in autocommit (see the constraint below) — so a file is the unit of <em>ordering</em>, not always of <em>atomicity</em>.</li>
-<li><span class="req-tag must">MUST</span> stop on the first failing statement and report which migration/statement failed; already-applied earlier migrations remain applied.</li>
+<li><span class="req-tag must">MUST</span> split a file into statements and run them in order. Each file — DDL and DML alike — runs inside <strong>one</strong> transaction together with its tracking-row insert, so a file is the unit of both <em>ordering</em> and <em>atomicity</em> (see below). A file must not contain its own transaction control.</li>
+<li><span class="req-tag must">MUST</span> stop on the first failing statement, roll the whole file back (it stays pending, unrecorded), and report which migration/statement failed; already-applied earlier migrations remain applied.</li>
 <li><span class="req-tag should">SHOULD</span> detect <strong>drift</strong>: if an already-applied file's checksum no longer matches, <code>migrate up</code>/<code>status</code> warns (a previously-applied migration was edited — a footgun in every migration tool).</li>
 </ul>
 
-<div class="callout warning">
-<p class="callout-title">Constraint: DDL is autocommit-only — migrations are not always one transaction</p>
-<p>Twill runs <code>CREATE</code>/<code>ALTER</code>/<code>DROP</code> in autocommit; DDL inside an explicit transaction returns <code>ENGINE_ERR_TXN</code> (a deliberate Phase-1 boundary, still in force). So a migration that mixes schema and data <em>cannot</em> be a single atomic transaction the way Postgres allows. The design accepts this rather than fighting the engine:</p>
+<div class="callout note">
+<p class="callout-title">Atomic migrations (#136): one file, one transaction</p>
+<p>DDL is transactional in the engine (spec 02 §Transactional DDL), so <code>migrate up</code> wraps each file in <code>BEGIN … COMMIT</code> and inserts its <code>_twilldb_migrations</code> row inside the same transaction: the migration is recorded <em>only</em> if it commits, on both the <code>file://</code> and <code>postgres://</code> transports. A failing statement rolls back the file's DDL and DML together. (Before #136 DDL was autocommit-only and a mixed file could be left half-applied.) Remaining guidance:</p>
 <ul class="reqs">
 <li><span class="req-tag should">Guidance</span>: keep one concern per migration (schema changes separate from large data backfills) so a partial failure is easy to reason about.</li>
 <li><span class="req-tag should">Mitigation — Twill's advantage</span>: <code>migrate up --branch</code> applies to a <em>copy-on-write branch</em> first (zero data copy), lets you verify, then you promote — a preview-and-swap that is safer than Postgres's in-place transactional DDL for risky changes. This turns the single-writer/branchable architecture into a migration <em>feature</em>, not just a constraint.</li>
@@ -149,12 +153,27 @@
 </ol>
 </section>
 
+<section id="backup">
+<h2>Logical backup &amp; restore (#140)</h2>
+<p><span class="req-tag must">Implemented</span> <code>twilldb dump</code> / <code>twilldb restore</code> / <code>twilldb db checksum</code>, behind the <code>manage</code> feature. User guide: <a href="../docs/backup.html">Backup &amp; restore</a>.</p>
+<ul>
+<li><strong>Consistency without the lease.</strong> The dump opens the database read-only (#142, <code>Connection::open_read_only</code>): one snapshot at the latest durable commit, no writer fence, so a scheduled job runs beside the live writer and never fences it. Every table is read from that one snapshot; its LSN (<code>committed_lsn()</code>) is in the header. A <code>postgres://</code> URL is refused — dump the storage URL the server serves.</li>
+<li><strong>Format 1</strong> is plain SQL, pg_dump-shaped, in one <code>BEGIN … COMMIT</code>: header (<code>-- twilldb-dump: format=1 target=… snapshot_lsn=…</code>), <code>SET</code>s (incl. the explicit <code>twill.rls.bypass</code>), <code>CREATE TABLE</code> without FKs, batched <code>INSERT … VALUES</code> (500 rows / 1&nbsp;MiB per statement, PK order — byte-stable for one snapshot), indexes, FKs via <code>ALTER TABLE … ADD CONSTRAINT</code> (load order and cycles irrelevant), views in dependency order, RLS switches and policies, then a <code>-- checksum</code> trailer. Value emitters are one per-type hook (<code>dump::sql_literal</code> / <code>sql_type</code>): integers bare, floats <code>'shortest-round-trip'::float8</code>, <code>NUMERIC</code> exact decimal text, standard-conforming strings, <code>'\x…'::bytea</code>, <code>'[…]'</code> vectors, date/time (#137) as <code>'…'::date|time|timestamp|timestamptz|interval</code> with <code>timestamptz</code> rendered as a UTC instant (the dump sets <code>TIME ZONE 'UTC'</code>). User B-tree indexes (#134) are emitted from their reflected, Postgres-compatible definition (<code>Connection::indexes()</code>); HNSW from <code>Connection::vector_indexes()</code>.</li>
+<li><strong>Restore</strong> refuses a non-empty target, skips the dump's own <code>BEGIN</code>/<code>COMMIT</code> and runs every statement in one transaction (transactional DDL, #136) — any failure rolls back, leaving the target empty — then checksums the result against the trailer. Autoincrement continues after the restored maximum (the engine's replay rule). A <code>--target postgres</code> dump is refused (it is <code>psql</code>'s to load).</li>
+<li><strong>Checksum format 1</strong>: per cell a type-aware canonical form (base-10 ints; shortest round-trip floats with <code>NaN</code>/<code>Infinity</code>; exact <code>NUMERIC</code> text; UTF-8 text; lowercase-hex bytea; <code>[a,b]</code> vectors), wire text parsed by declared kind first; row = SHA-256 of length-prefixed cells (NULL distinct); table = SHA-256 of name, column names and the sorted row hashes; database = SHA-256 of the sorted table lines. Identical for embedded Twill, <code>engine-server</code>, and stock PostgreSQL (verified against PostgreSQL 16). SHA-256 is hand-rolled, like the rest of the workspace.</li>
+<li><strong>Targets.</strong> <code>--target postgres</code> differs only where Twill has its own syntax: <code>AUTOINCREMENT</code> → <code>GENERATED BY DEFAULT AS IDENTITY</code> + <code>setval</code>; HNSW options → pgvector opclass (needs the <code>vector</code> extension); RLS identity helpers → an <code>auth</code> schema shim over <code>request.jwt.claims</code> + <code>NOLOGIN</code> roles.</li>
+<li><strong>Object stores.</strong> <code>--out</code> / the restore source accept <code>s3://</code>/<code>r2://</code>/<code>gs://bucket/key</code> through the storage crate's object client seam (<code>FsObjectStore</code> under <code>$TWILL_OBJECT_ROOT/&lt;bucket&gt;</code>, as the CLI's object backend resolves); backups are created with <code>put_if_absent</code> (never overwritten) and local files are written atomically.</li>
+<li><strong>Engine surface (additive).</strong> <code>Connection::constraints()</code> (CHECK, composite UNIQUE, AUTOINCREMENT, RLS switch), <code>views()</code> (original <code>CREATE VIEW</code> text, now retained in the store from the <code>CreateView</code> WAL op), <code>vector_indexes()</code> (structured HNSW parameters, for the pgvector mapping), and the Postgres hex <code>bytea</code> literal (<code>'\x…'::bytea</code> → blob). No WAL format, storage-seam or C-ABI change; <code>STORAGE_TRAIT_VERSION</code> and <code>ENGINE_ABI_VERSION</code> unchanged.</li>
+<li><strong>Limits.</strong> The dump is built in memory (fine for typical embedded sizes). Postgres rejects NUL in text and values whose type disagrees with the declared column type (Twill affinity allows them). <code>db checksum postgres://</code> uses trust auth only. Restore-to-an-arbitrary-LSN is not exposed: the seam forks branches at any LSN above the history floor (#139), but the engine/CLI fork at the head.</li>
+</ul>
+</section>
+
 <section>
 <h2>Deliberate scope boundaries</h2>
 <ul class="reqs">
 <li><span class="req-tag must-not">OUT</span> — GUI/studio, cloud login/link, hosted control plane (no Twill cloud).</li>
 <li><span class="req-tag must-not">OUT</span> — any new engine or storage-seam surface; management consumes the existing <code>Connection</code> API only.</li>
-<li><span class="req-tag may">DEFERRED</span> — transactional, all-or-nothing migrations (blocked by autocommit-only DDL; branch-and-swap is the v1 answer).</li>
+<li><span class="req-tag must">DONE (#136)</span> — transactional, all-or-nothing migrations (each file one transaction; branch-and-swap remains the preview path).</li>
 <li><span class="req-tag may">DEFERRED</span> — schema diff / declarative schema; v1 migrations are imperative ordered SQL.</li>
 </ul>
 </section>
@@ -165,7 +184,7 @@
 <a class="xref" href="18-cli-tooling.html"><span class="xref-title">Scaffolding CLI &amp; Distribution</span><span class="xref-desc">The other half of the same binary; this management surface is additive behind a feature.</span></a>
 <a class="xref" href="07-server-mode.html"><span class="xref-title">Server Mode</span><span class="xref-desc">The pgwire transport the Milestone-3 live-deployment commands drive against.</span></a>
 <a class="xref" href="phase-4-branching-lifecycle.html"><span class="xref-title">Phase 4 — Branching &amp; Lifecycle</span><span class="xref-desc">The copy-on-write branching the branch commands and preview-and-swap migrations ride.</span></a>
-<a class="xref" href="16-sql-compatibility.html"><span class="xref-title">SQL Compatibility</span><span class="xref-desc">The SQL surface sql/shell/migrations run; the DDL-autocommit boundary that shapes migration atomicity.</span></a>
+<a class="xref" href="16-sql-compatibility.html"><span class="xref-title">SQL Compatibility</span><span class="xref-desc">The SQL surface sql/shell/migrations run; transactional DDL that makes each migration file atomic.</span></a>
 <a class="xref" href="08-bun-integration.html"><span class="xref-title">Bun Integration</span><span class="xref-desc">The client gen types targets, and the catalog reflection it reuses.</span></a>
 </div>
 </section>

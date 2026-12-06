@@ -28,6 +28,9 @@ pub struct SessionContext {
     /// inferred from a role name — the privileged exemption must be turned on
     /// deliberately (spec 17 §bypass governance).
     bypass: bool,
+    /// The `TimeZone` setting (#137) as given, and its resolved zone; `None`
+    /// is the default, UTC. Boxed to keep `Connection` small.
+    time_zone: Option<Box<(String, crate::tz::Zone)>>,
 }
 
 impl SessionContext {
@@ -55,6 +58,23 @@ impl SessionContext {
     /// Whether this session is exempt from RLS enforcement.
     pub fn bypass(&self) -> bool {
         self.bypass
+    }
+
+    /// `SET TIME ZONE` / `RESET` (`None` → UTC). An unknown name (already
+    /// rejected by the parser) also falls back to UTC.
+    pub fn set_time_zone(&mut self, spec: Option<String>) {
+        self.time_zone = spec.and_then(|s| crate::tz::resolve(&s).map(|z| Box::new((s, z))));
+    }
+
+    /// The `TimeZone` setting as `SHOW timezone` reports it.
+    pub fn time_zone_name(&self) -> &str {
+        self.time_zone.as_ref().map_or("UTC", |b| b.0.as_str())
+    }
+
+    /// The resolved session zone (UTC by default).
+    pub fn zone(&self) -> &crate::tz::Zone {
+        static UTC: crate::tz::Zone = crate::tz::Zone::Fixed(0);
+        self.time_zone.as_ref().map_or(&UTC, |b| &b.1)
     }
 
     /// `auth.uid()` → the `sub` claim as text, or NULL when absent.

@@ -86,8 +86,8 @@ twilldb migrate up file://./app.db
 twilldb migrate status file://./app.db</code></pre>
 <p>Each file is split into statements and applied in order; <code>migrate up</code> records the file's version, name, checksum, and apply time, so a second run is a no-op. If an already-applied file's checksum no longer matches, <code>status</code> and <code>up</code> flag <strong>drift</strong> — a previously-applied migration was edited. Use <code>--dir &lt;path&gt;</code> to point at a migrations directory other than <code>./migrations</code>.</p>
 <div class="callout note">
-<p class="callout-title">A migration is the unit of ordering, not always of atomicity</p>
-<p>Twill runs <code>CREATE</code>/<code>ALTER</code>/<code>DROP</code> in autocommit — DDL cannot run inside an explicit transaction. So a DML-only file is applied inside one transaction, but a file containing DDL runs statement-by-statement in autocommit, and a mid-file failure leaves earlier statements applied. Keep one concern per migration (schema changes separate from large data backfills) so a partial failure is easy to reason about. For a risky change, <code>migrate up --branch</code> applies it to a copy-on-write branch first so you can verify before promoting (see <em>Branches &amp; preview-and-swap migrations</em> below).</p>
+<p class="callout-title">Each migration file is one transaction</p>
+<p>DDL is transactional, so <code>migrate up</code> applies every file — schema changes and data alike — inside <strong>one</strong> transaction and records it in <code>_twilldb_migrations</code> in that same transaction. If any statement fails, the whole file rolls back: no half-applied schema, and no record, so the file stays <em>pending</em>. Fix it and re-run; earlier files stay applied. This holds on both transports (<code>file://</code> and <code>postgres://</code>). Don't put <code>BEGIN</code>/<code>COMMIT</code> in a migration file — the runner owns the transaction and rejects files that try to manage their own. For a risky change, <code>migrate up --branch</code> applies it to a copy-on-write branch first so you can verify before promoting (see <em>Branches &amp; preview-and-swap migrations</em> below).</p>
 </div>
 </section>
 
@@ -119,7 +119,7 @@ twilldb branch delete file://./app.db 2               # (or discard the preview)
 <h2>Generate TypeScript types</h2>
 <p><code>gen types</code> reflects the live schema and emits a TypeScript interface per table for the <a href="connect-bun.html"><code>@twilldb/bun</code></a> client, so your <code>db.query&lt;Row&gt;()</code> calls stay statically typed against the real schema:</p>
 <pre data-lang="bash"><code>twilldb gen types file://./app.db --out src/db-types.ts</code></pre>
-<p>Storage classes map to TS as you'd expect: <code>integer</code>/<code>real</code> → <code>number</code>, <code>text</code> and <code>numeric(p,s)</code> → <code>string</code> (an exact decimal is never narrowed to a float), <code>blob</code> → <code>Uint8Array</code>, and a <code>vector(N)</code> column → <code>number[]</code>. A nullable column is widened with <code>| null</code>. Without <code>--out</code> the types print to stdout.</p>
+<p>Storage classes map to TS as you'd expect: <code>integer</code>/<code>real</code> → <code>number</code>, <code>text</code> and <code>numeric(p,s)</code> → <code>string</code> (an exact decimal is never narrowed to a float), <code>date</code>/<code>time</code>/<code>timestamp</code>/<code>timestamptz</code>/<code>interval</code> → <code>string</code> (the embedded client returns PostgreSQL text), <code>blob</code> → <code>Uint8Array</code>, and a <code>vector(N)</code> column → <code>number[]</code>. A nullable column is widened with <code>| null</code>. Without <code>--out</code> the types print to stdout.</p>
 </section>
 
 <section>
@@ -142,11 +142,46 @@ twilldb db reset file://./app.db --seed seed.sql --force
 
 # run the engine behind a Postgres-wire listener (wraps engine-server)
 twilldb serve file://./app.db --listen 127.0.0.1:5433</code></pre>
-<p><code>schema dump</code> prints the DDL a fresh database would need to match this one's shape — it reflects the catalog, so column types, nullability, primary keys, single-column <code>UNIQUE</code> and <code>DEFAULT</code>, and foreign keys round-trip — over both the embedded and <code>postgres://</code> transports (table-level / composite <code>UNIQUE</code> and <code>CHECK</code> constraints are not part of the reflected catalog and are not emitted). <code>db reset</code> is destructive, so on a non-empty database it requires <code>--force</code>; it drops every table (including the migration tracking table), re-applies all migrations, and runs the optional <code>--seed</code> script. <code>serve</code> composes the Phase&nbsp;3 <a href="connect-postgres.html">engine-server</a> in-process and blocks, so any Postgres client can connect — the same single-writer rule applies, so the server should be the sole writer of that database.</p>
+<p><code>schema dump</code> (schema only — for a full backup of schema <em>and</em> data use <a href="#backup"><code>dump</code></a>) prints the DDL a fresh database would need to match this one's shape — it reflects the catalog, so column types, nullability, primary keys, single-column <code>UNIQUE</code> and <code>DEFAULT</code>, and foreign keys round-trip — over both the embedded and <code>postgres://</code> transports (table-level / composite <code>UNIQUE</code> and <code>CHECK</code> constraints are not part of the reflected catalog and are not emitted). <code>db reset</code> is destructive, so on a non-empty database it requires <code>--force</code>; it drops every table (including the migration tracking table), re-applies all migrations, and runs the optional <code>--seed</code> script. <code>serve</code> composes the Phase&nbsp;3 <a href="connect-postgres.html">engine-server</a> in-process and blocks, so any Postgres client can connect — the same single-writer rule applies, so the server should be the sole writer of that database.</p>
 <div class="callout note">
 <p class="callout-title">Branch addresses are for embedded commands only</p>
 <p>The <code>&lt;url&gt;#branch=&lt;id&gt;</code> address works with the embedded commands (<code>sql</code>, <code>tables</code>, <code>schema dump</code>, <code>migrate</code>, …). <code>serve</code> runs the <em>base</em> database (the server is the sole writer), so it rejects a <code>#branch=</code> address — branch first, then point a fresh server at the branch overlay if you need to serve one.</p>
 </div>
+</section>
+
+<section id="backup">
+<h2>Back up &amp; restore (schema + data)</h2>
+<pre data-lang="bash"><code># a logical backup from a read-only snapshot — no writer lease, safe beside a live app
+twilldb dump gs://acme-prod/app --out gs://acme-backups/app/2026-12-06.sql --verify
+
+# load it into a fresh database in one transaction, then verify counts + checksums
+twilldb restore file:///restore/app.db gs://acme-backups/app/2026-12-06.sql
+
+# per-table row counts + a deterministic data checksum (embedded, engine-server, or stock PostgreSQL)
+twilldb db checksum gs://acme-prod/app
+
+# the exit path: a dump stock PostgreSQL loads with psql
+twilldb dump gs://acme-prod/app --target postgres --out app.pg.sql</code></pre>
+<p><code>schema dump</code> is schema only; <code>dump</code> is the full logical backup — tables and constraints, the rows (exact <code>NUMERIC</code>, Postgres hex <code>bytea</code>), indexes, foreign keys, views, and RLS policies — all from one snapshot, with a checksum trailer that <code>restore</code> verifies. See <a href="backup.html">Backup &amp; restore</a> for the format, a scheduled Cloud Run backup job, the restore drill, and the PostgreSQL type mappings.</p>
+</section>
+
+<section id="read-only">
+<h2>Inspect a live embedded database (<code>--read-only</code>)</h2>
+<p>An app embedding the engine is its database's only writer, so opening the same <code>file://</code> or <code>gs://</code> database normally would contend for its lease. Add <code>--read-only</code> (or put <code>?mode=ro</code> on the URL) to the inspect commands — <code>sql</code>, <code>shell</code>, <code>tables</code>, <code>describe</code>, <code>stats</code>, <code>gen types</code>, <code>schema dump</code> — and the CLI opens a snapshot at the latest durable commit <strong>without taking the writer lease</strong>, so the app keeps writing undisturbed:</p>
+<pre data-lang="bash"><code>twilldb sql gs://acme-prod/app "SELECT count(*) FROM orders" --read-only
+twilldb schema dump file:///srv/app.db --read-only &gt; schema.sql
+twilldb shell 'gs://acme-prod/app?mode=ro'</code></pre>
+<p>Writes through a read-only open are rejected with a clear <code>read-only connection</code> error, and the write commands (<code>migrate</code>, <code>seed</code>, <code>db reset</code>, <code>branch</code>, <code>serve</code>) refuse the flag up front. The snapshot is fixed at open time — each CLI invocation is a fresh open, so it always reflects the latest commit. See <a href="read-only.html">Read-only snapshots</a> for the consistency model and the cold-read cost on object storage.</p>
+</section>
+
+<section id="erasure">
+<h2>Erase old history (GDPR retention)</h2>
+<p>A <code>DELETE</code> keeps the old row in durable history until a purge passes it. <code>db purge</code> rewrites history so deleted and overwritten values are stored nowhere; <code>db verify-erased</code> proves it (and exits non-zero if not). Both are embedded-only — run them against a stopped database, or run the purge inside the serving process via the lifecycle controller.</p>
+<pre data-lang="bash"><code>twilldb db purge file://./app.db --retention 30d          # schedule daily
+twilldb db purge file://./app.db --all-history            # erase now
+twilldb db purge file://./app.db --all-history --drop-expired-branches
+twilldb db verify-erased file://./app.db --text 'alice@example.com'</code></pre>
+<p>A branch forked before the purge horizon would read erased history, so the purge refuses while one exists unless <code>--drop-expired-branches</code> is given. See <a href="erasure.html">Erasure &amp; data retention</a> for the guarantee and its time bound.</p>
 </section>
 
 <section id="live">

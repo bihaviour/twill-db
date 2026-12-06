@@ -156,5 +156,18 @@ fn multi_word_column_types_parse_in_ddl() {
     assert_eq!(rs.rows[0][2], Value::Real(1.5));
     // NOT NULL after the multi-word type still applies.
     assert!(db.exec("INSERT INTO m (id, d) VALUES (2, NULL)").is_err());
+    // The zone words pick the type: `TIMESTAMP WITH TIME ZONE` is timestamptz,
+    // `TIME WITHOUT TIME ZONE` stays time (they were consumed and dropped).
+    let cat = db.catalog();
+    let m = cat.iter().find(|t| t.name == "m").unwrap();
+    let ty = |c: &str| m.columns.iter().find(|x| x.name == c).unwrap().pg_type;
+    assert_eq!(ty("at"), "timestamp with time zone");
+    assert_eq!(ty("t"), "time without time zone");
+    db.exec("CREATE TABLE m2 (a timestamp(3) with time zone, b timestamp without time zone)")
+        .unwrap();
+    let cat = db.catalog();
+    let m2 = cat.iter().find(|t| t.name == "m2").unwrap();
+    assert_eq!(m2.columns[0].pg_type, "timestamp with time zone");
+    assert_eq!(m2.columns[1].pg_type, "timestamp without time zone");
     let _ = fs::remove_file(&p);
 }

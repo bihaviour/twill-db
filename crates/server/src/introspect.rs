@@ -79,8 +79,14 @@ pub enum CatalogKind {
     /// `twill.catalog` — one row per column: `(tbl, col, typ, notnull, pk)`.
     Columns,
     /// `twill.relationships` — one row per foreign key:
-    /// `(tbl, name, cols, ftable, fcols)` (column lists comma-joined).
+    /// `(tbl, name, cols, ftable, fcols, on_delete, on_update)` (column lists
+    /// comma-joined; the actions are the SQL spellings, #133).
     Relationships,
+    /// `twill.indexes` — one row per index (#134), from
+    /// [`engine::Connection::indexes`]: `(tbl, name, method, uniq, pk, cons, def)`.
+    /// The session answers it via [`indexes_rows`] (it needs the index list, not
+    /// the table catalog).
+    Indexes,
 }
 
 /// Which PostgREST schema-cache query to reflect from the catalog.
@@ -161,6 +167,10 @@ pub fn is_rls_session_stmt(s: &str) -> bool {
         "twill.jwt.claims",
         "request.jwt.claims",
         "twill.rls.bypass",
+        // The session `TimeZone` (#137) lives in the engine too: it governs
+        // timestamptz output, AT TIME ZONE and date_trunc there.
+        "time zone",
+        "timezone",
     ] {
         if let Some(after) = body.strip_prefix(name) {
             if after.is_empty()
@@ -227,6 +237,8 @@ fn twill_catalog_query(s: &str) -> Option<CatalogKind> {
         Some(CatalogKind::Columns)
     } else if one("twill.relationships") || one("twill_relationships") {
         Some(CatalogKind::Relationships)
+    } else if one("twill.indexes") || one("twill_indexes") {
+        Some(CatalogKind::Indexes)
     } else {
         None
     }
@@ -289,6 +301,7 @@ fn sql_type_name(ty: ColumnType) -> String {
         ColumnType::Vector(n) => format!("vector({n})"),
         ColumnType::Numeric(Some((p, s))) => format!("numeric({p},{s})"),
         ColumnType::Numeric(None) => "numeric".to_string(),
+        ColumnType::Temporal(k) => k.sql_name().to_string(),
     }
 }
 
@@ -298,6 +311,38 @@ pub fn catalog_reflect(kind: CatalogKind, catalog: &[CatalogTable]) -> Canned {
     match kind {
         CatalogKind::Columns => catalog_columns_rows(catalog),
         CatalogKind::Relationships => catalog_relationships_rows(catalog),
+        // Answered from the index list by the session ([`indexes_rows`]).
+        CatalogKind::Indexes => indexes_rows(&[]),
+    }
+}
+
+/// `twill.indexes` (#134): one row per index, `(tbl, name, method, uniq, pk,
+/// cons, def)` — `uniq`/`pk`/`cons` are `0`/`1` (`cons` = backs a PRIMARY KEY /
+/// UNIQUE constraint) and `def` is a re-runnable `CREATE INDEX` statement.
+pub fn indexes_rows(indexes: &[engine::CatalogIndex]) -> Canned {
+    let rows: Vec<Vec<Value>> = indexes
+        .iter()
+        .map(|ix| {
+            vec![
+                Value::Text(ix.table.clone()),
+                Value::Text(ix.name.clone()),
+                Value::Text(ix.method.to_string()),
+                Value::Int(ix.unique as i64),
+                Value::Int(ix.primary as i64),
+                Value::Int(ix.constraint as i64),
+                Value::Text(ix.definition.clone()),
+            ]
+        })
+        .collect();
+    let n = rows.len();
+    Canned::Rows {
+        columns: ["tbl", "name", "method", "uniq", "pk", "cons", "def"]
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
+        oids: vec![],
+        rows,
+        tag: format!("SELECT {n}"),
     }
 }
 
@@ -333,7 +378,9 @@ fn catalog_columns_rows(catalog: &[CatalogTable]) -> Canned {
 }
 
 /// `twill.relationships`: one row per foreign key, `(tbl, name, cols, ftable,
-/// fcols)`, with the local/foreign column lists comma-joined.
+/// fcols, on_delete, on_update)`, with the local/foreign column lists
+/// comma-joined. The two action columns (#133) are trailing and additive, so an
+/// older CLI that reads only the first five still works.
 fn catalog_relationships_rows(catalog: &[CatalogTable]) -> Canned {
     let mut rows = Vec::new();
     for t in catalog {
@@ -344,15 +391,25 @@ fn catalog_relationships_rows(catalog: &[CatalogTable]) -> Canned {
                 Value::Text(fk.columns.join(",")),
                 Value::Text(fk.foreign_table.clone()),
                 Value::Text(fk.foreign_columns.join(",")),
+                Value::Text(fk.on_delete.clone()),
+                Value::Text(fk.on_update.clone()),
             ]);
         }
     }
     let n = rows.len();
     Canned::Rows {
-        columns: ["tbl", "name", "cols", "ftable", "fcols"]
-            .iter()
-            .map(|c| c.to_string())
-            .collect(),
+        columns: [
+            "tbl",
+            "name",
+            "cols",
+            "ftable",
+            "fcols",
+            "on_delete",
+            "on_update",
+        ]
+        .iter()
+        .map(|c| c.to_string())
+        .collect(),
         oids: vec![],
         rows,
         tag: format!("SELECT {n}"),
@@ -512,6 +569,10 @@ pub fn intercept(sql: &str, user: &str, database: &str) -> Canned {
     // SHOW <name> — one row named after the setting.
     if let Some(rest) = s.strip_prefix("show ") {
         let name = rest.trim();
+        // The session `TimeZone` is engine state (#137): ask the engine.
+        if name == "timezone" || name == "time zone" {
+            return Canned::Pass;
+        }
         return one_row(name, setting_value(name));
     }
 

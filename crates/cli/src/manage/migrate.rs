@@ -2,13 +2,17 @@
 //! `_twilldb_migrations` tracking table in the database. The model is close to
 //! Supabase / dbmate / golang-migrate so it is familiar.
 //!
-//! ## The DDL-autocommit constraint
+//! ## Atomicity: one file, one transaction
 //!
-//! Twill runs `CREATE`/`ALTER`/`DROP` in autocommit; DDL inside an explicit
-//! transaction is rejected. So a migration file is the unit of *ordering*, not
-//! always of *atomicity*: a DML-only file is applied inside one transaction, but
-//! a file containing DDL runs statement-by-statement in autocommit. (The
-//! preview-and-swap mitigation — `migrate up --branch` — is Milestone 2.)
+//! DDL is transactional in the engine (#136), so each migration file — DDL and
+//! DML alike — is applied inside **one** transaction, and its tracking row is
+//! inserted in that same transaction. Either the whole file and its record
+//! commit together, or (on any failing statement) the transaction is rolled back
+//! and the database is exactly as before the file: no half-applied migration, no
+//! record of one. This holds on both transports (`file://` embedded and
+//! `postgres://` over the wire). A file must therefore not contain its own
+//! `BEGIN`/`COMMIT`/`ROLLBACK`. Earlier files in the same `migrate up` run stay
+//! applied; re-running resumes at the failed file.
 
 use std::path::Path;
 
@@ -42,8 +46,8 @@ pub fn new(dir: &str, name: &str, now: i64) -> Result<String, String> {
     let template = format!(
         "-- migration: {slug}\n\
          -- created: {}\n\
-         -- Statements run in order. A file containing DDL (CREATE/ALTER/DROP)\n\
-         -- runs in autocommit; a DML-only file runs inside one transaction.\n\n",
+         -- Statements run in order inside ONE transaction (DDL included): the\n\
+         -- whole file applies, or none of it does. No BEGIN/COMMIT needed.\n\n",
         stamp_iso(now)
     );
     std::fs::write(&path, template).map_err(|e| format!("writing {}: {e}", path.display()))?;
@@ -115,32 +119,37 @@ pub fn status(conn: &mut Conn, dir: &str) -> Result<String, String> {
 
 // ---- apply --------------------------------------------------------------
 
-/// Apply one migration file: run its statements (DML-only → one transaction;
-/// any DDL → autocommit per statement), then record it in the tracking table.
+/// Apply one migration file atomically: run its statements and record it in the
+/// tracking table inside one transaction, committing only if every statement
+/// succeeded. On any failure the transaction is rolled back — DDL included — so
+/// the file is neither half-applied nor recorded.
 fn apply_one(conn: &mut Conn, f: &MigrationFile, now: i64) -> Result<(), String> {
     let statements = split_statements(&f.body);
-    let has_ddl = statements.iter().any(|s| is_ddl(s));
-
-    if has_ddl {
-        // DDL cannot run inside an explicit transaction, so run each statement in
-        // autocommit. A failure stops here; earlier statements stay applied.
-        for (i, s) in statements.iter().enumerate() {
-            conn.exec(s)
-                .map_err(|e| format!("statement #{}: {e}", i + 1))?;
-        }
-    } else {
-        // DML-only: one atomic transaction.
-        conn.exec("BEGIN").map_err(|e| e.to_string())?;
-        for (i, s) in statements.iter().enumerate() {
-            if let Err(e) = conn.exec(s) {
-                let _ = conn.exec("ROLLBACK");
-                return Err(format!("statement #{}: {e}", i + 1));
-            }
-        }
-        conn.exec("COMMIT").map_err(|e| e.to_string())?;
+    if let Some(i) = statements.iter().position(|s| is_txn_control(s)) {
+        return Err(format!(
+            "statement #{}: migration files must not manage transactions \
+             (each file already runs in one transaction)",
+            i + 1
+        ));
     }
 
-    record_applied(conn, &f.version, &f.name, &fnv1a_hex(&f.body), now)
+    conn.exec("BEGIN").map_err(|e| e.to_string())?;
+    let applied = statements
+        .iter()
+        .enumerate()
+        .try_for_each(|(i, s)| {
+            conn.exec(s)
+                .map_err(|e| format!("statement #{}: {e}", i + 1))
+        })
+        .and_then(|()| record_applied(conn, &f.version, &f.name, &fnv1a_hex(&f.body), now));
+    if let Err(e) = applied {
+        let _ = conn.exec("ROLLBACK");
+        return Err(format!(
+            "{e} (rolled back; nothing from this file was applied)"
+        ));
+    }
+    conn.exec("COMMIT")
+        .map_err(|e| format!("committing: {e} (nothing from this file was applied)"))
 }
 
 /// Insert the tracking row for a freshly applied migration.
@@ -328,13 +337,13 @@ pub fn split_statements(sql: &str) -> Vec<String> {
     out
 }
 
-/// Whether a statement is DDL (its leading keyword is CREATE/ALTER/DROP), which
-/// the engine runs only in autocommit.
-fn is_ddl(stmt: &str) -> bool {
+/// Whether a statement is transaction control, which a migration file must not
+/// contain (the runner owns the per-file transaction).
+fn is_txn_control(stmt: &str) -> bool {
     let first = stmt.split_whitespace().next().unwrap_or("");
     matches!(
-        first.to_ascii_uppercase().as_str(),
-        "CREATE" | "ALTER" | "DROP"
+        first.trim_end_matches(';').to_ascii_uppercase().as_str(),
+        "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT"
     )
 }
 

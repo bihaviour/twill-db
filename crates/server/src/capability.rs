@@ -183,13 +183,13 @@ pub const CATALOG_QUERIES: &[CatalogCap] = &[
     },
     CatalogCap {
         marker: "show ",
-        purpose: "SHOW <guc>",
+        purpose: "SHOW <guc> (timezone answered from the engine session, #137)",
         support: Support::Answered,
         clients: "psql, Bun.sql",
     },
     CatalogCap {
         marker: "set ",
-        purpose: "session SET (search_path, role, …)",
+        purpose: "session SET (search_path, … no-op; ROLE / JWT claims / TIME ZONE forwarded to the engine)",
         support: Support::Stubbed,
         clients: "PostgREST, psql",
     },
@@ -307,6 +307,12 @@ pub const CATALOG_QUERIES: &[CatalogCap] = &[
         support: Support::Reflected,
         clients: "twilldb",
     },
+    CatalogCap {
+        marker: "twill.indexes",
+        purpose: "catalog reflection (B-tree + HNSW indexes) for `schema dump` (#134)",
+        support: Support::Reflected,
+        clients: "twilldb",
+    },
 ];
 
 /// Markers that signal a system-catalog / introspection query the subset does
@@ -351,6 +357,101 @@ pub fn unsupported_catalog_reason(sql: &str) -> Option<String> {
         marker.trim()
     ))
 }
+
+/// One SQL-surface feature (the query language the engine answers over the
+/// wire, as opposed to the protocol / catalog surface above).
+#[derive(Debug, Clone, Copy)]
+pub struct SqlFeatureCap {
+    pub feature: &'static str,
+    pub support: Support,
+    pub note: &'static str,
+}
+
+/// The SQL-feature matrix for surface added after the 6A–6E stages (spec 16
+/// tracks the full gap map). Frozen by `tests/pg_compat.rs` and the engine's
+/// `tests/window_138.rs`.
+pub const SQL_FEATURES: &[SqlFeatureCap] = &[
+    SqlFeatureCap {
+        feature: "window functions: row_number/rank/dense_rank/percent_rank/cume_dist/ntile",
+        support: Support::Answered,
+        note: "OVER (PARTITION BY … ORDER BY …); select list + ORDER BY (#138)",
+    },
+    SqlFeatureCap {
+        feature: "aggregate windows: count/sum/avg/min/max OVER (…)",
+        support: Support::Answered,
+        note: "default frame RANGE UNBOUNDED PRECEDING..CURRENT ROW (peers included)",
+    },
+    SqlFeatureCap {
+        feature: "lag/lead/first_value/last_value; WINDOW w AS (…)",
+        support: Support::Answered,
+        note: "named windows may be extended: OVER (w ORDER BY …)",
+    },
+    SqlFeatureCap {
+        feature: "ROWS BETWEEN n PRECEDING AND n FOLLOWING",
+        support: Support::Answered,
+        note: "RANGE supports UNBOUNDED / CURRENT ROW bounds only",
+    },
+    SqlFeatureCap {
+        feature: "RANGE offset frames / GROUPS frames / EXCLUDE / DISTINCT windows",
+        support: Support::Errored,
+        note: "feature_not_supported (0A000)",
+    },
+    SqlFeatureCap {
+        feature: "window call in WHERE / GROUP BY / HAVING",
+        support: Support::Errored,
+        note: "windowing_error (42P20), as Postgres",
+    },
+    SqlFeatureCap {
+        feature: "ILIKE / NOT ILIKE",
+        support: Support::Answered,
+        note: "ASCII case-folding; LIKE stays case-sensitive (6E)",
+    },
+    SqlFeatureCap {
+        feature: "CREATE [UNIQUE] INDEX [IF NOT EXISTS] … [USING btree] (a, b DESC, (lower(c))) [WHERE …]; DROP INDEX",
+        support: Support::Answered,
+        note: "composite / expression / partial B-tree (#134); transactional, WAL-logged, branch-safe",
+    },
+    SqlFeatureCap {
+        feature: "index scans: =, IN, <, <=, >, >=, BETWEEN, IS NULL, composite prefix, ORDER BY … LIMIT",
+        support: Support::Answered,
+        note: "planner picks a B-tree on the single-table path + UPDATE/DELETE; EXPLAIN shows `Index Scan using …`",
+    },
+    SqlFeatureCap {
+        feature: "PRIMARY KEY / UNIQUE / CREATE UNIQUE INDEX enforcement",
+        support: Support::Answered,
+        note: "index-backed (O(log n) per row); violations are 23505",
+    },
+    SqlFeatureCap {
+        feature: "equi-joins (ON a.x = b.y / USING)",
+        support: Support::Answered,
+        note: "hash-probed instead of all-pairs nested loop (#134)",
+    },
+    SqlFeatureCap {
+        feature: "INCLUDE (…) / NULLS NOT DISTINCT / COLLATE in index keys / USING hash|gin|gist",
+        support: Support::Errored,
+        note: "syntax_error (42601); btree opclasses (`*_ops`) are accepted and ignored",
+    },
+    SqlFeatureCap {
+        feature: "FOREIGN KEY / REFERENCES enforcement (single + composite, MATCH SIMPLE)",
+        support: Support::Answered,
+        note: "foreign_key_violation (23503) with Postgres' message; checked at end of statement (#133)",
+    },
+    SqlFeatureCap {
+        feature: "ON DELETE / ON UPDATE NO ACTION, RESTRICT, CASCADE, SET NULL, SET DEFAULT",
+        support: Support::Answered,
+        note: "multi-level + self-referencing cascades; RESTRICT = NO ACTION (never deferred)",
+    },
+    SqlFeatureCap {
+        feature: "ALTER TABLE … ADD/DROP CONSTRAINT (foreign keys); DROP TABLE … CASCADE",
+        support: Support::Answered,
+        note: "ADD validates existing rows; DROP of a referenced table without CASCADE is 2BP01",
+    },
+    SqlFeatureCap {
+        feature: "DEFERRABLE / INITIALLY DEFERRED constraints; MATCH FULL / PARTIAL",
+        support: Support::Errored,
+        note: "feature_not_supported (0A000)",
+    },
+];
 
 /// Lowercase `sql` and collapse every run of ASCII whitespace to a single space,
 /// so `FROM\n  pg_class` matches the ` from pg_` marker.
@@ -434,5 +535,19 @@ mod tests {
         assert!(CATALOG_QUERIES
             .iter()
             .any(|c| c.support == Support::Reflected));
+    }
+
+    #[test]
+    fn sql_feature_matrix_lists_windows_and_ilike() {
+        let has = |needle: &str, want: Support| {
+            SQL_FEATURES
+                .iter()
+                .any(|f| f.feature.contains(needle) && f.support == want)
+        };
+        assert!(has("row_number", Support::Answered));
+        assert!(has("ILIKE", Support::Answered));
+        assert!(has("WHERE", Support::Errored));
+        assert!(has("CREATE [UNIQUE] INDEX", Support::Answered));
+        assert!(has("INCLUDE", Support::Errored));
     }
 }

@@ -377,6 +377,8 @@ fn cast_type(t: CastTarget) -> Option<ColumnType> {
         CastTarget::Real => Some(ColumnType::Real),
         CastTarget::Text => Some(ColumnType::Text),
         CastTarget::Numeric(m) => Some(ColumnType::Numeric(m)),
+        CastTarget::Bytea => Some(ColumnType::Blob),
+        CastTarget::Temporal(kind) => Some(ColumnType::Temporal(kind)),
         CastTarget::Bool | CastTarget::Passthrough => None,
     }
 }

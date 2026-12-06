@@ -149,7 +149,7 @@ fn migrate_up_applies_pending_and_is_idempotent() {
     let url = db_url(&dir);
     let mdir = dir.join("migrations");
     fs::create_dir_all(&mdir).unwrap();
-    // 0001: DDL + DML (autocommit path). 0002: DML-only (transactional path).
+    // 0001: DDL + DML. 0002: DML-only. Each file applies in one transaction.
     fs::write(
         mdir.join("0001_init.sql"),
         "CREATE TABLE t (id integer primary key, n integer);\nINSERT INTO t VALUES (1, 10);",
@@ -449,6 +449,75 @@ fn db_reset_is_safe_by_default_and_rebuilds() {
 }
 
 #[test]
+fn date_time_columns_in_gen_types_and_schema_dump() {
+    // #137: native date/time columns map to TS strings (the embedded ABI hands
+    // back Postgres text) and dump as re-parseable Postgres type names.
+    let dir = scratch("temporal");
+    let url = db_url(&dir);
+    manage::run(
+        "sql",
+        &args(&[
+            &url,
+            "CREATE TABLE ev (id integer primary key, day date NOT NULL, \
+             at timestamp with time zone DEFAULT now(), local_at timestamp, \
+             dur interval, t time)",
+        ]),
+    )
+    .unwrap();
+    let ts = manage::run("gen", &args(&["types", &url])).unwrap();
+    assert!(ts.contains("day: string;"), "date mapping: {ts}");
+    assert!(
+        ts.contains("at: string | null;"),
+        "timestamptz mapping: {ts}"
+    );
+    assert!(ts.contains("dur: string | null;"), "interval mapping: {ts}");
+
+    let dump = manage::run("schema", &args(&["dump", &url])).unwrap();
+    for want in [
+        "day date NOT NULL",
+        "at timestamptz DEFAULT",
+        "local_at timestamp",
+        "dur interval",
+        "t time",
+    ] {
+        assert!(dump.contains(want), "{want}: {dump}");
+    }
+    // The dump re-parses into the same native types.
+    let dir2 = scratch("temporal2");
+    let url2 = db_url(&dir2);
+    for stmt in dump.split(';') {
+        let s = stmt.trim();
+        if !s.is_empty() {
+            manage::run("sql", &args(&[&url2, s])).unwrap();
+        }
+    }
+    let d = manage::run("describe", &args(&[&url2, "ev"])).unwrap();
+    assert!(
+        d.contains("timestamptz") && d.contains("interval"),
+        "got: {d}"
+    );
+    // Values render in Postgres text form.
+    manage::run(
+        "sql",
+        &args(&[
+            &url,
+            "INSERT INTO ev (id, day, at) VALUES (1, '2024-01-31', '2024-01-31 10:00+07')",
+        ]),
+    )
+    .unwrap();
+    let out = manage::run(
+        "sql",
+        &args(&[&url, "SELECT day + INTERVAL '1 month', at FROM ev"]),
+    )
+    .unwrap();
+    assert!(out.contains("2024-02-29 00:00:00"), "got: {out}");
+    assert!(out.contains("2024-01-31 03:00:00+00"), "got: {out}");
+
+    fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&dir2).ok();
+}
+
+#[test]
 fn schema_dump_reconstructs_reparseable_ddl() {
     let dir = scratch("schemadump");
     let url = db_url(&dir);
@@ -471,7 +540,32 @@ fn schema_dump_reconstructs_reparseable_ddl() {
     )
     .unwrap();
 
+    // User indexes (#134) follow the tables; constraint-backed ones do not.
+    for ix in [
+        "CREATE INDEX books_author ON books (author_id)",
+        "CREATE UNIQUE INDEX authors_lname ON authors ((lower(name))) WHERE country <> 'XX'",
+        "CREATE INDEX books_emb ON books USING hnsw (embedding)",
+    ] {
+        manage::run("sql", &args(&[&url, ix])).unwrap();
+    }
+
     let dump = manage::run("schema", &args(&["dump", &url])).unwrap();
+    assert!(
+        dump.contains("CREATE INDEX books_author ON books USING btree (author_id);"),
+        "btree index: {dump}"
+    );
+    assert!(
+        dump.contains("CREATE UNIQUE INDEX authors_lname ON authors USING btree ((lower(name))) WHERE (country <> 'XX');"),
+        "expression/partial index: {dump}"
+    );
+    assert!(
+        dump.contains("CREATE INDEX books_emb ON books USING hnsw (embedding)"),
+        "hnsw: {dump}"
+    );
+    assert!(
+        !dump.contains("authors_pkey"),
+        "constraint index re-emitted: {dump}"
+    );
     assert!(dump.contains("CREATE TABLE authors ("), "got: {dump}");
     assert!(dump.contains("id integer PRIMARY KEY"), "pk inline: {dump}");
     assert!(dump.contains("name text NOT NULL"), "not null: {dump}");
@@ -498,6 +592,106 @@ fn schema_dump_reconstructs_reparseable_ddl() {
     let tables = manage::run("tables", &args(&[&url2])).unwrap();
     assert!(tables.contains("authors"), "got: {tables}");
     assert!(tables.contains("books"), "got: {tables}");
+    let plan = manage::run(
+        "sql",
+        &args(&[&url2, "EXPLAIN SELECT id FROM books WHERE author_id = 1"]),
+    )
+    .unwrap();
+    assert!(
+        plan.contains("books_author"),
+        "replayed index unused: {plan}"
+    );
+
+    fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&dir2).ok();
+}
+
+/// #133: `db reset` drops tables linked by enforced foreign keys in any order.
+#[test]
+fn db_reset_drops_fk_linked_tables() {
+    let dir = scratch("resetfk");
+    let url = db_url(&dir);
+    for stmt in [
+        "CREATE TABLE a (id integer PRIMARY KEY)",
+        "CREATE TABLE b (id integer PRIMARY KEY, a integer REFERENCES a(id))",
+        "INSERT INTO a VALUES (1)",
+        "INSERT INTO b VALUES (1, 1)",
+    ] {
+        manage::run("sql", &args(&[&url, stmt])).unwrap();
+    }
+    let mig = dir.join("migrations");
+    fs::create_dir_all(&mig).unwrap();
+    let out = manage::run(
+        "db",
+        &args(&["reset", &url, "--force", "--dir", mig.to_str().unwrap()]),
+    )
+    .unwrap();
+    assert!(out.contains("dropped 2 table(s)"), "got: {out}");
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// #133: `schema dump` round-trips foreign-key actions and constraint names,
+/// orders tables so references resolve on replay (not alphabetically), and
+/// emits a reference cycle as a trailing `ALTER TABLE … ADD CONSTRAINT` — over
+/// both the embedded and `postgres://` transports.
+#[test]
+fn schema_dump_round_trips_fk_actions() {
+    let dir = scratch("fkdump");
+    let url = db_url(&dir);
+    for stmt in [
+        "CREATE TABLE zeta (id integer PRIMARY KEY)",
+        "CREATE TABLE alpha (id integer PRIMARY KEY, z integer REFERENCES zeta(id) \
+         ON DELETE CASCADE ON UPDATE SET NULL)",
+        "CREATE TABLE node (id integer PRIMARY KEY, parent integer REFERENCES node(id) ON DELETE CASCADE)",
+        "CREATE TABLE a1 (id integer PRIMARY KEY, b integer)",
+        "CREATE TABLE b1 (id integer PRIMARY KEY, a integer REFERENCES a1(id) ON DELETE RESTRICT)",
+        "ALTER TABLE a1 ADD CONSTRAINT a1_b FOREIGN KEY (b) REFERENCES b1(id) ON DELETE SET NULL",
+    ] {
+        manage::run("sql", &args(&[&url, stmt])).unwrap();
+    }
+    let dump = manage::run("schema", &args(&["dump", &url])).unwrap();
+    assert!(
+        dump.contains(
+            "CONSTRAINT alpha_z_fkey FOREIGN KEY (z) REFERENCES zeta (id) ON DELETE CASCADE ON UPDATE SET NULL"
+        ),
+        "actions: {dump}"
+    );
+    assert!(
+        dump.find("CREATE TABLE zeta").unwrap() < dump.find("CREATE TABLE alpha").unwrap(),
+        "dependency order: {dump}"
+    );
+    assert!(
+        dump.contains("ALTER TABLE a1 ADD CONSTRAINT a1_b FOREIGN KEY (b) REFERENCES b1 (id) ON DELETE SET NULL;")
+            || dump.contains("ALTER TABLE b1 ADD CONSTRAINT b1_a_fkey"),
+        "cycle deferred: {dump}"
+    );
+    let desc = manage::run("describe", &args(&[&url, "alpha"])).unwrap();
+    assert!(desc.contains("ON DELETE CASCADE"), "describe: {desc}");
+
+    // Replaying the dump reproduces the same dump (actions and names included).
+    let dir2 = scratch("fkdump2");
+    let url2 = db_url(&dir2);
+    for stmt in dump.split(';') {
+        let s = stmt.trim();
+        if !s.is_empty() {
+            manage::run("sql", &args(&[&url2, s])).unwrap();
+        }
+    }
+    let dump2 = manage::run("schema", &args(&["dump", &url2])).unwrap();
+    assert_eq!(dump, dump2);
+
+    // The replayed database enforces the actions.
+    manage::run("sql", &args(&[&url2, "INSERT INTO zeta VALUES (1)"])).unwrap();
+    manage::run("sql", &args(&[&url2, "INSERT INTO alpha VALUES (1, 1)"])).unwrap();
+    manage::run("sql", &args(&[&url2, "DELETE FROM zeta"])).unwrap();
+    let left = manage::run("sql", &args(&[&url2, "SELECT count(*) FROM alpha"])).unwrap();
+    assert!(left.contains('0'), "cascade: {left}");
+    assert!(manage::run("sql", &args(&[&url2, "INSERT INTO alpha VALUES (2, 9)"])).is_err());
+
+    // Over the wire, the actions ride the `twill.relationships` surface.
+    let pg = start_pg_server(&url2);
+    let wire = manage::run("schema", &args(&["dump", &pg])).unwrap();
+    assert_eq!(wire, dump);
 
     fs::remove_dir_all(&dir).ok();
     fs::remove_dir_all(&dir2).ok();
@@ -604,8 +798,18 @@ fn postgres_transport_runs_sql_and_reflects_catalog() {
         "FK missing: {desc}"
     );
 
+    manage::run(
+        "sql",
+        &args(&[&pg, "CREATE INDEX books_author ON books (author_id)"]),
+    )
+    .unwrap();
+
     // `schema dump` reconstructs reparseable DDL purely from the wire reflection.
     let dump = manage::run("schema", &args(&["dump", &pg])).unwrap();
+    assert!(
+        dump.contains("CREATE INDEX books_author ON books USING btree (author_id);"),
+        "wire index (twill.indexes): {dump}"
+    );
     assert!(dump.contains("CREATE TABLE authors"), "got: {dump}");
     assert!(dump.contains("name text NOT NULL"), "got: {dump}");
     // UNIQUE / DEFAULT round-trip over the wire reflection too (twill.catalog).
@@ -660,5 +864,215 @@ fn postgres_transport_applies_migrations() {
     let tables = manage::run("tables", &args(&[&pg])).unwrap();
     assert!(tables.contains("widgets"), "got: {tables}");
 
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn read_only_inspects_a_live_database_without_its_lease() {
+    // #142: a live writer holds the database (here, in-process); `--read-only`
+    // (or `?mode=ro`) inspects it as a snapshot without taking the lease, and
+    // rejects writes with a clear error.
+    let dir = scratch("readonly");
+    let url = db_url(&dir);
+    let mut writer = engine::Connection::open(&url).unwrap();
+    writer
+        .exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    writer.exec("INSERT INTO notes VALUES (1, 'hi')").unwrap();
+
+    let out = manage::run(
+        "sql",
+        &args(&[&url, "SELECT body FROM notes", "--read-only", "--json"]),
+    )
+    .unwrap();
+    assert_eq!(out, "[{\"body\":\"hi\"}]");
+    let tables = manage::run("tables", &args(&[&url, "--read-only"])).unwrap();
+    assert!(tables.contains("notes"), "got: {tables}");
+    let dump = manage::run("schema", &args(&["dump", &url, "--read-only"])).unwrap();
+    assert!(dump.contains("CREATE TABLE notes"), "got: {dump}");
+    let ro_url = format!("{url}?mode=ro");
+    let out = manage::run("sql", &args(&[&ro_url, "SELECT COUNT(*) FROM notes"])).unwrap();
+    assert!(out.contains('1'), "got: {out}");
+
+    let err = manage::run(
+        "sql",
+        &args(&[&url, "INSERT INTO notes VALUES (2, 'x')", "--read-only"]),
+    )
+    .unwrap_err();
+    assert!(err.contains("read-only"), "got: {err}");
+
+    // Write commands refuse the flag up front; postgres:// is not embedded.
+    let err = manage::run("migrate", &args(&["up", &url, "--read-only"])).unwrap_err();
+    assert!(err.contains("--read-only"), "got: {err}");
+    let err = manage::run(
+        "sql",
+        &args(&["postgres://u@127.0.0.1:1/x", "SELECT 1", "--read-only"]),
+    )
+    .unwrap_err();
+    assert!(err.contains("embedded"), "got: {err}");
+
+    // The reusable transport entry point (#140 builds on it).
+    let mut conn = manage::open_read_only(&url).unwrap();
+    assert_eq!(conn.query("SELECT id FROM notes").unwrap().rows.len(), 1);
+    assert!(conn.exec("DELETE FROM notes").is_err());
+
+    // The writer was never fenced or blocked.
+    writer
+        .exec("INSERT INTO notes VALUES (2, 'still')")
+        .unwrap();
+    assert_eq!(manage::read_only_url("file://a.db"), "file://a.db?mode=ro");
+    assert_eq!(
+        manage::read_only_url("gs://b/d?x=1#branch=2"),
+        "gs://b/d?x=1&mode=ro#branch=2"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+// ---- #136: each migration file is one transaction --------------------------
+
+/// Apply a good file, then a file that runs DDL + DML before failing: the failing
+/// file must leave no trace (no table, no column, no row, no tracking record),
+/// and once fixed it applies cleanly. Shared by both transports.
+fn assert_failing_migration_rolls_back(url: &str, dir: &std::path::Path) {
+    let mdir = dir.join("migrations");
+    fs::create_dir_all(&mdir).unwrap();
+    fs::write(
+        mdir.join("0001_init.sql"),
+        "CREATE TABLE t (id integer primary key, n integer);\nINSERT INTO t VALUES (1, 10);",
+    )
+    .unwrap();
+    let bad = mdir.join("0002_half.sql");
+    fs::write(
+        &bad,
+        "CREATE TABLE side (id integer primary key);\n\
+         ALTER TABLE t ADD COLUMN extra text;\n\
+         INSERT INTO t VALUES (2, 20, 'x');\n\
+         DROP TABLE t;\n\
+         INSERT INTO missing VALUES (1);",
+    )
+    .unwrap();
+    let mdir_s = mdir.to_str().unwrap();
+
+    let err = migrate(&["up", url, "--dir", mdir_s]).unwrap_err();
+    assert!(err.contains("0002_half"), "names the failing file: {err}");
+    assert!(err.contains("rolled back"), "says it rolled back: {err}");
+
+    // Nothing from 0002 is visible: t intact (one row, two columns), no side.
+    // (Quotes stripped: the wire transport renders cells as text.)
+    let json = manage::run("sql", &args(&[url, "SELECT * FROM t", "--json"])).unwrap();
+    assert_eq!(json.replace('"', ""), "[{id:1,n:10}]");
+    let tables = manage::run("tables", &args(&[url])).unwrap();
+    assert!(!tables.contains("side"), "half-applied table: {tables}");
+    let status = migrate(&["status", url, "--dir", mdir_s]).unwrap();
+    assert!(status.contains("[applied] 0001_init"), "got: {status}");
+    assert!(status.contains("[pending] 0002_half"), "got: {status}");
+
+    // Fix the file; the re-run applies it atomically and records it.
+    fs::write(
+        &bad,
+        "CREATE TABLE side (id integer primary key);\n\
+         ALTER TABLE t ADD COLUMN extra text;\n\
+         INSERT INTO t VALUES (2, 20, 'x');",
+    )
+    .unwrap();
+    let ok = migrate(&["up", url, "--dir", mdir_s]).unwrap();
+    assert!(ok.contains("applied 0002_half"), "got: {ok}");
+    let json = manage::run(
+        "sql",
+        &args(&[
+            url,
+            "SELECT count(*) AS c FROM t WHERE extra = 'x'",
+            "--json",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(json.replace('"', ""), "[{c:1}]");
+    let status = migrate(&["status", url, "--dir", mdir_s]).unwrap();
+    assert!(status.contains("[applied] 0002_half"), "got: {status}");
+}
+
+#[test]
+fn migrate_file_is_atomic_embedded() {
+    let dir = scratch("migatomic");
+    let url = db_url(&dir);
+    assert_failing_migration_rolls_back(&url, &dir);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn migrate_file_is_atomic_over_postgres() {
+    let dir = scratch("migatomic-pg");
+    let pg = start_pg_server(&db_url(&dir));
+    assert_failing_migration_rolls_back(&pg, &dir);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn migrate_rejects_transaction_control_in_a_file() {
+    let dir = scratch("migtxnctl");
+    let url = db_url(&dir);
+    let mdir = dir.join("migrations");
+    fs::create_dir_all(&mdir).unwrap();
+    fs::write(
+        mdir.join("0001_own_txn.sql"),
+        "BEGIN;\nCREATE TABLE t (id integer);\nCOMMIT;",
+    )
+    .unwrap();
+    let err = migrate(&["up", &url, "--dir", mdir.to_str().unwrap()]).unwrap_err();
+    assert!(err.contains("must not manage transactions"), "got: {err}");
+    let tables = manage::run("tables", &args(&[&url])).unwrap();
+    assert!(!tables.contains(" t"), "nothing applied: {tables}");
+    fs::remove_dir_all(&dir).ok();
+}
+
+// ---- #139: physical erasure & history retention ----------------------------
+
+#[test]
+fn db_purge_erases_deleted_values_and_verify_proves_it() {
+    let dir = scratch("purge");
+    let url = db_url(&dir);
+    let sql = |q: &str| manage::run("sql", &args(&[&url, q])).unwrap();
+    let db = |parts: &[&str]| manage::run("db", &args(parts));
+    sql("CREATE TABLE users (id integer primary key, email text)");
+    sql("INSERT INTO users VALUES (1, 'erase-me@example.com'), (2, 'keep@example.com')");
+    sql("DELETE FROM users WHERE id = 1");
+
+    // A DELETE alone leaves the value stored: verify-erased fails loudly.
+    let err = db(&["verify-erased", &url, "--text", "erase-me@example.com"]).unwrap_err();
+    assert!(err.contains("NOT erased"), "got: {err}");
+
+    // The horizon must be explicit; a branch below it blocks by default.
+    assert!(db(&["purge", &url]).unwrap_err().contains("--retention"));
+    let b = manage::run("branch", &args(&["create", &url, "old"])).unwrap();
+    assert!(b.contains("created branch 1"), "got: {b}");
+    sql("INSERT INTO users VALUES (3, 'later@example.com')");
+    let err = db(&["purge", &url, "--all-history"]).unwrap_err();
+    assert!(err.contains("fork below purge horizon"), "got: {err}");
+
+    // Nothing is 30 days old yet: the run only starts the retention clock.
+    let out = db(&["purge", &url, "--retention", "30d"]).unwrap();
+    assert!(out.starts_with("nothing purged"), "got: {out}");
+
+    let out = db(&["purge", &url, "--all-history", "--drop-expired-branches"]).unwrap();
+    assert!(out.contains("purged history at-or-below lsn"), "got: {out}");
+    assert!(out.contains("dropped expired branch(es): 1"), "got: {out}");
+
+    let ok = db(&["verify-erased", &url, "--text", "erase-me@example.com"]).unwrap();
+    assert!(ok.starts_with("erased:"), "got: {ok}");
+    let hex: String = "keep@".bytes().map(|b| format!("{b:02x}")).collect();
+    assert!(
+        db(&["verify-erased", &url, "--hex", &hex]).is_err(),
+        "live data stays stored"
+    );
+    let json = manage::run(
+        "sql",
+        &args(&[&url, "SELECT id FROM users ORDER BY id", "--json"]),
+    )
+    .unwrap();
+    assert_eq!(json, "[{\"id\":2},{\"id\":3}]");
+
+    // Wire / branch addresses are refused: purge needs the writer fence.
+    assert!(db(&["purge", "postgres://u@h/db", "--all-history"]).is_err());
+    assert!(db(&["purge", &format!("{url}#branch=1"), "--all-history"]).is_err());
     fs::remove_dir_all(&dir).ok();
 }

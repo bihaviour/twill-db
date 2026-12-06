@@ -136,6 +136,9 @@ pub fn serve(mut stream: impl Read + Write, db_url: &str) -> io::Result<()> {
     out.parameter_status("server_encoding", "UTF8");
     out.parameter_status("client_encoding", "UTF8");
     out.parameter_status("DateStyle", "ISO, MDY");
+    out.parameter_status("IntervalStyle", "postgres");
+    out.parameter_status("TimeZone", "UTC");
+    out.parameter_status("integer_datetimes", "on");
     out.parameter_status("standard_conforming_strings", "on");
     out.parameter_status(
         "application_name",
@@ -252,6 +255,9 @@ impl Session {
         match introspect::intercept(sql, &self.user, &self.database) {
             Canned::Reflect(kind) => reflect::reflect(kind, &self.conn.catalog()),
             Canned::Stats => introspect::stats_rows(&self.conn.stats()),
+            Canned::Catalog(introspect::CatalogKind::Indexes) => {
+                introspect::indexes_rows(&self.conn.indexes())
+            }
             Canned::Catalog(kind) => introspect::catalog_reflect(kind, &self.conn.catalog()),
             other => other,
         }
@@ -1375,11 +1381,52 @@ fn describe_error(e: &EngineError) -> (&'static str, String) {
         // serialization_failure: first-committer-wins conflict or a fenced
         // writer. A retry-able class — clients (pgbench --max-tries) may retry.
         EngineStatus::ErrConflict => "40001",
+        // #141: this server's engine is no longer the writer — fenced by a
+        // newer instance or draining for a rollout. Nothing was committed;
+        // retry on a fresh connection to the current writer. Class 57
+        // (operator intervention) with a Twill-specific subcode, distinct from
+        // 40001 so clients can tell "reconnect" from "re-run here".
+        EngineStatus::ErrFenced => "57T01",
         EngineStatus::ErrConstraint => constraint_sqlstate(msg),
         EngineStatus::ErrTxn => "25000", // invalid_transaction_state
         // A lost-writer step-down whose durability is unconfirmed: retry-able.
         EngineStatus::ErrStorage if msg.starts_with("durability unconfirmed") => "40001",
         EngineStatus::ErrSql if is_unsupported(msg) => "0A000", // feature_not_supported
+        // Foreign-key DDL (#133): duplicate_table for a RENAME onto an existing
+        // relation, dependent_objects_still_exist for a DROP of a referenced
+        // table/column, invalid_foreign_key for a reference to a non-unique key.
+        EngineStatus::ErrSql
+            if msg.starts_with("relation \"") && msg.ends_with("already exists") =>
+        {
+            "42P07"
+        }
+        EngineStatus::ErrSql
+            if msg.starts_with("cannot drop") && msg.contains("other objects depend on it") =>
+        {
+            "2BP01"
+        }
+        EngineStatus::ErrSql
+            if msg.starts_with("there is no unique constraint matching given keys") =>
+        {
+            "42830"
+        }
+        // windowing_error: a window call outside the select list / ORDER BY, or
+        // nested inside another window (#138).
+        EngineStatus::ErrSql
+            if msg.starts_with("window functions are not allowed")
+                || msg.starts_with("window function calls cannot be nested") =>
+        {
+            "42P20"
+        }
+        // grouping_error: an aggregate wrapping a window call.
+        EngineStatus::ErrSql
+            if msg.starts_with("aggregate function calls cannot contain window") =>
+        {
+            "42803"
+        }
+        EngineStatus::ErrSql if msg.starts_with("window \"") && msg.ends_with("does not exist") => {
+            "42704" // undefined_object: `OVER w` with no `WINDOW w`
+        }
         // A value error (NUMERIC overflow, division by zero, bad input text) is a
         // class-22 data exception; anything else stays a statement failure.
         EngineStatus::ErrSql => data_exception(msg).unwrap_or("42601"),
@@ -1389,10 +1436,15 @@ fn describe_error(e: &EngineError) -> (&'static str, String) {
 }
 
 /// The precise SQLSTATE for an engine constraint error, matched on the fixed
-/// message texts `exec.rs` raises. The engine does not enforce foreign keys
-/// (metadata only), so `23503` never arises.
+/// message texts `exec.rs` / `fk.rs` raise (foreign keys are enforced since #133,
+/// with Postgres' own message texts).
 fn constraint_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with("UNIQUE constraint failed") {
+    if (msg.starts_with("insert or update on table")
+        || msg.starts_with("update or delete on table"))
+        && msg.contains("violates foreign key constraint")
+    {
+        "23503" // foreign_key_violation
+    } else if msg.starts_with("UNIQUE constraint failed") {
         "23505" // unique_violation (PRIMARY KEY or UNIQUE)
     } else if msg.starts_with("NOT NULL constraint failed") {
         "23502" // not_null_violation
@@ -1417,8 +1469,21 @@ fn data_exception(msg: &str) -> Option<&'static str> {
         Some("22003") // numeric_value_out_of_range
     } else if msg.starts_with("division by zero") {
         Some("22012") // division_by_zero
+    } else if msg.starts_with("invalid input syntax for type timestamp")
+        || msg.starts_with("invalid input syntax for type date")
+        || msg.starts_with("invalid input syntax for type time")
+    {
+        Some("22007") // invalid_datetime_format (#137)
     } else if msg.starts_with("invalid input syntax for type") {
         Some("22P02") // invalid_text_representation
+    } else if msg.starts_with("date/time field value out of range")
+        || msg.starts_with("timestamp out of range")
+        || msg.starts_with("date out of range")
+        || msg.starts_with("interval out of range")
+    {
+        Some("22008") // datetime_field_overflow
+    } else if msg.starts_with("time zone \"") || msg.starts_with("invalid value for parameter") {
+        Some("22023") // invalid_parameter_value
     } else {
         None
     }
@@ -1554,4 +1619,17 @@ fn split_statements(sql: &str) -> Vec<String> {
         out.push(cur.trim().to_string());
     }
     out
+}
+
+#[cfg(test)]
+mod lease_sqlstate_tests {
+    use super::*;
+
+    #[test]
+    fn fenced_writer_maps_to_a_distinct_retryable_sqlstate() {
+        let e = EngineError::new(EngineStatus::ErrFenced, "writer fenced: ...");
+        assert_eq!(describe_error(&e).0, "57T01");
+        let c = EngineError::new(EngineStatus::ErrConflict, "conflict");
+        assert_eq!(describe_error(&c).0, "40001");
+    }
 }
