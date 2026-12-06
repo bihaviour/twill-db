@@ -53,7 +53,7 @@ import { open } from "@twilldb/bun";
 // override with TWILLDB_URL (e.g. s3://my-bucket/app) in production.
 export const db = open(process.env.TWILLDB_URL ?? "file://./data/app.db");
 
-// Create tables once, on startup. DDL runs in autocommit only.
+// Create tables once, on startup.
 db.exec(`
   CREATE TABLE IF NOT EXISTS notes (
     id    INTEGER PRIMARY KEY,
@@ -142,8 +142,8 @@ Requirements &amp; facts:
   placeholders go through query() (or a prepare()d statement). `db.transaction(fn)`
   wraps multi-statement writes.
 - Behaviour to respect: every value comes back as a STRING (SQL NULL -> null),
-  so cast numbers/dates yourself. DDL (CREATE/DROP TABLE) runs in autocommit
-  ONLY — never inside transaction(). Always use `?` placeholders with a value
+  so cast numbers/dates yourself. DDL is transactional (it may run inside
+  transaction() and rolls back with it). Always use `?` placeholders with a value
   array (via query/prepare) for user input.
 - Add `data/` to .gitignore (the file:// backend writes a db file + WAL there).
 
@@ -163,7 +163,7 @@ Requirements &amp; facts:
   AND any parameterized statement — exec() takes no params), and
   `db.transaction(fn)` (multi-statement writes, durable on return).
 - Respect engine behaviour: values come back as STRINGS (NULL -> null); DDL is
-  autocommit-only (keep CREATE/DROP TABLE out of transaction()); always bind
+  transactional (it may run inside transaction()); always bind
   user input with `?` placeholders + a value array.
 - The engine is single-writer per database within one process — the shared
   module handle is correct; do not open the same file:// path from multiple

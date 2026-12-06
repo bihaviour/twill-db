@@ -274,3 +274,61 @@ fn rls_enforced_over_pgwire() {
     let r = c2.simple("SELECT id FROM notes");
     assert_eq!(data_rows(&r), Vec::<Vec<Option<String>>>::new(), "{r:?}");
 }
+
+/// `ReadyForQuery`'s transaction-status byte from the last message.
+fn ready_status(msgs: &[(u8, Vec<u8>)]) -> u8 {
+    let (tag, body) = msgs.last().unwrap();
+    assert_eq!(*tag, b'Z');
+    body[0]
+}
+
+/// Transactional DDL over pgwire (#136): a psql-style `BEGIN; CREATE …; COMMIT;`
+/// block is private to its session until `COMMIT`, and a failed block (`E`
+/// status) rolls its DDL back with its DML.
+#[test]
+fn ddl_inside_transaction_block() {
+    let addr = start_server();
+    let mut a = Client::connect(&addr);
+    let mut b = Client::connect(&addr);
+
+    let r = a.simple("BEGIN");
+    assert_eq!(ready_status(&r), b'T');
+    let r = a.simple("CREATE TABLE ledger (id INTEGER PRIMARY KEY, amt INTEGER)");
+    assert_eq!(command_tags(&r), vec!["CREATE TABLE"], "{r:?}");
+    assert_eq!(ready_status(&r), b'T');
+    a.simple("INSERT INTO ledger VALUES (1, 10)");
+    // Another session cannot see the uncommitted table.
+    let r = b.simple("SELECT * FROM ledger");
+    assert!(has_error(&r), "uncommitted table leaked: {r:?}");
+    let r = a.simple("COMMIT");
+    assert_eq!(ready_status(&r), b'I');
+    let r = b.simple("SELECT id, amt FROM ledger");
+    assert_eq!(
+        data_rows(&r),
+        vec![vec![Some("1".into()), Some("10".into())]]
+    );
+
+    // One multi-statement simple query, the way psql -f / migrations send it.
+    let r = a.simple(
+        "BEGIN; ALTER TABLE ledger ADD COLUMN memo TEXT; \
+         INSERT INTO ledger VALUES (2, 20, 'x'); COMMIT;",
+    );
+    assert!(!has_error(&r), "{r:?}");
+    let r = b.simple("SELECT count(*) FROM ledger WHERE memo = 'x'");
+    assert_eq!(data_rows(&r), vec![vec![Some("1".into())]]);
+
+    // A failing statement puts the block in the failed state; ROLLBACK then
+    // discards the DDL that preceded the error.
+    a.simple("BEGIN");
+    a.simple("CREATE TABLE scratch (id INTEGER PRIMARY KEY)");
+    a.simple("DROP TABLE ledger");
+    let r = a.simple("INSERT INTO nope VALUES (1)");
+    assert!(has_error(&r));
+    assert_eq!(ready_status(&r), b'E');
+    let r = a.simple("ROLLBACK");
+    assert_eq!(ready_status(&r), b'I');
+    let r = b.simple("SELECT count(*) FROM ledger");
+    assert_eq!(data_rows(&r), vec![vec![Some("2".into())]]);
+    let r = b.simple("SELECT * FROM scratch");
+    assert!(has_error(&r), "rolled-back table still exists: {r:?}");
+}

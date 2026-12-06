@@ -149,7 +149,7 @@ fn migrate_up_applies_pending_and_is_idempotent() {
     let url = db_url(&dir);
     let mdir = dir.join("migrations");
     fs::create_dir_all(&mdir).unwrap();
-    // 0001: DDL + DML (autocommit path). 0002: DML-only (transactional path).
+    // 0001: DDL + DML. 0002: DML-only. Each file applies in one transaction.
     fs::write(
         mdir.join("0001_init.sql"),
         "CREATE TABLE t (id integer primary key, n integer);\nINSERT INTO t VALUES (1, 10);",
@@ -660,5 +660,102 @@ fn postgres_transport_applies_migrations() {
     let tables = manage::run("tables", &args(&[&pg])).unwrap();
     assert!(tables.contains("widgets"), "got: {tables}");
 
+    fs::remove_dir_all(&dir).ok();
+}
+
+// ---- #136: each migration file is one transaction --------------------------
+
+/// Apply a good file, then a file that runs DDL + DML before failing: the failing
+/// file must leave no trace (no table, no column, no row, no tracking record),
+/// and once fixed it applies cleanly. Shared by both transports.
+fn assert_failing_migration_rolls_back(url: &str, dir: &std::path::Path) {
+    let mdir = dir.join("migrations");
+    fs::create_dir_all(&mdir).unwrap();
+    fs::write(
+        mdir.join("0001_init.sql"),
+        "CREATE TABLE t (id integer primary key, n integer);\nINSERT INTO t VALUES (1, 10);",
+    )
+    .unwrap();
+    let bad = mdir.join("0002_half.sql");
+    fs::write(
+        &bad,
+        "CREATE TABLE side (id integer primary key);\n\
+         ALTER TABLE t ADD COLUMN extra text;\n\
+         INSERT INTO t VALUES (2, 20, 'x');\n\
+         DROP TABLE t;\n\
+         INSERT INTO missing VALUES (1);",
+    )
+    .unwrap();
+    let mdir_s = mdir.to_str().unwrap();
+
+    let err = migrate(&["up", url, "--dir", mdir_s]).unwrap_err();
+    assert!(err.contains("0002_half"), "names the failing file: {err}");
+    assert!(err.contains("rolled back"), "says it rolled back: {err}");
+
+    // Nothing from 0002 is visible: t intact (one row, two columns), no side.
+    // (Quotes stripped: the wire transport renders cells as text.)
+    let json = manage::run("sql", &args(&[url, "SELECT * FROM t", "--json"])).unwrap();
+    assert_eq!(json.replace('"', ""), "[{id:1,n:10}]");
+    let tables = manage::run("tables", &args(&[url])).unwrap();
+    assert!(!tables.contains("side"), "half-applied table: {tables}");
+    let status = migrate(&["status", url, "--dir", mdir_s]).unwrap();
+    assert!(status.contains("[applied] 0001_init"), "got: {status}");
+    assert!(status.contains("[pending] 0002_half"), "got: {status}");
+
+    // Fix the file; the re-run applies it atomically and records it.
+    fs::write(
+        &bad,
+        "CREATE TABLE side (id integer primary key);\n\
+         ALTER TABLE t ADD COLUMN extra text;\n\
+         INSERT INTO t VALUES (2, 20, 'x');",
+    )
+    .unwrap();
+    let ok = migrate(&["up", url, "--dir", mdir_s]).unwrap();
+    assert!(ok.contains("applied 0002_half"), "got: {ok}");
+    let json = manage::run(
+        "sql",
+        &args(&[
+            url,
+            "SELECT count(*) AS c FROM t WHERE extra = 'x'",
+            "--json",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(json.replace('"', ""), "[{c:1}]");
+    let status = migrate(&["status", url, "--dir", mdir_s]).unwrap();
+    assert!(status.contains("[applied] 0002_half"), "got: {status}");
+}
+
+#[test]
+fn migrate_file_is_atomic_embedded() {
+    let dir = scratch("migatomic");
+    let url = db_url(&dir);
+    assert_failing_migration_rolls_back(&url, &dir);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn migrate_file_is_atomic_over_postgres() {
+    let dir = scratch("migatomic-pg");
+    let pg = start_pg_server(&db_url(&dir));
+    assert_failing_migration_rolls_back(&pg, &dir);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn migrate_rejects_transaction_control_in_a_file() {
+    let dir = scratch("migtxnctl");
+    let url = db_url(&dir);
+    let mdir = dir.join("migrations");
+    fs::create_dir_all(&mdir).unwrap();
+    fs::write(
+        mdir.join("0001_own_txn.sql"),
+        "BEGIN;\nCREATE TABLE t (id integer);\nCOMMIT;",
+    )
+    .unwrap();
+    let err = migrate(&["up", &url, "--dir", mdir.to_str().unwrap()]).unwrap_err();
+    assert!(err.contains("must not manage transactions"), "got: {err}");
+    let tables = manage::run("tables", &args(&[&url])).unwrap();
+    assert!(!tables.contains(" t"), "nothing applied: {tables}");
     fs::remove_dir_all(&dir).ok();
 }

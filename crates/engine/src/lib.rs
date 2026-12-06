@@ -24,6 +24,7 @@
 mod catalog;
 mod datetime;
 mod db;
+mod ddl;
 mod error;
 mod exec;
 mod group_commit;

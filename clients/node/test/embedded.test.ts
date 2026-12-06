@@ -78,6 +78,27 @@ test("transaction commits on return, rolls back on throw", () => {
   });
 });
 
+test("DDL is transactional: rolls back with DML on throw (#136)", () => {
+  withDb((db) => {
+    db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    assert.throws(() => {
+      db.transaction((tx) => {
+        tx.exec("CREATE TABLE side (id INTEGER PRIMARY KEY)");
+        tx.exec("INSERT INTO t VALUES (1)");
+        throw new Error("boom");
+      });
+    });
+    assert.throws(() => db.query("SELECT * FROM side"));
+    assert.equal(db.query<{ c: string }>("SELECT COUNT(*) AS c FROM t")[0].c, "0");
+
+    db.transaction((tx) => {
+      tx.exec("CREATE TABLE side (id INTEGER PRIMARY KEY)");
+      tx.exec("INSERT INTO side VALUES (7)");
+    });
+    assert.equal(db.query<{ id: string }>("SELECT id FROM side")[0].id, "7");
+  });
+});
+
 test("SQL NULL maps to JS null", () => {
   withDb((db) => {
     db.exec("CREATE TABLE n (id INTEGER PRIMARY KEY, v TEXT)");

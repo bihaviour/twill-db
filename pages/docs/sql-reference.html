@@ -31,11 +31,11 @@
 <table>
 <thead><tr><th>Statement</th><th>Purpose</th><th>In a transaction?</th></tr></thead>
 <tbody>
-<tr><td><code>CREATE TABLE</code></td><td>Define a table</td><td>Autocommit only — <code>ENGINE_ERR_TXN</code> inside <code>BEGIN</code></td></tr>
-<tr><td><code>ALTER TABLE</code></td><td>Add/drop/rename a column, rename a table</td><td>Autocommit only — <code>ENGINE_ERR_TXN</code> inside <code>BEGIN</code></td></tr>
-<tr><td><code>DROP TABLE</code></td><td>Remove a table</td><td>Autocommit only — <code>ENGINE_ERR_TXN</code> inside <code>BEGIN</code></td></tr>
-<tr><td><code>CREATE INDEX … USING hnsw</code></td><td>Build a vector index</td><td>Autocommit only — see <a href="#vector-search">Vector search</a></td></tr>
-<tr><td><code>DROP INDEX</code></td><td>Remove a vector index</td><td>Autocommit only</td></tr>
+<tr><td><code>CREATE TABLE</code></td><td>Define a table</td><td>Transactional — rolls back with the transaction (<a href="#transactional-ddl">details</a>)</td></tr>
+<tr><td><code>ALTER TABLE</code></td><td>Add/drop/rename a column, rename a table</td><td>Transactional — rolls back with the transaction (<a href="#transactional-ddl">details</a>)</td></tr>
+<tr><td><code>DROP TABLE</code></td><td>Remove a table</td><td>Transactional — rolls back with the transaction (<a href="#transactional-ddl">details</a>)</td></tr>
+<tr><td><code>CREATE INDEX … USING hnsw</code></td><td>Build a vector index</td><td>Transactional — see <a href="#vector-search">Vector search</a></td></tr>
+<tr><td><code>DROP INDEX</code></td><td>Remove a vector index</td><td>Transactional</td></tr>
 <tr><td><code>INSERT</code></td><td>Add rows</td><td>Fully transactional</td></tr>
 <tr><td><code>UPDATE</code></td><td>Modify rows</td><td>Fully transactional</td></tr>
 <tr><td><code>DELETE</code></td><td>Remove rows</td><td>Fully transactional</td></tr>
@@ -44,9 +44,18 @@
 </tbody>
 </table>
 </div>
-<div class="callout note">
-<p class="callout-title">DDL is autocommit-only by design</p>
-<p>Schema changes (<code>CREATE TABLE</code>, <code>DROP TABLE</code>) run only in autocommit. Issuing one inside an explicit transaction returns <code>ENGINE_ERR_TXN</code>. Row DML — <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> — is fully transactional and commits durably.</p>
+<div class="callout note" id="transactional-ddl">
+<p class="callout-title">DDL is transactional</p>
+<p>Schema changes — <code>CREATE</code>/<code>ALTER</code>/<code>DROP TABLE</code>, <code>CREATE</code>/<code>DROP INDEX</code> (HNSW included), views and policies — run inside <code>BEGIN … COMMIT</code> and commit or roll back <em>atomically with the transaction's DML</em>, so a migration that creates a table, backfills it and alters another is all-or-nothing:</p>
+<ul>
+<li><strong>Private until commit.</strong> Other connections never see an uncommitted table, column, index, view or policy; readers are never blocked.</li>
+<li><strong>One durable commit.</strong> Schema and row changes are written as one WAL batch with one commit marker and recover identically after a crash.</li>
+<li><strong>Rollback undoes everything</strong> — on <code>ROLLBACK</code>, on a failed commit, or when the connection closes mid-transaction. A failing statement (DDL or DML) has no partial effect; the transaction stays open so you can <code>ROLLBACK</code> (over pgwire the block enters the failed state as in Postgres).</li>
+<li><strong>Savepoints:</strong> <code>ROLLBACK TO SAVEPOINT s</code> undoes DDL and DML issued after <code>s</code> and keeps what came before, whether <code>s</code> was set before or after the transaction's first DDL.</li>
+<li><strong>Concurrency:</strong> a transaction that runs DDL holds the database's single write lane until it ends, so other <em>writers</em> wait (readers do not). A transaction whose snapshot predates a committed schema change to a table cannot write that table — it gets <code>ENGINE_ERR_CONFLICT</code> (SQLSTATE <code>40001</code>); retry it. Autocommit statements are never affected.</li>
+<li><strong>Cost:</strong> the first write to an existing table inside a DDL transaction copies that table's in-memory rows once (like a table rewrite); keep huge backfills in their own transaction.</li>
+</ul>
+<p>Autocommit DDL works exactly as before (it is a one-statement transaction).</p>
 </div>
 </section>
 
@@ -91,7 +100,7 @@ CREATE TABLE membership (
 </ul>
 
 <h3>ALTER TABLE</h3>
-<p>Migrate a table's shape (autocommit only). Adding a column backfills existing rows with its <code>DEFAULT</code> (or NULL).</p>
+<p>Migrate a table's shape (transactional — see <a href="#transactional-ddl">DDL is transactional</a>). Adding a column backfills existing rows with its <code>DEFAULT</code> (or NULL).</p>
 <pre data-lang="sql"><code>ALTER TABLE notes ADD COLUMN pinned INTEGER DEFAULT 0;
 ALTER TABLE notes DROP COLUMN data;
 ALTER TABLE notes RENAME COLUMN title TO heading;
@@ -321,7 +330,7 @@ INSERT INTO memories VALUES
   (2, 'oranges', [0, 1, 0]);</code></pre>
 
 <h3>HNSW index</h3>
-<p>Create an HNSW access method over a vector column. Like <code>CREATE TABLE</code>, index DDL runs in autocommit only. <code>WITH</code> options tune the graph and the search.</p>
+<p>Create an HNSW access method over a vector column. Like <code>CREATE TABLE</code>, index DDL is transactional: an index created inside <code>BEGIN</code> covers the transaction's own rows and disappears on <code>ROLLBACK</code>. <code>WITH</code> options tune the graph and the search.</p>
 <pre data-lang="sql"><code>CREATE INDEX mem_e ON memories USING hnsw (embedding)
   WITH (metric = 'cosine');           -- 'cosine' | 'l2' | 'inner_product'
   -- also: m, ef_construction, ef_search

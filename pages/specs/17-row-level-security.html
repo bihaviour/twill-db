@@ -98,7 +98,7 @@ CREATE POLICY notes_owner ON notes
   WITH CHECK (user_id = auth.uid());   -- write-admissibility predicate</code></pre>
 <ul class="reqs">
 <li><span class="req-tag must">MUST</span> persist each policy as an additive <code>CreatePolicy</code> WAL fact (predicate AST + command + roles), exposed via <code>Connection::catalog</code> like other schema facts; recovery rebuilds the policy set by replay, exactly as Phase 6 catalog facts do.</li>
-<li><span class="req-tag must">MUST</span> keep policy DDL autocommit-only, consistent with the existing DDL scope boundary (<code>ENGINE_ERR_TXN</code> inside an explicit transaction).</li>
+<li><span class="req-tag must">MUST</span> treat policy DDL like all other DDL: transactional since #136 (private until <code>COMMIT</code>, undone by <code>ROLLBACK</code>; originally autocommit-only).</li>
 <li><span class="req-tag should">SHOULD</span> default-deny once RLS is enabled on a table and no policy grants access — matching Postgres semantics (enable = "deny all" until a policy opens a hole).</li>
 </ul>
 
