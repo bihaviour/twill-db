@@ -48,6 +48,7 @@ pub mod coldstart;
 pub mod compare;
 pub mod correctness;
 pub mod hist;
+pub mod index;
 pub mod lifecycle;
 pub mod longrun;
 pub mod pgclient;
@@ -156,6 +157,10 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
     if cmd == "coldstart" {
         return coldstart::run(rest);
+    }
+    // `index` (#134) times B-tree lookups vs full scans on its own dataset.
+    if cmd == "index" {
+        return index::run(rest);
     }
     if matches!(cmd, "help" | "-h" | "--help") {
         print_help();
@@ -1547,6 +1552,8 @@ fn print_help() {
          \x20 coldstart       cold-open first-query latency (p50/p95) per DB size on the object\n\
          \x20                 seam (#141): [--sizes-mb 1,10,100] [--trials N] [--model gcs|none]\n\
          \x20                 [--store mem|fs --root DIR] [--sleep] [--json]\n\
+         \x20 index           B-tree index lookups vs full scans on an N-row table (#134):\n\
+         \x20                 index [--rows 100000] [--probes 200] [--scan-probes 20]\n\
          \n\
          REQUEST-MIX SCENARIOS (ratio-controlled SELECT/INSERT/UPDATE/DELETE):\n\
          \x20 read-heavy      90%% read / 10%% insert\n\

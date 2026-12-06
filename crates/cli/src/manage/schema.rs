@@ -6,12 +6,17 @@
 //!
 //! It is *reconstructed*, not a byte-exact replay: the catalog carries column
 //! type / nullability / key flags, single-column `UNIQUE` and `DEFAULT`, and FK
-//! relationships, so those round-trip (over both the embedded and `postgres://`
-//! transports). Table-level / composite `UNIQUE` and `CHECK` constraints are not
+//! relationships with their `ON DELETE` / `ON UPDATE` actions (#133), so those
+//! round-trip (over both the embedded and `postgres://` transports). Tables are
+//! emitted in foreign-key dependency order so the dump replays. Table-level / composite `UNIQUE` and `CHECK` constraints are not
 //! part of the reflected catalog and so are not emitted (noted in the docs).
+//! User-created indexes (B-tree and HNSW, #134) follow the tables as `CREATE
+//! INDEX` statements; the indexes backing PRIMARY KEY / UNIQUE are implied by
+//! the table DDL and not repeated.
 
 use super::{open, positional, CmdError::Runtime, CmdError::Usage, CmdResult};
-use engine::{CatalogTable, ColumnType};
+use engine::{CatalogForeignKey, CatalogTable, ColumnType};
+use std::collections::HashSet;
 
 /// `twilldb schema dump <url>`.
 pub fn cmd_schema(args: &[String]) -> CmdResult {
@@ -23,8 +28,15 @@ pub fn cmd_schema(args: &[String]) -> CmdResult {
             if tables.is_empty() {
                 return Ok("-- (no tables)".to_string());
             }
-            let ddl: Vec<String> = tables.iter().map(create_table_ddl).collect();
-            Ok(ddl.join("\n\n"))
+            let mut ddl = dump_ddl(&tables);
+            // User indexes (#134) follow the tables; constraint-backed ones are
+            // implied by the table DDL.
+            for ix in conn.indexes().map_err(Runtime)? {
+                if !ix.constraint {
+                    ddl.push_str(&format!("\n\n{};", ix.definition));
+                }
+            }
+            Ok(ddl)
         }
         other => Err(Usage(format!(
             "unknown `schema` subcommand '{other}' (only `dump` is supported)"
@@ -32,8 +44,62 @@ pub fn cmd_schema(args: &[String]) -> CmdResult {
     }
 }
 
-/// One table's `CREATE TABLE` statement, reconstructed from its catalog entry.
-fn create_table_ddl(t: &CatalogTable) -> String {
+/// The whole dump: `CREATE TABLE`s in foreign-key dependency order (a table
+/// after the tables it references), since the engine validates a referenced
+/// table at `CREATE` time (#133). A reference that cannot be ordered (a cycle
+/// between tables) is emitted as a trailing `ALTER TABLE … ADD CONSTRAINT`.
+fn dump_ddl(tables: &[CatalogTable]) -> String {
+    let key = |n: &str| n.to_ascii_lowercase();
+    let mut remaining: Vec<&CatalogTable> = tables.iter().collect();
+    let mut created: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut deferred: Vec<String> = Vec::new();
+    while !remaining.is_empty() {
+        // The first (by name) table whose references are all satisfied; if none
+        // is (a cycle), take the first remaining and defer its forward refs.
+        let ready = |t: &CatalogTable| {
+            t.foreign_keys.iter().all(|fk| {
+                fk.foreign_table.eq_ignore_ascii_case(&t.name)
+                    || created.contains(&key(&fk.foreign_table))
+                    || !tables
+                        .iter()
+                        .any(|o| o.name.eq_ignore_ascii_case(&fk.foreign_table))
+            })
+        };
+        let i = remaining.iter().position(|t| ready(t)).unwrap_or(0);
+        let t = remaining.remove(i);
+        let (ddl, later) = create_table_ddl(t, &created);
+        out.push(ddl);
+        deferred.extend(later);
+        created.insert(key(&t.name));
+    }
+    out.extend(deferred);
+    out.join("\n\n")
+}
+
+/// A foreign key's constraint clause: `CONSTRAINT n FOREIGN KEY (…) REFERENCES
+/// t (…)` plus any non-default `ON DELETE` / `ON UPDATE` action (#133).
+fn fk_clause(fk: &CatalogForeignKey) -> String {
+    let mut s = format!(
+        "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+        fk.name,
+        fk.columns.join(", "),
+        fk.foreign_table,
+        fk.foreign_columns.join(", "),
+    );
+    if fk.on_delete != "NO ACTION" {
+        s.push_str(&format!(" ON DELETE {}", fk.on_delete));
+    }
+    if fk.on_update != "NO ACTION" {
+        s.push_str(&format!(" ON UPDATE {}", fk.on_update));
+    }
+    s
+}
+
+/// One table's `CREATE TABLE` statement, reconstructed from its catalog entry,
+/// plus the `ALTER TABLE … ADD CONSTRAINT` statements for foreign keys that
+/// reference a table not yet `created` (emitted after every table).
+fn create_table_ddl(t: &CatalogTable, created: &HashSet<String>) -> (String, Vec<String>) {
     let mut lines: Vec<String> = Vec::new();
     // How many columns are primary key: a single PK is inlined on the column; a
     // composite PK becomes a table-level `PRIMARY KEY (…)` constraint.
@@ -65,15 +131,20 @@ fn create_table_ddl(t: &CatalogTable) -> String {
     if pk_cols.len() > 1 {
         lines.push(format!("  PRIMARY KEY ({})", pk_cols.join(", ")));
     }
+    let mut later = Vec::new();
     for fk in &t.foreign_keys {
-        lines.push(format!(
-            "  FOREIGN KEY ({}) REFERENCES {} ({})",
-            fk.columns.join(", "),
-            fk.foreign_table,
-            fk.foreign_columns.join(", "),
-        ));
+        let inline = fk.foreign_table.eq_ignore_ascii_case(&t.name)
+            || created.contains(&fk.foreign_table.to_ascii_lowercase());
+        if inline {
+            lines.push(format!("  {}", fk_clause(fk)));
+        } else {
+            later.push(format!("ALTER TABLE {} ADD {};", t.name, fk_clause(fk)));
+        }
     }
-    format!("CREATE TABLE {} (\n{}\n);", t.name, lines.join(",\n"))
+    (
+        format!("CREATE TABLE {} (\n{}\n);", t.name, lines.join(",\n")),
+        later,
+    )
 }
 
 /// The SQL type keyword for an engine storage class (the inverse of the parser's
@@ -85,5 +156,7 @@ fn sql_type(ty: ColumnType) -> String {
         ColumnType::Text => "text".to_string(),
         ColumnType::Blob => "blob".to_string(),
         ColumnType::Vector(n) => format!("vector({n})"),
+        ColumnType::Numeric(Some((p, s))) => format!("numeric({p},{s})"),
+        ColumnType::Numeric(None) => "numeric".to_string(),
     }
 }

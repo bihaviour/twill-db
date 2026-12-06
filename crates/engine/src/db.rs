@@ -13,7 +13,7 @@ use crate::group_commit::GroupCommit;
 use crate::store::Store;
 use crate::wal::WalOp;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use twill_storage::{
     block_on, open_branch as storage_open_branch, open_storage, BranchId, FenceToken, Lsn, PageId,
@@ -131,6 +131,11 @@ pub struct Database {
     /// Writer-lease state (#141): drain flag, fenced mark, lazy renewal. The
     /// storage above is wrapped in the matching [`crate::lease::LeaseGate`].
     pub(crate) lease: Arc<crate::lease::LeaseControl>,
+    /// Set once this process purged history (#139): the in-memory store may
+    /// still hold row versions the purge erased from durable storage, so vector
+    /// page checkpoints — which would copy them back out — are suppressed until
+    /// the next open rebuilds the store from the purged log.
+    pub(crate) purged: AtomicBool,
     /// VH-1 observability: vector indexes warmed from a page checkpoint (rather
     /// than rebuilt from the rows) on this database's cold open. Purely a counter
     /// for tests / stats; the warm result is identical either way.
@@ -265,6 +270,7 @@ impl Database {
                 url: url.to_string(),
                 branch: None,
                 lease,
+                purged: AtomicBool::new(false),
                 index_pages_loaded: AtomicU64::new(loaded),
                 read_only: false,
             })
@@ -299,6 +305,7 @@ impl Database {
                 url: url.to_string(),
                 branch: Some(branch),
                 lease,
+                purged: AtomicBool::new(false),
                 index_pages_loaded: AtomicU64::new(loaded),
                 read_only: false,
             })
@@ -335,6 +342,7 @@ impl Database {
             key,
             branch: None,
             lease,
+            purged: AtomicBool::new(false),
             index_pages_loaded: AtomicU64::new(loaded),
             read_only: false,
         }))
@@ -376,6 +384,7 @@ impl Database {
             lease: Arc::new(crate::lease::LeaseControl::read_only()),
             index_pages_loaded: AtomicU64::new(loaded),
             read_only: true,
+            purged: AtomicBool::new(false),
         }))
     }
 
@@ -394,6 +403,9 @@ impl Database {
     /// Best-effort: any failure (an unpageable graph, a storage error) leaves the
     /// WAL-derived rebuild path as the source of truth.
     pub(crate) fn checkpoint_vector_index(&self, name: &str, reflected_lsn: u64) {
+        if self.purged.load(Ordering::SeqCst) {
+            return; // see `Database::purged` (#139)
+        }
         let frames = self
             .store
             .read()
@@ -518,6 +530,17 @@ impl Database {
         }
         Ok(())
     }
+
+    /// Whether branch `id` of this database is open in this process (#139: an
+    /// expired branch must not be deleted under a live handle).
+    pub(crate) fn branch_is_open(&self, id: BranchId) -> bool {
+        let key = format!("{}#branch={}", self.key, id.0);
+        registry()
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|w| w.strong_count() > 0)
+    }
 }
 
 impl Drop for Database {
@@ -564,6 +587,7 @@ fn replay(storage: &dyn Storage, store: &mut Store) -> Result<()> {
     // checkpoint can be matched against the exact replayed head — see
     // [`warm_vector_indexes`].
     store.rebuild_autoinc();
+    store.sort_rows_by_vid();
     Ok(())
 }
 
@@ -628,7 +652,7 @@ fn load_index_pages(
     crate::vector::VectorIndex::from_page_frames(def.clone(), &frames)
 }
 
-fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
+pub(crate) fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
     match op {
         WalOp::CreateTable { schema } => store.replay_create(schema),
         WalOp::DropTable { name } => store.replay_drop(&name),
@@ -641,6 +665,11 @@ fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
         WalOp::CreateIndex { def } => store.register_index(def),
         WalOp::DropIndex { name } => {
             store.drop_index(&name);
+        }
+        // B-tree index (#134): re-parse the definition and build from the rows
+        // replayed so far; later rows are maintained as they replay.
+        WalOp::CreateBtreeIndex { name, table, sql } => {
+            crate::btree::replay_create(store, &name, &table, &sql)
         }
         // Schema-evolution ops reshape the catalog and rows (stage 6D).
         op @ (WalOp::AlterAddColumn { .. }
@@ -663,6 +692,11 @@ fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
             store.drop_policy(&table, &name);
         }
         WalOp::SetRls { table, enabled } => store.set_rls(&table, enabled),
+        // Foreign-key catalog facts (#133). Replay never re-runs referential
+        // actions: cascaded row effects were logged as ordinary row ops.
+        op @ (WalOp::AddForeignKey { .. } | WalOp::DropConstraint { .. }) => {
+            apply_alter(store, &op)
+        }
         WalOp::Commit => {}
     }
 }
@@ -681,9 +715,19 @@ pub(crate) fn apply_alter(store: &mut Store, op: &WalOp) {
             store.add_column(table, column.clone(), fill);
         }
         WalOp::AlterDropColumn { table, column } => store.drop_column(table, column),
-        WalOp::AlterRenameColumn { table, from, to } => store.rename_column(table, from, to),
-        WalOp::AlterRenameTable { table, to } => store.rename_table(table, to),
+        WalOp::AlterRenameColumn { table, from, to } => {
+            store.rename_column(table, from, to);
+            crate::fk::rename_column_refs(store, table, from, to);
+        }
+        WalOp::AlterRenameTable { table, to } => {
+            store.rename_table(table, to);
+            crate::fk::rename_table_refs(store, table, to);
+        }
         WalOp::SetRls { table, enabled } => store.set_rls(table, *enabled),
+        WalOp::AddForeignKey { table, fk } => crate::fk::add_constraint(store, table, fk.clone()),
+        WalOp::DropConstraint { table, name } => {
+            crate::fk::drop_constraint(store, table, name);
+        }
         _ => {}
     }
 }

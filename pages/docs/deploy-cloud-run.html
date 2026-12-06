@@ -164,14 +164,14 @@ process.on("SIGTERM", () =&gt; {
 <table>
 <thead><tr><th>DB size</th><th>Commits (log segments)</th><th>GETs per open</th><th>First query p50</th><th>p95</th></tr></thead>
 <tbody>
-<tr><td>1 MB</td><td>3 (500 rows / commit)</td><td>10</td><td>0.67 s</td><td>0.82 s</td></tr>
-<tr><td>10 MB</td><td>21</td><td>46</td><td>2.2 s</td><td>2.5 s</td></tr>
-<tr><td>100 MB</td><td>201</td><td>406</td><td>17.5 s</td><td>18.1 s</td></tr>
-<tr><td>1 MB</td><td>101 (10 rows / commit)</td><td>206</td><td>7.7 s</td><td>8.1 s</td></tr>
-<tr><td>1 MB</td><td>1001 (1 row / commit)</td><td>2006</td><td>72.7 s</td><td>74.0 s</td></tr>
+<tr><td>1 MB</td><td>3 (500 rows / commit)</td><td>10</td><td>0.81 s</td><td>0.92 s</td></tr>
+<tr><td>10 MB</td><td>21</td><td>46</td><td>2.3 s</td><td>2.6 s</td></tr>
+<tr><td>100 MB</td><td>201</td><td>406</td><td>17.7 s</td><td>18.3 s</td></tr>
+<tr><td>1 MB</td><td>101 (10 rows / commit)</td><td>206</td><td>7.8 s</td><td>8.2 s</td></tr>
+<tr><td>1 MB</td><td>1001 (1 row / commit)</td><td>2006</td><td>73.0 s</td><td>74.3 s</td></tr>
 </tbody>
 </table>
-<p>CPU (decode + replay) is ~6 ms per MB; everything else is object-store round trips. The lesson is in the last two rows: <strong>cold start grows with the number of commits ever made, not with bytes</strong> — the open path reads every commit-log segment, twice (backend recovery, then the engine's replay), one request at a time. A ledger that commits row by row crosses a minute within a thousand commits. Until a WAL checkpoint/log truncation lands, <strong>run a ledger with <code>min-instances=1</code></strong> (no cold starts in steady state; a rollout pays one open on the new instance, overlapped with the old one serving), and batch writes per transaction where you can.</p>
+<p>CPU (decode + replay) is ~6–7 ms per MB; everything else is object-store round trips (each open also issues ~8 LISTs: layer discovery, the erasure-checkpoint lookup, log listings and the acquire's catch-up check). The lesson is in the last two rows: <strong>cold start grows with the number of commits ever made, not with bytes</strong> — the open path reads every commit-log segment, twice (backend recovery, then the engine's replay), one request at a time. A ledger that commits row by row crosses a minute within a thousand commits. Until a WAL checkpoint/log truncation lands, <strong>run a ledger with <code>min-instances=1</code></strong> (no cold starts in steady state; a rollout pays one open on the new instance, overlapped with the old one serving), and batch writes per transaction where you can.</p>
 <div class="callout note">
 <p class="callout-title">Real-GCS numbers are pending</p>
 <p>No GCS credentials were available where these were produced, and there is no native GCS client yet. To measure the same path against a real bucket, mount it (Cloud Run Cloud Storage volume, or <code>gcsfuse</code> on a VM in the bucket's region) and run with no injected latency:</p>

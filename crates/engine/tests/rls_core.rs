@@ -178,17 +178,28 @@ fn drop_policy_returns_to_default_deny() {
     assert_eq!(rs.rows[0][0].render().as_deref(), Some("0"));
 }
 
-/// Policy DDL inside an explicit transaction is rejected (autocommit-only, P7-2).
+/// Policy DDL is transactional (#136): inside `BEGIN` it is private to the
+/// transaction and `ROLLBACK` discards it; `COMMIT` makes it durable.
 #[test]
-fn policy_ddl_is_autocommit_only() {
+fn policy_ddl_is_transactional() {
     let p = db_path("txn");
     let mut db = open(&p);
     db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, owner TEXT)")
         .unwrap();
     db.exec("BEGIN").unwrap();
-    let err = db
-        .exec("CREATE POLICY p ON t FOR ALL USING (owner = auth.uid())")
-        .unwrap_err();
-    assert_eq!(err.status, engine::EngineStatus::ErrTxn);
+    db.exec("CREATE POLICY p ON t FOR ALL USING (owner = auth.uid())")
+        .unwrap();
+    assert_eq!(db.policies().len(), 1, "visible inside its own transaction");
     db.exec("ROLLBACK").unwrap();
+    assert!(db.policies().is_empty(), "rolled back with the transaction");
+
+    db.exec("BEGIN").unwrap();
+    db.exec("CREATE POLICY p ON t FOR ALL USING (owner = auth.uid())")
+        .unwrap();
+    db.exec("ALTER TABLE t ENABLE ROW LEVEL SECURITY").unwrap();
+    db.exec("COMMIT").unwrap();
+    drop(db);
+    let db = open(&p);
+    assert_eq!(db.policies().len(), 1, "committed policy survives reopen");
+    assert!(db.rls_enabled("t"));
 }

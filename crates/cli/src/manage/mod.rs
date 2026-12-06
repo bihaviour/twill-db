@@ -32,6 +32,7 @@
 //! `file://` database without spawning a process or capturing stdout.
 
 mod branch;
+mod erasure;
 mod gentypes;
 mod migrate;
 mod render;
@@ -84,6 +85,15 @@ impl Conn {
         match self {
             Conn::Embedded(c) => Ok(c.catalog()),
             Conn::Wire(c) => c.catalog(),
+        }
+    }
+
+    /// Every index (#134) — read directly when embedded, reflected over the
+    /// `twill.indexes` surface when on the wire.
+    pub fn indexes(&mut self) -> Result<Vec<engine::CatalogIndex>, String> {
+        match self {
+            Conn::Embedded(c) => Ok(c.indexes()),
+            Conn::Wire(c) => c.indexes(),
         }
     }
 
@@ -436,11 +446,17 @@ fn apply_seed_file(conn: &mut Conn, file: &str) -> CmdResult {
 /// database's shape and fixtures. Destructive, so a non-empty database requires
 /// `--force` (spec 19 safe-by-default).
 fn cmd_db(args: &[String]) -> CmdResult {
-    let sub = positional(args, 0, "a `db` subcommand (only `reset` is supported)")?;
-    if sub != "reset" {
-        return Err(Usage(format!(
-            "unknown `db` subcommand '{sub}' (only `reset` is supported)"
-        )));
+    let sub = positional(args, 0, "a `db` subcommand (reset|purge|verify-erased)")?;
+    // #139: physical erasure & history retention.
+    match sub {
+        "purge" => return erasure::purge(&args[1..]),
+        "verify-erased" => return erasure::verify(&args[1..]),
+        "reset" => {}
+        _ => {
+            return Err(Usage(format!(
+                "unknown `db` subcommand '{sub}' (reset|purge|verify-erased)"
+            )))
+        }
     }
     // positional 0 is `reset`; the url is positional 1.
     let url = positional(args, 1, "<url>")?;
@@ -459,11 +475,11 @@ fn cmd_db(args: &[String]) -> CmdResult {
             tables.len()
         )));
     }
-    // Drop every table (DDL is autocommit; the engine enforces no FK, so order
-    // is irrelevant). The migration tracking table drops too, so `migrate up`
-    // re-applies from a clean slate.
+    // Drop every table. `CASCADE` drops foreign keys that reference a table
+    // (enforced since #133), so the order is irrelevant. The migration tracking
+    // table drops too, so `migrate up` re-applies from a clean slate.
     for t in &tables {
-        conn.exec(&format!("DROP TABLE IF EXISTS {t}"))
+        conn.exec(&format!("DROP TABLE IF EXISTS {t} CASCADE"))
             .map_err(|e| Runtime(format!("dropping {t}: {e}")))?;
     }
     let mut out = format!("dropped {} table(s)\n", tables.len());
@@ -575,8 +591,8 @@ fn cmd_migrate(args: &[String]) -> CmdResult {
 /// copy-on-write branch off the base, apply the pending migrations there, and
 /// report how to inspect / promote / discard it. Turns Twill's branching into a
 /// migration safety feature — verify a risky change on a zero-copy fork before
-/// touching the base, which a single-writer, autocommit-DDL engine cannot do
-/// transactionally in place.
+/// touching the base (in place, `migrate up` already applies each file in one
+/// transaction — #136 — so a failing file never leaves the base half-migrated).
 fn migrate_up_branch(url: &str, dir: &str, args: &[String]) -> CmdResult {
     if url.contains("#branch=") {
         return Err(Usage(
@@ -692,6 +708,9 @@ pub fn print_manage_help() {
          \x20 twilldb branch list <url>               list branches\n\
          \x20 twilldb branch delete <url> <id>        delete a branch\n\
          \x20 twilldb db reset <url> [--seed f] [--force]   drop, re-migrate, re-seed\n\
+         \x20 twilldb db purge <url> --retention 30d     erase history older than 30 days\n\
+         \x20     (or --all-history / --lsn n; [--drop-expired-branches])\n\
+         \x20 twilldb db verify-erased <url> --text s    prove a value is stored nowhere\n\
          \x20 twilldb schema dump <url>               print reconstructed CREATE TABLE DDL\n\
          \x20 twilldb serve <url> [--listen H:P]      run the engine behind pgwire\n\
          \n\

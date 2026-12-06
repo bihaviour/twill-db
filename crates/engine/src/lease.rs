@@ -56,8 +56,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use twill_storage::{
-    block_on, now_ms, query_param, BranchId, BranchRef, FenceToken, LeaseInfo, LogEntry, Lsn, Page,
-    PageId, Storage, StorageError, StorageStats, WalRecord, WriterId, DEFAULT_LEASE_TTL,
+    block_on, now_ms, query_param, BranchId, BranchRef, ErasureScan, FenceToken, LeaseInfo,
+    LogEntry, Lsn, Page, PageId, PurgeOutcome, RetentionMark, Storage, StorageError, StorageStats,
+    WalRecord, WriterId, DEFAULT_LEASE_TTL,
 };
 
 /// What an opener does when another instance holds a live lease.
@@ -479,6 +480,41 @@ impl Storage for LeaseGate {
 
     fn stats(&self) -> StorageStats {
         self.inner.stats()
+    }
+
+    // ---- #139 erasure: the purge and the retention clock are durable writes
+    // under the fence, so they go through the gate like any append — a
+    // draining or fenced writer cannot start one, and `drain()` waits for a
+    // purge already running before it releases the lease.
+
+    async fn purge_history(
+        &self,
+        token: &FenceToken,
+        horizon: Lsn,
+        base: &[WalRecord],
+    ) -> std::result::Result<PurgeOutcome, StorageError> {
+        self.gated(token, self.inner.purge_history(token, horizon, base))
+            .await
+    }
+
+    async fn scan_for_bytes(
+        &self,
+        needle: &[u8],
+    ) -> std::result::Result<ErasureScan, StorageError> {
+        self.inner.scan_for_bytes(needle).await
+    }
+
+    async fn record_retention_mark(
+        &self,
+        token: &FenceToken,
+        mark: RetentionMark,
+    ) -> std::result::Result<(), StorageError> {
+        self.gated(token, self.inner.record_retention_mark(token, mark))
+            .await
+    }
+
+    async fn retention_marks(&self) -> std::result::Result<Vec<RetentionMark>, StorageError> {
+        self.inner.retention_marks().await
     }
 }
 

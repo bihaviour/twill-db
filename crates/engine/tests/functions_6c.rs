@@ -85,8 +85,14 @@ fn string_functions() {
 #[test]
 fn math_functions() {
     let (mut db, p) = open("math");
-    assert_eq!(scalar(&mut db, "SELECT ceil(2.1)").as_deref(), Some("3.0"));
-    assert_eq!(scalar(&mut db, "SELECT floor(2.9)").as_deref(), Some("2.0"));
+    // `2.1` is a NUMERIC literal (#135), so ceil/floor stay exact, as in Postgres;
+    // a REAL argument still gets the float form.
+    assert_eq!(scalar(&mut db, "SELECT ceil(2.1)").as_deref(), Some("3"));
+    assert_eq!(scalar(&mut db, "SELECT floor(2.9)").as_deref(), Some("2"));
+    assert_eq!(
+        scalar(&mut db, "SELECT ceil(2.1::real)").as_deref(),
+        Some("3.0")
+    );
     assert_eq!(scalar(&mut db, "SELECT sqrt(9)").as_deref(), Some("3.0"));
     assert_eq!(
         scalar(&mut db, "SELECT power(2, 10)").as_deref(),
@@ -161,6 +167,10 @@ fn uuid_typeof_hex_random() {
     );
     assert_eq!(
         scalar(&mut db, "SELECT typeof(1.5)").as_deref(),
+        Some("numeric")
+    );
+    assert_eq!(
+        scalar(&mut db, "SELECT typeof(1.5::float8)").as_deref(),
         Some("real")
     );
     assert_eq!(

@@ -12,11 +12,13 @@
 //! writer sees only its own pending changes (snapshot isolation across the
 //! in-flight set). `owner == 0` means fully committed (no pending stamp).
 
+use crate::btree::{BtreeIndex, SchemaChange};
 use crate::catalog::TableSchema;
 use crate::sql::SelectStmt;
 use crate::value::Value;
 use crate::vector::{IndexDef, VectorIndex};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Stamp marking a version created or deleted by an in-flight writer; not yet
 /// durable, never visible to other connections' snapshots. The owning writer is
@@ -82,6 +84,11 @@ pub struct Table {
     /// Next value an `AUTOINCREMENT`/`SERIAL` column will be assigned (max seen
     /// + 1; rebuilt from the rows on replay). Stage 6D.
     pub next_autoinc: i64,
+    /// Commit LSN of the last committed DDL that changed this table's schema
+    /// (#136 transactional DDL). Runtime-only — never persisted; `0` after
+    /// replay, since no transaction survives a restart. A writer whose snapshot
+    /// predates it conflicts (first-committer-wins; see [`crate::ddl`]).
+    pub schema_lsn: u64,
 }
 
 impl Table {
@@ -91,6 +98,7 @@ impl Table {
             rows: Vec::new(),
             next_vid: 1,
             next_autoinc: 1,
+            schema_lsn: 0,
         }
     }
 
@@ -101,26 +109,49 @@ impl Table {
     }
 
     pub fn version_mut(&mut self, vid: u64) -> Option<&mut RowVersion> {
-        self.rows.iter_mut().find(|r| r.vid == vid)
+        let i = self.position(vid)?;
+        Some(&mut self.rows[i])
     }
 
     pub fn version(&self, vid: u64) -> Option<&RowVersion> {
-        self.rows.iter().find(|r| r.vid == vid)
+        self.position(vid).map(|i| &self.rows[i])
+    }
+
+    /// Index of version `vid` in `rows`. Rows are kept in ascending vid order
+    /// (vids are allocated monotonically and appended; replay re-sorts — see
+    /// [`Store::sort_rows_by_vid`]), so this is a binary search; the linear
+    /// fallback only guards the invariant (#134: index lookups resolve vids).
+    fn position(&self, vid: u64) -> Option<usize> {
+        let i = self.rows.partition_point(|r| r.vid < vid);
+        if self.rows.get(i).is_some_and(|r| r.vid == vid) {
+            return Some(i);
+        }
+        self.rows.iter().position(|r| r.vid == vid)
     }
 }
 
-#[derive(Default)]
+/// Tables and indexes sit behind [`Arc`] so a [`Store`] clone is O(catalog), not
+/// O(data): transactional DDL (#136, [`crate::ddl`]) works on a private clone
+/// and a table is deep-copied only when that clone first mutates it
+/// (`Arc::make_mut`). With no clone outstanding every `Arc` is unique, so the
+/// copy-on-write check is free on the ordinary path.
+#[derive(Default, Clone)]
 pub struct Store {
     /// Keyed by lowercased table name; `schema.name` keeps the original casing.
-    tables: HashMap<String, Table>,
+    pub(crate) tables: HashMap<String, Arc<Table>>,
     /// HNSW vector indexes, keyed by lowercased index name (spec 12). Derived
     /// structures over a table's vector column — rebuilt from the rows on replay,
     /// so they branch and scale-to-zero with the database (see `vector.rs`).
-    indexes: HashMap<String, VectorIndex>,
+    indexes: HashMap<String, Arc<VectorIndex>>,
     /// Views, keyed by lowercased name → the parsed query each stands for. A view
     /// resolves as a derived table when referenced in a `FROM` (deferred 6B item).
     /// Like an index, it is a catalog fact rebuilt from the WAL on replay.
     views: HashMap<String, SelectStmt>,
+    /// Secondary B-tree indexes (#134), keyed by lowercased index name — user
+    /// `CREATE INDEX` plus the PRIMARY KEY / UNIQUE constraint indexes derived
+    /// from each schema. Derived from the rows like the HNSW indexes (see
+    /// `btree.rs`, which holds the `Store` methods that maintain them).
+    pub(crate) btrees: HashMap<String, Arc<BtreeIndex>>,
     /// Highest committed transaction boundary published to readers.
     pub committed_lsn: u64,
 }
@@ -131,11 +162,11 @@ impl Store {
     }
 
     pub fn table(&self, name: &str) -> Option<&Table> {
-        self.tables.get(&Self::key(name))
+        self.tables.get(&Self::key(name)).map(|t| &**t)
     }
 
     pub fn table_mut(&mut self, name: &str) -> Option<&mut Table> {
-        self.tables.get_mut(&Self::key(name))
+        self.tables.get_mut(&Self::key(name)).map(Arc::make_mut)
     }
 
     pub fn has_table(&self, name: &str) -> bool {
@@ -151,13 +182,17 @@ impl Store {
 
     pub fn insert_table(&mut self, schema: TableSchema) {
         let k = Self::key(&schema.name);
-        self.tables.insert(k, Table::new(schema));
+        let name = schema.name.clone();
+        self.tables.insert(k, Arc::new(Table::new(schema)));
+        self.sync_constraint_btrees(&name);
     }
 
     pub fn drop_table(&mut self, name: &str) -> bool {
         let existed = self.tables.remove(&Self::key(name)).is_some();
         // A table's indexes go with it.
         self.indexes
+            .retain(|_, ix| !ix.def.table.eq_ignore_ascii_case(name));
+        self.btrees
             .retain(|_, ix| !ix.def.table.eq_ignore_ascii_case(name));
         existed
     }
@@ -184,8 +219,9 @@ impl Store {
 
     // ---- vector indexes (spec 12) ---------------------------------------
 
+    /// Whether an index of either kind (HNSW or B-tree) is named `name`.
     pub fn has_index(&self, name: &str) -> bool {
-        self.indexes.contains_key(&Self::key(name))
+        self.indexes.contains_key(&Self::key(name)) || self.btrees.contains_key(&Self::key(name))
     }
 
     /// Whether `table` has any vector index (lets the write path skip index
@@ -200,7 +236,7 @@ impl Store {
     /// graph is filled by [`Store::rebuild_one_index`] once all rows are present).
     pub fn register_index(&mut self, def: IndexDef) {
         self.indexes
-            .insert(Self::key(&def.name), VectorIndex::new(def));
+            .insert(Self::key(&def.name), Arc::new(VectorIndex::new(def)));
     }
 
     /// Create and immediately populate an index from the table's current rows
@@ -212,15 +248,19 @@ impl Store {
     }
 
     pub fn drop_index(&mut self, name: &str) -> bool {
-        self.indexes.remove(&Self::key(name)).is_some()
+        self.indexes.remove(&Self::key(name)).is_some() | self.remove_btree(name)
     }
 
     /// The HNSW index on `(table, column)`, if any — the planner's lookup for
     /// pushing a nearest-neighbour query into the access method.
     pub fn index_for(&self, table: &str, column: &str) -> Option<&VectorIndex> {
-        self.indexes.values().find(|ix| {
-            ix.def.table.eq_ignore_ascii_case(table) && ix.def.column.eq_ignore_ascii_case(column)
-        })
+        self.indexes
+            .values()
+            .find(|ix| {
+                ix.def.table.eq_ignore_ascii_case(table)
+                    && ix.def.column.eq_ignore_ascii_case(column)
+            })
+            .map(|ix| &**ix)
     }
 
     /// Names (lowercased keys) of every registered index — the warm path iterates
@@ -237,7 +277,7 @@ impl Store {
     /// VH-1: adopt an externally reconstructed graph (loaded from page frames on a
     /// cold open) in place of the registered index of the same name.
     pub fn adopt_index(&mut self, ix: VectorIndex) {
-        self.indexes.insert(Self::key(&ix.def.name), ix);
+        self.indexes.insert(Self::key(&ix.def.name), Arc::new(ix));
     }
 
     /// VH-1: rebuild a single index from the recovered rows (the warm-from-WAL
@@ -247,13 +287,13 @@ impl Store {
         let key = Self::key(name);
         if let Some(ix) = self.indexes.get_mut(&key) {
             let def = ix.def.clone();
-            *ix = VectorIndex::new(def);
+            *ix = Arc::new(VectorIndex::new(def));
         }
         self.populate_index(&key);
         if self
             .indexes
             .get(&key)
-            .is_some_and(VectorIndex::needs_maintenance)
+            .is_some_and(|ix| ix.needs_maintenance())
         {
             let floor = self.committed_lsn;
             self.compact_index(&key, floor);
@@ -298,7 +338,7 @@ impl Store {
                     .map(|v| (r.vid, v.to_vec(), is_dead_at_head(r)))
             })
             .collect();
-        if let Some(ix) = self.indexes.get_mut(&key) {
+        if let Some(ix) = self.indexes.get_mut(&key).map(Arc::make_mut) {
             for (vid, vec, dead) in entries {
                 ix.insert(vid, vec);
                 if dead {
@@ -343,7 +383,7 @@ impl Store {
             fresh.insert(vid, vec);
         }
         fresh.set_rebuild_floor(floor_lsn.max(ix.rebuild_floor()));
-        self.indexes.insert(key, fresh);
+        self.indexes.insert(key, Arc::new(fresh));
     }
 
     /// VH-2: reflect a batch of committed deletes on `table` into its vector
@@ -357,7 +397,7 @@ impl Store {
             .map(|(k, _)| k.clone())
             .collect();
         for name in names {
-            if let Some(ix) = self.indexes.get_mut(&name) {
+            if let Some(ix) = self.indexes.get_mut(&name).map(Arc::make_mut) {
                 for &vid in vids {
                     ix.mark_dead(vid);
                 }
@@ -365,7 +405,7 @@ impl Store {
             if self
                 .indexes
                 .get(&name)
-                .is_some_and(VectorIndex::needs_maintenance)
+                .is_some_and(|ix| ix.needs_maintenance())
             {
                 self.compact_index(&name, commit_lsn);
             }
@@ -391,7 +431,7 @@ impl Store {
             }
         }
         for (k, v) in adds {
-            if let Some(ix) = self.indexes.get_mut(&k) {
+            if let Some(ix) = self.indexes.get_mut(&k).map(Arc::make_mut) {
                 ix.insert(vid, v);
             }
         }
@@ -446,6 +486,9 @@ impl Store {
         false
     }
     pub fn replay_insert(&mut self, table: &str, vid: u64, values: Vec<Value>, commit_lsn: u64) {
+        if self.has_btree_on(table) {
+            self.btree_row_inserted(table, vid, &values);
+        }
         if let Some(t) = self.table_mut(table) {
             t.rows.push(RowVersion {
                 vid,
@@ -477,6 +520,7 @@ impl Store {
                 r.values.push(fill.clone());
             }
         }
+        self.btree_schema_changed(table, SchemaChange::Columns);
     }
 
     /// Drop a column by name, removing it from the schema and every row version.
@@ -491,6 +535,7 @@ impl Store {
                 }
             }
         }
+        self.btree_schema_changed(table, SchemaChange::DropColumn(name));
     }
 
     /// Rename a column in the schema (rows are positional, so unchanged).
@@ -500,22 +545,24 @@ impl Store {
                 t.schema.columns[idx].name = to.to_string();
             }
         }
+        self.btree_schema_changed(table, SchemaChange::RenameColumn(from, to));
     }
 
     /// Rename a table, re-keying it in the registry and updating `schema.name`.
     pub fn rename_table(&mut self, from: &str, to: &str) {
         if let Some(mut t) = self.tables.remove(&Self::key(from)) {
-            t.schema.name = to.to_string();
+            Arc::make_mut(&mut t).schema.name = to.to_string();
             // Indexes/FKs keep referring to the old table name by string; the
             // common ALTER … RENAME case is rare enough to leave them as-is.
             self.tables.insert(Self::key(to), t);
+            self.btree_schema_changed(from, SchemaChange::RenameTable(to));
         }
     }
 
     /// Rebuild every table's autoincrement counter from its rows (replay path):
     /// the next value is one past the largest existing value in the column.
     pub fn rebuild_autoinc(&mut self) {
-        for t in self.tables.values_mut() {
+        for t in self.tables.values_mut().map(Arc::make_mut) {
             let Some(col) = t.schema.columns.iter().position(|c| c.autoincrement) else {
                 continue;
             };
@@ -542,6 +589,11 @@ impl Store {
         // vector indexes can be updated after the version stamps are published.
         let mut deleted_by_table: Vec<(String, Vec<u64>)> = Vec::new();
         for (key, t) in self.tables.iter_mut() {
+            // Copy-on-write only the tables this owner actually touched.
+            if !t.rows.iter().any(|r| r.owner == owner) {
+                continue;
+            }
+            let t = Arc::make_mut(t);
             let mut deleted: Vec<u64> = Vec::new();
             for r in &mut t.rows {
                 if r.owner != owner {
@@ -606,10 +658,16 @@ impl Store {
         deleted: &std::collections::HashSet<u64>,
     ) {
         let mut discarded: Vec<u64> = Vec::new();
+        let mut gone: Vec<(String, u64, Vec<Value>)> = Vec::new();
         for t in self.tables.values_mut() {
+            if !t.rows.iter().any(|r| r.owner == owner) {
+                continue;
+            }
+            let t = Arc::make_mut(t);
             for r in &t.rows {
                 if r.owner == owner && r.create_lsn == PENDING && !inserted.contains(&r.vid) {
                     discarded.push(r.vid);
+                    gone.push((t.schema.name.clone(), r.vid, r.values.clone()));
                 }
             }
             t.rows.retain(|r| {
@@ -626,7 +684,11 @@ impl Store {
                 }
             }
         }
-        for ix in self.indexes.values_mut() {
+        self.btree_discard(gone);
+        if discarded.is_empty() {
+            return;
+        }
+        for ix in self.indexes.values_mut().map(Arc::make_mut) {
             for &vid in &discarded {
                 ix.remove(vid);
             }
@@ -640,10 +702,16 @@ impl Store {
     /// indexes.
     pub fn rollback_owner(&mut self, owner: u64) {
         let mut discarded: Vec<u64> = Vec::new();
+        let mut gone: Vec<(String, u64, Vec<Value>)> = Vec::new();
         for t in self.tables.values_mut() {
+            if !t.rows.iter().any(|r| r.owner == owner) {
+                continue;
+            }
+            let t = Arc::make_mut(t);
             for r in &t.rows {
                 if r.owner == owner && r.create_lsn == PENDING {
                     discarded.push(r.vid);
+                    gone.push((t.schema.name.clone(), r.vid, r.values.clone()));
                 }
             }
             t.rows
@@ -655,12 +723,52 @@ impl Store {
                 }
             }
         }
+        self.btree_discard(gone);
         if discarded.is_empty() {
             return;
         }
-        for ix in self.indexes.values_mut() {
+        for ix in self.indexes.values_mut().map(Arc::make_mut) {
             for &vid in &discarded {
                 ix.remove(vid);
+            }
+        }
+    }
+    /// Every table, unordered (read-only; no copy-on-write is triggered).
+    pub fn tables(&self) -> impl Iterator<Item = &Table> {
+        self.tables.values().map(|t| &**t)
+    }
+
+    /// Undo one of `owner`'s statement-local row ops (#133 FK statement
+    /// atomicity, [`crate::fk`]): drop a pending version it created (and its
+    /// index entries), or clear a pending delete it stamped.
+    pub fn undo_pending(&mut self, table: &str, vid: u64, owner: u64, created: bool) {
+        let Some(t) = self.table_mut(table) else {
+            return;
+        };
+        if created {
+            // B-tree entries (#134) are keyed by the row's values: capture them
+            // before the version goes.
+            let gone: Vec<(String, u64, Vec<Value>)> = t
+                .version(vid)
+                .filter(|r| r.owner == owner && r.create_lsn == PENDING)
+                .map(|r| vec![(table.to_string(), vid, r.values.clone())])
+                .unwrap_or_default();
+            t.rows
+                .retain(|r| !(r.vid == vid && r.owner == owner && r.create_lsn == PENDING));
+            self.btree_discard(gone);
+            let key = Self::key(table);
+            let tname = key.as_str();
+            for ix in self.indexes.values_mut() {
+                if ix.def.table.eq_ignore_ascii_case(tname) {
+                    Arc::make_mut(ix).remove(vid);
+                }
+            }
+        } else if let Some(r) = t.version_mut(vid) {
+            if r.owner == owner && r.delete_lsn == PENDING {
+                r.delete_lsn = 0;
+                if r.create_lsn != PENDING {
+                    r.owner = 0;
+                }
             }
         }
     }

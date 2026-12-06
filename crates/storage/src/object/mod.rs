@@ -39,12 +39,25 @@
 //!   open (valid because the design is single-writer-per-DB and every object is
 //!   immutably named); a single mutable `manifest` pointer is an optimization
 //!   for cutting LIST cost at scale, not a correctness requirement here.
+//!
+//! ## Erasure (#139)
+//!
+//! [`Storage::purge_history`] (see [`purge`]) replaces the log prefix at a
+//! horizon `H` with an *erasure checkpoint* object stored beside the log slots
+//! (`log/<first_seq>.H<H>.ckpt`): the engine's base image plus the first log slot
+//! still read and the LSN just before it. Recovery and `scan_wal` start from the
+//! newest checkpoint, ignore slots below it, and treat any item at-or-below `H`
+//! (and any page at-or-below the checkpoint's page floor) as erased — so a crash
+//! anywhere in the purge's physical cleanup is already logically complete. A
+//! build predating erasure fails loudly on the checkpoint and `Skip` items
+//! instead of silently misnumbering LSNs.
 
 mod binding;
 mod codec;
 mod fault;
 mod fs;
 mod mem;
+mod purge;
 mod store;
 
 pub use binding::{BindingError, BindingHost, BindingObjectStore, MemBindingHost};
@@ -53,6 +66,7 @@ pub use fs::FsObjectStore;
 pub use mem::MemObjectStore;
 pub use store::{ETag, GetResult, ObjectError, ObjectStore};
 
+use crate::erasure::{ErasureScan, PurgeOutcome, RetentionMark};
 use crate::types::*;
 use crate::Storage;
 use async_trait::async_trait;
@@ -99,6 +113,16 @@ struct ImageMeta {
     key: String,
 }
 
+/// The active erasure checkpoint's header (#139); its base records are re-read
+/// from the bucket when needed (recovery / `scan_wal`), never cached.
+#[derive(Clone, Debug)]
+struct CkptMeta {
+    horizon: u64,
+    first_seq: u64,
+    lsn_before: u64,
+    page_floor: u64,
+}
+
 /// All mutable backend state, behind one lock (the design is single-writer).
 struct Inner {
     /// Next commit-log slot to claim (put-if-absent at `log/<next_seq>`).
@@ -119,6 +143,15 @@ struct Inner {
     image: Option<ImageMeta>,
     branches: HashMap<u64, BranchRef>,
     next_branch_id: u64,
+    /// The newest erasure checkpoint (#139); `None` until history is purged.
+    ckpt: Option<CkptMeta>,
+}
+
+impl Inner {
+    /// Page versions at-or-below this LSN are erased (#139); `0` = none.
+    fn page_floor(&self) -> u64 {
+        self.ckpt.as_ref().map_or(0, |c| c.page_floor)
+    }
 }
 
 /// The disaggregated backend. Construct via [`ObjectStorage::open`] (URL → an
@@ -170,6 +203,7 @@ impl ObjectStorage {
                 image: None,
                 branches: HashMap::new(),
                 next_branch_id: 1,
+                ckpt: None,
             }),
             cache: Mutex::new(HashMap::new()),
             lease_ttl: FENCE_LEASE,
@@ -257,6 +291,17 @@ impl ObjectStorage {
     /// branch's private overlay objects under `branches/<id>/`.
     fn branch_key(&self, id: u64) -> String {
         format!("{}branches/{id:020}.ptr", self.prefix)
+    }
+    /// Erasure checkpoint (#139). Lives under `log/` on purpose: a pre-erasure
+    /// build replays every `log/` object and rejects this one's magic loudly.
+    fn ckpt_key(&self, first_seq: u64, horizon: u64) -> String {
+        format!("{}log/{first_seq:020}.H{horizon:020}.ckpt", self.prefix)
+    }
+    fn marks_prefix(&self) -> String {
+        format!("{}marks/", self.prefix)
+    }
+    fn mark_key(&self, m: &RetentionMark) -> String {
+        format!("{}L{:020}-T{:020}", self.marks_prefix(), m.lsn.0, m.unix_ms)
     }
 
     // ---- synchronous object-store bridges (no .await held across the lock) -
@@ -350,6 +395,7 @@ impl ObjectStorage {
                     g.memtable.insert((*page_id, lsn), image.clone());
                     g.memtable_bytes += image.len();
                 }
+                LogItem::Skip => {}
             }
         }
         let last = g.next_lsn - 1;
@@ -409,11 +455,79 @@ impl ObjectStorage {
         }
     }
 
+    /// A purge cleanup write (#139) under the fence (#141): an instance that
+    /// lost the lease mid-purge stops before touching another object.
+    pub(super) fn fenced_put(
+        &self,
+        token: &FenceToken,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        self.check_fence(token)?;
+        self.obj_put(key, bytes)
+    }
+
+    /// See [`Self::fenced_put`].
+    pub(super) fn fenced_delete(&self, token: &FenceToken, key: &str) -> Result<(), StorageError> {
+        self.check_fence(token)?;
+        self.obj_delete(key)
+    }
+
+    /// Publish a purge's checkpoint — its commit point — under the fence
+    /// (#141). Object stores offer no conditional write across two keys, so
+    /// the fence is checked before the PUT and verified after it; if a
+    /// take-over landed in between, a checkpoint this call newly created is
+    /// withdrawn (nothing was cleaned up yet, so the pre-purge history is
+    /// intact) and the purge fails `Fenced`. A re-run that replaced its own
+    /// earlier checkpoint at the same key leaves it (it is equally valid).
+    pub(super) fn publish_checkpoint(
+        &self,
+        token: &FenceToken,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        self.check_fence(token)?;
+        let existed = self.obj_get(key)?.is_some();
+        self.obj_put(key, bytes)?;
+        if let Err(e) = self.check_fence(token) {
+            if !existed {
+                let _ = self.obj_delete(key);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Apply every durable log segment from `g.next_seq` onward that another
     /// writer appended since we last looked (slots are claimed contiguously),
     /// advancing the LSN stream, the durable/commit marks and the memtable
     /// exactly as `append_segment` would have.
+    ///
+    /// A purge (#139) by another holder may have rewritten the log since we
+    /// last looked (deleted slots below a new checkpoint's first retained
+    /// slot); then the contiguous walk cannot continue from our slot, so the
+    /// whole state is reloaded from the bucket instead (cheap check: one LIST
+    /// only when the walk stops on a missing slot below the bucket's head).
     fn catch_up_locked(&self, g: &mut Inner) -> Result<(), StorageError> {
+        self.catch_up_walk(g)?;
+        // One LIST: the bucket's head slot and its newest checkpoint horizon.
+        let (mut head, mut ckpt_h) = (0u64, None);
+        for k in self.obj_list(&self.log_prefix())? {
+            if let Some(seq) = parse_seq_name(&k) {
+                head = head.max(seq + 1);
+            } else if let Some((first_seq, h)) = parse_ckpt_name(&k) {
+                head = head.max(first_seq);
+                ckpt_h = ckpt_h.max(Some(h));
+            }
+        }
+        if head > g.next_seq || ckpt_h != g.ckpt.as_ref().map(|c| c.horizon) {
+            self.reload_locked(g)?;
+        }
+        Ok(())
+    }
+
+    /// The contiguous part of [`Self::catch_up_locked`].
+    fn catch_up_walk(&self, g: &mut Inner) -> Result<(), StorageError> {
         while let Some(got) = self.obj_get(&self.log_key(g.next_seq))? {
             let mut has_wal = false;
             for item in codec::decode_segment(&got.bytes)? {
@@ -426,6 +540,7 @@ impl ObjectStorage {
                         g.memtable_bytes += image.len();
                         g.memtable.insert((page_id, lsn), image);
                     }
+                    LogItem::Skip => {}
                 }
             }
             if has_wal {
@@ -434,6 +549,43 @@ impl ObjectStorage {
             g.next_seq += 1;
         }
         Ok(())
+    }
+
+    /// The newest erasure checkpoint in the bucket (authoritative, not the
+    /// in-memory copy, so a second handle on the same database sees a purge
+    /// another handle ran), decoded and validated.
+    fn load_checkpoint(&self) -> Result<Option<(CkptMeta, codec::Checkpoint)>, StorageError> {
+        let newest = self
+            .obj_list(&self.log_prefix())?
+            .into_iter()
+            .filter_map(|k| parse_ckpt_name(&k).map(|(f, h)| (h, f, k)))
+            .max();
+        let Some((_, _, key)) = newest else {
+            return Ok(None);
+        };
+        let got = self
+            .obj_get(&key)?
+            .ok_or_else(|| StorageError::Corruption(format!("missing checkpoint {key}")))?;
+        let c = codec::decode_checkpoint(&got.bytes)?;
+        let meta = CkptMeta {
+            horizon: c.horizon,
+            first_seq: c.first_seq,
+            lsn_before: c.lsn_before,
+            page_floor: c.page_floor,
+        };
+        Ok(Some((meta, c)))
+    }
+
+    /// The numeric log slots at-or-above `first_seq`, ascending, as `(seq, key)`.
+    fn log_slots(&self, first_seq: u64) -> Result<Vec<(u64, String)>, StorageError> {
+        let mut slots: Vec<(u64, String)> = self
+            .obj_list(&self.log_prefix())?
+            .into_iter()
+            .filter_map(|k| parse_seq_name(&k).map(|s| (s, k)))
+            .filter(|(s, _)| *s >= first_seq)
+            .collect();
+        slots.sort();
+        Ok(slots)
     }
 
     /// Serialize the memtable to a new immutable delta layer (a no-op if empty).
@@ -478,18 +630,20 @@ impl ObjectStorage {
             return Ok(());
         }
 
-        // Greatest version per page with lsn <= image_lsn, from old image + deltas.
+        // Greatest version per page with lsn <= image_lsn, from old image + deltas
+        // (never resurrecting a version an erasure purge erased — #139).
+        let pf = g.page_floor();
         let mut merged: BTreeMap<u64, (u64, Vec<u8>)> = BTreeMap::new();
         if let Some(img) = &g.image {
             for r in self.load_layer(&img.key)?.iter() {
-                if r.lsn <= image_lsn {
+                if r.lsn <= image_lsn && r.lsn > pf {
                     merge_keep_greatest(&mut merged, r);
                 }
             }
         }
         for d in &g.deltas {
             for r in self.load_layer(&d.key)?.iter() {
-                if r.lsn <= image_lsn {
+                if r.lsn <= image_lsn && r.lsn > pf {
                     merge_keep_greatest(&mut merged, r);
                 }
             }
@@ -572,17 +726,30 @@ impl ObjectStorage {
     /// high-water), commit-log replay (the LSN stream + unflushed memtable), and
     /// branch loading; then reads the lease epoch and retention floor.
     fn recover(&self) -> Result<(), StorageError> {
-        let (deltas, image, flushed_hw) = self.discover_layers()?;
-        let replay = self.replay_log(flushed_hw)?;
+        let mut g = self.inner.lock().unwrap();
+        self.reload_locked(&mut g)
+    }
+
+    /// The body of [`Self::recover`] against an already-held lock: rebuild
+    /// `g` from the durable objects. Also used by catch-up when another holder
+    /// rewrote the log (a #139 purge) since we last looked (#141).
+    fn reload_locked(&self, g: &mut Inner) -> Result<(), StorageError> {
+        let ckpt = self.load_checkpoint()?.map(|(m, _)| m);
+        let page_floor = ckpt.as_ref().map_or(0, |c| c.page_floor);
+        let (deltas, image, flushed_hw) = self.discover_layers(page_floor)?;
+        let replay = self.replay_log(flushed_hw, ckpt.as_ref())?;
         let (branches, next_branch_id) = self.load_branches()?;
         let (epoch, _) = self.durable_epoch()?;
         let retention_floor = match self.obj_get(&self.retention_key())? {
             Some(g) if g.bytes.len() >= 8 => u64::from_le_bytes(g.bytes[..8].try_into().unwrap()),
             _ => 0,
         };
+        // A crash between a purge's checkpoint and its floor write still leaves
+        // the floor at the checkpoint horizon.
+        let retention_floor = retention_floor.max(ckpt.as_ref().map_or(0, |c| c.horizon));
 
-        let mut g = self.inner.lock().unwrap();
-        g.next_seq = replay.max_seq + 1;
+        g.next_seq = (replay.max_seq + 1).max(ckpt.as_ref().map_or(1, |c| c.first_seq));
+        g.ckpt = ckpt;
         g.next_lsn = replay.next_lsn;
         g.durable_lsn = replay.durable_lsn;
         g.commit_lsn = replay.commit_lsn;
@@ -601,11 +768,18 @@ impl ObjectStorage {
     /// Discover live delta/image layers from the bucket. Returns the deltas
     /// (ascending by `hi`), the covering image (greatest `image_lsn`), and the
     /// flushed high-water LSN that bounds log replay into the memtable.
-    fn discover_layers(&self) -> Result<(Vec<DeltaMeta>, Option<ImageMeta>, u64), StorageError> {
+    /// Layers wholly at-or-below `page_floor` hold only erased versions (#139;
+    /// stranded by a crashed purge) and are not part of the live set.
+    fn discover_layers(
+        &self,
+        page_floor: u64,
+    ) -> Result<(Vec<DeltaMeta>, Option<ImageMeta>, u64), StorageError> {
         let mut deltas = Vec::new();
         for key in self.obj_list(&format!("{}delta/", self.prefix))? {
             if let Some((lo, hi)) = parse_delta_name(&key) {
-                deltas.push(DeltaMeta { lo, hi, key });
+                if hi > page_floor {
+                    deltas.push(DeltaMeta { lo, hi, key });
+                }
             }
         }
         deltas.sort_by_key(|d| d.hi);
@@ -613,6 +787,9 @@ impl ObjectStorage {
         let mut image: Option<ImageMeta> = None;
         for key in self.obj_list(&format!("{}image/", self.prefix))? {
             if let Some(image_lsn) = parse_image_name(&key) {
+                if image_lsn <= page_floor {
+                    continue;
+                }
                 if image
                     .as_ref()
                     .map(|i| image_lsn > i.image_lsn)
@@ -634,20 +811,26 @@ impl ObjectStorage {
 
     /// Replay the durable commit log in slot order, rebuilding the gap-free LSN
     /// stream, the durable/commit marks, and the unflushed memtable tail (page
-    /// items with `lsn > flushed_hw`).
-    fn replay_log(&self, flushed_hw: u64) -> Result<LogReplay, StorageError> {
-        let mut log_keys = self.obj_list(&self.log_prefix())?;
-        log_keys.sort();
-        let mut max_seq = 0u64;
-        let mut next_lsn = 1u64;
-        let mut durable_lsn = 0u64;
-        let mut commit_lsn = 0u64;
+    /// items with `lsn > flushed_hw`). With an erasure checkpoint (#139) the
+    /// stream starts at the checkpoint: slots below its first retained slot are
+    /// skipped, and items at-or-below its horizon (pages at-or-below its page
+    /// floor) count their LSN but are otherwise erased.
+    fn replay_log(
+        &self,
+        flushed_hw: u64,
+        ckpt: Option<&CkptMeta>,
+    ) -> Result<LogReplay, StorageError> {
+        let (lsn_before, horizon, first_seq, page_floor) = ckpt.map_or((0, 0, 1, 0), |c| {
+            (c.lsn_before, c.horizon, c.first_seq, c.page_floor)
+        });
+        let mut max_seq = first_seq - 1;
+        let mut next_lsn = lsn_before + 1;
+        let mut durable_lsn = horizon;
+        let mut commit_lsn = horizon;
         let mut memtable: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
         let mut memtable_bytes = 0usize;
-        for key in &log_keys {
-            if let Some(seq) = key.rsplit('/').next().and_then(|n| n.parse::<u64>().ok()) {
-                max_seq = max_seq.max(seq);
-            }
+        for (seq, key) in &self.log_slots(first_seq)? {
+            max_seq = max_seq.max(*seq);
             let got = self
                 .obj_get(key)?
                 .ok_or_else(|| StorageError::Corruption(format!("missing log segment {key}")))?;
@@ -655,14 +838,17 @@ impl ObjectStorage {
             for item in codec::decode_segment(&got.bytes)? {
                 let lsn = next_lsn;
                 next_lsn += 1;
-                durable_lsn = lsn;
+                durable_lsn = durable_lsn.max(lsn);
+                if lsn <= horizon {
+                    continue; // erased by the checkpoint
+                }
                 match item {
                     LogItem::Wal(_) => has_wal = true,
-                    LogItem::Page { page_id, image } if lsn > flushed_hw => {
+                    LogItem::Page { page_id, image } if lsn > flushed_hw && lsn > page_floor => {
                         memtable_bytes += image.len();
                         memtable.insert((page_id, lsn), image);
                     }
-                    LogItem::Page { .. } => {}
+                    LogItem::Page { .. } | LogItem::Skip => {}
                 }
             }
             if has_wal {
@@ -744,10 +930,19 @@ impl Storage for ObjectStorage {
             )));
         }
 
+        // Versions at-or-below the erasure page floor no longer exist (#139).
+        let pf = g.page_floor();
+        if query <= pf {
+            return Err(StorageError::NotFound(format!(
+                "page {} has no version at-or-before lsn {query} (erased history)",
+                page_id.0
+            )));
+        }
+
         // 1. memtable — the newest (unflushed) versions.
         if let Some(((_, vlsn), image)) = g
             .memtable
-            .range((page_id.0, 0)..=(page_id.0, query))
+            .range((page_id.0, pf + 1)..=(page_id.0, query))
             .next_back()
         {
             return Ok(Page::from_slice(page_id, Lsn(*vlsn), image));
@@ -763,7 +958,7 @@ impl Storage for ObjectStorage {
                 continue; // span starts after the snapshot; cannot match
             }
             let recs = self.load_layer(&d.key)?;
-            if let Some(best) = best_in(&recs, page_id.0, query) {
+            if let Some(best) = best_in(&recs, page_id.0, query, pf) {
                 return Ok(Page::from_slice(page_id, Lsn(best.lsn), &best.image));
             }
         }
@@ -772,7 +967,7 @@ impl Storage for ObjectStorage {
         if let Some(img) = &image {
             if img.image_lsn <= query {
                 let recs = self.load_layer(&img.key)?;
-                if let Some(best) = best_in(&recs, page_id.0, query) {
+                if let Some(best) = best_in(&recs, page_id.0, query, pf) {
                     return Ok(Page::from_slice(page_id, Lsn(best.lsn), &best.image));
                 }
             }
@@ -822,19 +1017,36 @@ impl Storage for ObjectStorage {
 
     async fn scan_wal(&self, after: Lsn) -> Result<Vec<LogEntry>, StorageError> {
         // Recovery read: replay the durable log and return WAL records past
-        // `after`, in LSN order. Not on the hot path (engine open).
-        let mut log_keys = self.obj_list(&self.log_prefix())?;
-        log_keys.sort();
+        // `after`, in LSN order. Not on the hot path (engine open). Held under
+        // the backend lock so a concurrent purge cannot change the log mid-scan;
+        // an erasure checkpoint (#139) supplies the base image first.
+        let _g = self.inner.lock().unwrap();
         let mut out = Vec::new();
-        let mut lsn = 0u64;
-        for key in &log_keys {
+        let ckpt = self.load_checkpoint()?;
+        let (mut lsn, horizon, first_seq) = match &ckpt {
+            Some((m, c)) => {
+                let n = c.base.len() as u64;
+                for (i, rec) in c.base.iter().enumerate() {
+                    let l = m.horizon - n + 1 + i as u64;
+                    if l > after.0 {
+                        out.push(LogEntry {
+                            lsn: Lsn(l),
+                            record: WalRecord::new(rec.clone()),
+                        });
+                    }
+                }
+                (m.lsn_before, m.horizon, m.first_seq)
+            }
+            None => (0, 0, 1),
+        };
+        for (_, key) in &self.log_slots(first_seq)? {
             let got = self
                 .obj_get(key)?
                 .ok_or_else(|| StorageError::Corruption(format!("missing log segment {key}")))?;
             for item in codec::decode_segment(&got.bytes)? {
                 lsn += 1;
                 if let LogItem::Wal(bytes) = item {
-                    if lsn > after.0 {
+                    if lsn > after.0 && lsn > horizon {
                         out.push(LogEntry {
                             lsn: Lsn(lsn),
                             record: WalRecord::new(bytes),
@@ -1077,12 +1289,57 @@ impl Storage for ObjectStorage {
     async fn pitr_floor(&self) -> Result<Lsn, StorageError> {
         Ok(Lsn(self.inner.lock().unwrap().retention_floor))
     }
+
+    async fn purge_history(
+        &self,
+        token: &FenceToken,
+        horizon: Lsn,
+        base: &[WalRecord],
+    ) -> Result<PurgeOutcome, StorageError> {
+        purge::purge(self, token, horizon.0, base)
+    }
+
+    async fn scan_for_bytes(&self, needle: &[u8]) -> Result<ErasureScan, StorageError> {
+        let mut scan = ErasureScan::default();
+        let mut keys = self.obj_list(&self.prefix)?;
+        keys.sort();
+        for key in keys {
+            if let Some(got) = self.obj_get(&key)? {
+                let label = key.strip_prefix(&self.prefix).unwrap_or(&key);
+                scan.scan_artifact(label, &got.bytes, needle);
+            }
+        }
+        Ok(scan)
+    }
+
+    async fn record_retention_mark(
+        &self,
+        token: &FenceToken,
+        mark: RetentionMark,
+    ) -> Result<(), StorageError> {
+        self.check_fence(token)?;
+        match self.obj_put_if_absent(&self.mark_key(&mark), &[]) {
+            Ok(()) | Err(ObjectError::Precondition(_)) => Ok(()),
+            Err(e) => Err(map_obj_err(e)),
+        }
+    }
+
+    async fn retention_marks(&self) -> Result<Vec<RetentionMark>, StorageError> {
+        let mut marks: Vec<RetentionMark> = self
+            .obj_list(&self.marks_prefix())?
+            .iter()
+            .filter_map(|k| parse_mark_name(k))
+            .collect();
+        marks.sort_by_key(|m| (m.lsn, m.unix_ms));
+        Ok(marks)
+    }
 }
 
-/// Greatest version of `page_id` with `lsn <= query` within a parsed layer.
-fn best_in(recs: &[PageRecord], page_id: u64, query: u64) -> Option<&PageRecord> {
+/// Greatest version of `page_id` with `floor < lsn <= query` within a parsed
+/// layer (`floor` is the erasure page floor, #139).
+fn best_in(recs: &[PageRecord], page_id: u64, query: u64, floor: u64) -> Option<&PageRecord> {
     recs.iter()
-        .filter(|r| r.page_id == page_id && r.lsn <= query)
+        .filter(|r| r.page_id == page_id && r.lsn <= query && r.lsn > floor)
         .max_by_key(|r| r.lsn)
 }
 
@@ -1118,6 +1375,29 @@ fn parse_object_url(url: &str) -> Result<(String, String), StorageError> {
     // Keep keys filesystem-safe for the FsObjectStore floor.
     let safe = |s: &str| s.replace(['/', '\\'], "_");
     Ok((safe(bucket), safe(db_id)))
+}
+
+/// A numeric commit-log slot key (`log/<seq>`) → its sequence number.
+fn parse_seq_name(key: &str) -> Option<u64> {
+    key.rsplit('/').next()?.parse().ok()
+}
+
+/// An erasure checkpoint key (`log/<first_seq>.H<horizon>.ckpt`) → `(first_seq,
+/// horizon)`.
+fn parse_ckpt_name(key: &str) -> Option<(u64, u64)> {
+    let name = key.rsplit('/').next()?.strip_suffix(".ckpt")?;
+    let (first, h) = name.split_once(".H")?;
+    Some((first.parse().ok()?, h.parse().ok()?))
+}
+
+/// A retention-mark key (`marks/L<lsn>-T<unix_ms>`) → the mark.
+fn parse_mark_name(key: &str) -> Option<RetentionMark> {
+    let name = key.rsplit('/').next()?.strip_prefix('L')?;
+    let (lsn, ms) = name.split_once("-T")?;
+    Some(RetentionMark {
+        lsn: Lsn(lsn.parse().ok()?),
+        unix_ms: ms.parse().ok()?,
+    })
 }
 
 fn parse_delta_name(key: &str) -> Option<(u64, u64)> {

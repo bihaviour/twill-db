@@ -38,6 +38,8 @@ fn ts_type(ty: ColumnType) -> String {
         ColumnType::Text => "string".to_string(),
         ColumnType::Blob => "Uint8Array".to_string(),
         ColumnType::Vector(_) => "number[]".to_string(),
+        // Exact decimal: surfaced as its exact text, never a lossy float.
+        ColumnType::Numeric(_) => "string".to_string(),
     }
 }
 

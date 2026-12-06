@@ -244,6 +244,115 @@ fn vector_search_via_c_abi() {
     let _ = std::fs::remove_file(&p);
 }
 
+/// Transactional DDL through the C ABI (#136): DDL between `engine_begin` and
+/// `engine_rollback` succeeds (it used to return `ENGINE_ERR_TXN`) and is undone;
+/// between `engine_begin` and `engine_commit` it is applied.
+#[test]
+fn ddl_inside_transaction_via_c_abi() {
+    let p = db_path();
+    let url = cs(&format!("file://{}", p.display()));
+    let h = engine_open(url.as_ptr());
+    assert!(!h.is_null());
+    let count_tables = |h| {
+        let mut out: *mut EngineResult = ptr::null_mut();
+        let rc = engine_query(h, cs("SELECT count(*) FROM t").as_ptr(), &mut out);
+        let n = if rc == 0 {
+            rd(engine_result_value(out, 0, 0))
+        } else {
+            None
+        };
+        if !out.is_null() {
+            engine_result_free(out);
+        }
+        n
+    };
+
+    assert_eq!(engine_begin(h), 0);
+    assert_eq!(
+        engine_exec(h, cs("CREATE TABLE t (id INTEGER PRIMARY KEY)").as_ptr()),
+        0,
+        "{:?}",
+        rd(engine_last_error(h))
+    );
+    assert_eq!(engine_exec(h, cs("INSERT INTO t VALUES (1)").as_ptr()), 0);
+    assert_eq!(count_tables(h).as_deref(), Some("1"));
+    assert_eq!(engine_rollback(h), 0);
+    assert_eq!(count_tables(h), None, "table rolled back");
+
+    assert_eq!(engine_begin(h), 0);
+    assert_eq!(
+        engine_exec(h, cs("CREATE TABLE t (id INTEGER PRIMARY KEY)").as_ptr()),
+        0
+    );
+    assert_eq!(engine_exec(h, cs("INSERT INTO t VALUES (1)").as_ptr()), 0);
+    assert_eq!(engine_commit(h), 0);
+    assert!(engine_last_lsn(h) > 0);
+    assert_eq!(count_tables(h).as_deref(), Some("1"));
+    engine_close(h);
+    let _ = std::fs::remove_file(&p);
+}
+
+#[test]
+fn numeric_crosses_the_c_abi_as_exact_text() {
+    // #135: an exact decimal needs no new ABI symbol or type code — it renders
+    // to its exact text (scale preserved), and an `s…` text bind into a
+    // NUMERIC(p,s) column is parsed exactly (no float round-trip).
+    let p = db_path();
+    let url = cs(&format!("file://{}", p.display()));
+    let h = engine_open(url.as_ptr());
+    assert!(!h.is_null());
+    assert_eq!(
+        engine_exec(
+            h,
+            cs("CREATE TABLE pay (id INTEGER PRIMARY KEY, amt NUMERIC(24,2))").as_ptr()
+        ),
+        0
+    );
+    let mut st: *mut EngineStmt = ptr::null_mut();
+    assert_eq!(
+        engine_prepare(h, cs("INSERT INTO pay VALUES (1, ?)").as_ptr(), &mut st),
+        0
+    );
+    assert_eq!(
+        engine_bind(st, 1, cs("s1234567890123456789.125").as_ptr()),
+        0
+    );
+    let mut done = -1;
+    assert_eq!(engine_step(st, &mut done), 0);
+    assert_eq!(engine_finalize(st), 0);
+
+    let mut out: *mut EngineResult = ptr::null_mut();
+    assert_eq!(
+        engine_query(
+            h,
+            cs("SELECT amt, amt + 0.01, 0.1 + 0.2 FROM pay").as_ptr(),
+            &mut out
+        ),
+        0
+    );
+    assert_eq!(
+        rd(engine_result_value(out, 0, 0)).as_deref(),
+        Some("1234567890123456789.13")
+    );
+    assert_eq!(
+        rd(engine_result_value(out, 0, 1)).as_deref(),
+        Some("1234567890123456789.14")
+    );
+    assert_eq!(rd(engine_result_value(out, 0, 2)).as_deref(), Some("0.3"));
+    engine_result_free(out);
+
+    // Overflow is an ENGINE_ERR_SQL with the Postgres message.
+    assert_eq!(
+        engine_exec(h, cs("INSERT INTO pay VALUES (2, 1e30)").as_ptr()),
+        1
+    );
+    let msg = rd(engine_last_error(h)).unwrap();
+    assert!(msg.starts_with("numeric field overflow"), "{msg}");
+
+    engine_close(h);
+    let _ = std::fs::remove_file(&p);
+}
+
 #[test]
 fn misuse_on_null_handle() {
     // Operating on a NULL handle is misuse, not a crash.

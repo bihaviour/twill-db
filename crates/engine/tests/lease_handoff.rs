@@ -324,3 +324,99 @@ fn lazy_renewal_keeps_a_busy_writer_live_without_a_thread() {
         assert_eq!(w.writer_state(), WriterState::Writer, "{name}");
     }
 }
+
+// ---- #141 × #139: drain() while a purge is running ---------------------------
+
+/// An object store that stalls the purge's checkpoint PUT (its commit point),
+/// so a drain can be issued while the purge is provably in flight.
+struct SlowCheckpoint {
+    inner: Arc<MemObjectStore>,
+    in_purge: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl twill_storage::ObjectStore for SlowCheckpoint {
+    async fn get(
+        &self,
+        key: &str,
+    ) -> Result<Option<twill_storage::object::GetResult>, twill_storage::ObjectError> {
+        self.inner.get(key).await
+    }
+    async fn put_if_absent(
+        &self,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<String, twill_storage::ObjectError> {
+        self.inner.put_if_absent(key, bytes).await
+    }
+    async fn put_if_match(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        etag: &String,
+    ) -> Result<String, twill_storage::ObjectError> {
+        self.inner.put_if_match(key, bytes, etag).await
+    }
+    async fn put(&self, key: &str, bytes: &[u8]) -> Result<String, twill_storage::ObjectError> {
+        if key.ends_with(".ckpt") {
+            self.in_purge.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        self.inner.put(key, bytes).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), twill_storage::ObjectError> {
+        self.inner.delete(key).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, twill_storage::ObjectError> {
+        self.inner.list(prefix).await
+    }
+}
+
+#[test]
+fn drain_waits_for_a_running_purge_then_refuses_new_ones() {
+    let mem = Arc::new(MemObjectStore::new());
+    let in_purge = Arc::new(AtomicBool::new(false));
+    let store = Arc::new(SlowCheckpoint {
+        inner: mem.clone(),
+        in_purge: in_purge.clone(),
+    });
+    let storage = ObjectStorage::with_store(store, "db/purge/", ObjectConfig::default()).unwrap();
+    let mut c =
+        Connection::open_with_storage(Box::new(storage), &opts(LeaseMode::TakeOver, 0)).unwrap();
+    setup(&mut c);
+    for i in 1..=5 {
+        c.exec(&format!("INSERT INTO ledger VALUES ({i}, 1)"))
+            .unwrap();
+    }
+    let purger = c.share();
+    let running = std::thread::spawn(move || {
+        purger.purge_history(engine::PurgeOptions::new(engine::PurgeHorizon::Head))
+    });
+    while !in_purge.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The purge is inside its commit point: drain must wait for it.
+    c.drain().unwrap();
+    assert!(
+        running.is_finished(),
+        "drain returned while the purge was still running"
+    );
+    let report = running
+        .join()
+        .unwrap()
+        .expect("the admitted purge completes");
+    assert!(report.purged);
+    // After the drain no purge (or write) is admitted, and nothing is half-done.
+    let e = c
+        .purge_history(engine::PurgeOptions::new(engine::PurgeHorizon::Head))
+        .unwrap_err();
+    assert_eq!(e.status, EngineStatus::ErrFenced, "{}", e.message);
+    let e = c.exec("INSERT INTO ledger VALUES (9, 1)").unwrap_err();
+    assert_eq!(e.status, EngineStatus::ErrFenced);
+    // A new owner opens the purged database cleanly and keeps writing.
+    let storage = ObjectStorage::with_store(mem, "db/purge/", ObjectConfig::default()).unwrap();
+    let mut n = Connection::open_with_storage(Box::new(storage), &opts(LeaseMode::Fail, 0))
+        .expect("drain released the lease");
+    assert_eq!(ids(&mut n), (1..=5).collect());
+    n.exec("INSERT INTO ledger VALUES (6, 1)").unwrap();
+}

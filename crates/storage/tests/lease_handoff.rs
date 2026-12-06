@@ -336,3 +336,127 @@ fn clean_release_cycles_never_grow_the_object_log() {
         "+1 data +1 barrier"
     );
 }
+
+// ---- #141 × #139: purge (file rewrite + rename) vs other handles ------------
+
+fn file_url(tag: &str) -> String {
+    let dir = std::env::temp_dir().join(format!(
+        "twill-lease-purge-{tag}-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    format!("file://{}", dir.join("p.db").display())
+}
+
+fn wal(s: &dyn Storage) -> Vec<(u64, Vec<u8>)> {
+    block_on(s.scan_wal(Lsn::ZERO))
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.lsn.0, e.record.bytes))
+        .collect()
+}
+
+#[test]
+fn file_handles_follow_a_purge_that_replaced_the_file() {
+    // The holder purges (rewrites the file, renames it over the path, zero-
+    // fills the old inode) while a waiting new instance and a read-only
+    // snapshot already hold the old inode open. The new instance must detect
+    // the replacement and continue on the new file — never append into, or
+    // read, the zero-filled old one.
+    let url = file_url("follow");
+    let old = LocalFileStorage::open(&url).unwrap();
+    let new = LocalFileStorage::open(&url).unwrap(); // opened before the purge
+    let t_old = block_on(old.acquire_fence(WriterId(1))).unwrap();
+    for r in ["secret-1", "secret-2", "kept-1"] {
+        block_on(old.append_wal(&t_old, &[rec(r)])).unwrap();
+    }
+    let ro_before = twill_storage::LocalFileStorage::open_read_only(&url).unwrap();
+    block_on(old.purge_history(&t_old, Lsn(2), &[rec("base")])).unwrap();
+    let l4 = block_on(old.append_wal(&t_old, &[rec("kept-2")])).unwrap();
+    block_on(old.release_fence(t_old)).unwrap();
+
+    // The new instance takes over and appends on the *new* file.
+    let t_new = block_on(new.acquire_fence(WriterId(2))).unwrap();
+    let l5 = block_on(new.append_wal(&t_new, &[rec("new-1")])).unwrap();
+    assert_eq!(l5.0, l4.0 + 1, "LSNs continue across the purge + handoff");
+
+    let fresh = LocalFileStorage::open(&url).unwrap();
+    let expect: Vec<(u64, Vec<u8>)> = vec![
+        (2, b"base".to_vec()),
+        (3, b"kept-1".to_vec()),
+        (4, b"kept-2".to_vec()),
+        (5, b"new-1".to_vec()),
+    ];
+    assert_eq!(
+        wal(&fresh),
+        expect,
+        "the new instance's commit is on the live file"
+    );
+    for needle in [&b"secret-1"[..], b"secret-2"] {
+        assert!(block_on(fresh.scan_for_bytes(needle))
+            .unwrap()
+            .matches
+            .is_empty());
+    }
+    // Read-only snapshots: one opened before the purge re-reads by path (never
+    // the zero-filled inode); one opened after sees the purged history.
+    assert_eq!(wal(&ro_before), expect);
+    let ro_after = twill_storage::LocalFileStorage::open_read_only(&url).unwrap();
+    assert_eq!(wal(&ro_after), expect);
+}
+
+#[test]
+fn file_purge_by_a_fenced_out_instance_is_refused_and_changes_nothing() {
+    let url = file_url("fenced");
+    let old = LocalFileStorage::open(&url).unwrap();
+    let t_old = block_on(old.acquire_fence(WriterId(1))).unwrap();
+    for r in ["a", "b", "c"] {
+        block_on(old.append_wal(&t_old, &[rec(r)])).unwrap();
+    }
+    let new = LocalFileStorage::open(&url).unwrap();
+    let t_new = block_on(new.acquire_fence(WriterId(2))).unwrap();
+    let before = wal(&new);
+
+    let p = block_on(old.purge_history(&t_old, Lsn(2), &[rec("base")]));
+    assert!(matches!(p, Err(StorageError::Fenced { .. })), "{p:?}");
+    let m = block_on(old.record_retention_mark(
+        &t_old,
+        twill_storage::RetentionMark {
+            lsn: Lsn(3),
+            unix_ms: 1,
+        },
+    ));
+    assert!(matches!(m, Err(StorageError::Fenced { .. })), "{m:?}");
+
+    // The file is untouched and the new owner keeps writing on it.
+    assert_eq!(wal(&LocalFileStorage::open(&url).unwrap()), before);
+    let l = block_on(new.append_wal(&t_new, &[rec("d")])).unwrap();
+    assert_eq!(l.0, 4);
+    // And the new owner can purge.
+    block_on(new.purge_history(&t_new, Lsn(2), &[rec("base")])).unwrap();
+    assert_eq!(wal(&new).first().unwrap(), &(2, b"base".to_vec()));
+}
+
+#[test]
+fn object_purge_by_a_fenced_out_instance_is_refused_and_publishes_nothing() {
+    let mem: Arc<MemObjectStore> = Arc::new(MemObjectStore::new());
+    let open =
+        || ObjectStorage::with_store(mem.clone(), "db/pf/", ObjectConfig::default()).unwrap();
+    let old = open();
+    let t_old = block_on(old.acquire_fence(WriterId(1))).unwrap();
+    for r in ["a", "b", "c"] {
+        block_on(old.append_wal(&t_old, &[rec(r)])).unwrap();
+    }
+    let new = open();
+    let t_new = block_on(new.acquire_fence(WriterId(2))).unwrap();
+    let p = block_on(old.purge_history(&t_old, Lsn(2), &[rec("base")]));
+    assert!(matches!(p, Err(StorageError::Fenced { .. })), "{p:?}");
+    let keys = block_on(mem.list("db/pf/log/")).unwrap();
+    assert!(
+        keys.iter().all(|k| !k.ends_with(".ckpt")),
+        "no checkpoint: {keys:?}"
+    );
+    let l = block_on(new.append_wal(&t_new, &[rec("d")])).unwrap();
+    assert_eq!(l.0, 4);
+}

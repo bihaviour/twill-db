@@ -74,7 +74,7 @@
 <h2>Deliberate Phase-1 limitations (documented, not accidental)</h2>
 <ul>
 <li><strong>Branching (<code>engine_branch</code>) is reserved, not implemented.</strong> The roadmap explicitly forbids folding a later phase's concern into Phase 1; the ABI symbol is frozen here but returns NULL with an explanatory <code>engine_last_error</code> (copy-on-write branching is Phase 4).</li>
-<li><strong>DDL runs in autocommit only.</strong> <code>CREATE</code>/<code>DROP TABLE</code> inside an explicit transaction returns <code>ENGINE_ERR_TXN</code>. (Row DML is fully transactional.)</li>
+<li><strong>DDL ran in autocommit only in Phase 1</strong> (<code>ENGINE_ERR_TXN</code> inside an explicit transaction). Lifted by #136: DDL is now transactional — see spec 02 §Transactional DDL.</li>
 <li><strong>SQL subset.</strong> A focused hand-written parser supports <code>CREATE/DROP TABLE</code>, <code>INSERT</code>, <code>SELECT</code> (projection, <code>WHERE</code>, <code>ORDER BY</code>, <code>LIMIT</code>, <code>COUNT/SUM/MIN/MAX/AVG</code>), <code>UPDATE</code>, <code>DELETE</code>, and <code>BEGIN/COMMIT/ROLLBACK</code>. Joins, GROUP BY, subqueries, and <code>DISTINCT</code> are out of scope for Phase 1 and rejected with <code>ENGINE_ERR_SQL</code>.</li>
 <li><strong><code>s3://</code>/<code>r2://</code> schemes are rejected</strong> with a clear "Phase-2 backend" error; unknown schemes are rejected outright (no silent default).</li>
 <li><strong>In-process database sharing.</strong> Multiple handles to the same <code>file://</code> URL in one process share MVCC state via a registry (so the snapshot-isolation guarantee holds across handles). Cross-process concurrent writers are not a Phase 1 target (single-writer-per-DB; fencing is conformance-tested).</li>

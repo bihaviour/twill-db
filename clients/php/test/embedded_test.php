@@ -117,6 +117,29 @@ check('transaction commits on return, rolls back on throw', static function () {
     });
 });
 
+check('DDL is transactional: rolls back with DML on throw (#136)', static function () {
+    withDb(static function (Database $db) {
+        $db->exec('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+        $threw = false;
+        try {
+            $db->transaction(static function (Database $tx) {
+                $tx->exec('CREATE TABLE side (id INTEGER PRIMARY KEY)');
+                $tx->exec('INSERT INTO t VALUES (1)');
+                throw new \RuntimeException('boom');
+            });
+        } catch (\RuntimeException $e) {
+            $threw = true;
+        }
+        assertTrue($threw, 'transaction should re-throw');
+        assertSame('0', $db->query('SELECT COUNT(*) AS c FROM t')[0]['c'], 'row rolled back');
+        $db->transaction(static function (Database $tx) {
+            $tx->exec('CREATE TABLE side (id INTEGER PRIMARY KEY)');
+            $tx->exec('INSERT INTO side VALUES (7)');
+        });
+        assertSame('7', $db->query('SELECT id FROM side')[0]['id'], 'committed DDL + DML');
+    });
+});
+
 check('SQL NULL maps to PHP null', static function () {
     withDb(static function (Database $db) {
         $db->exec('CREATE TABLE n (id INTEGER PRIMARY KEY, v TEXT)');

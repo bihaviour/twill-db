@@ -266,7 +266,7 @@ W1 (current writer)            commit log (S3-CAS)            W2 (new writer)
 
 <section>
 <h2>Embedded lease handoff (Cloud Run profile, #141)</h2>
-<p>An app that embeds the engine (Cloud Run, max instances = 1, <code>@twilldb/bun</code>) has no controller: the engine core must stay thread-free, and during a revision rollout the old and new instances overlap while a crashed instance may still look like the holder. The handoff is built from the seam's <code>fence_status</code> (spec <a href="03-storage-interface.html">03</a>, trait v4) plus an engine-side <strong>lease gate</strong> (<code>crates/engine/src/lease.rs</code>) — a <code>Storage</code> decorator every writable <code>Database</code> talks through, so group commit, DDL and checkpoints are all covered without touching them.</p>
+<p>An app that embeds the engine (Cloud Run, max instances = 1, <code>@twilldb/bun</code>) has no controller: the engine core must stay thread-free, and during a revision rollout the old and new instances overlap while a crashed instance may still look like the holder. The handoff is built from the seam's <code>fence_status</code> (spec <a href="03-storage-interface.html">03</a>, trait v5) plus an engine-side <strong>lease gate</strong> (<code>crates/engine/src/lease.rs</code>) — a <code>Storage</code> decorator every writable <code>Database</code> talks through, so group commit, DDL and checkpoints are all covered without touching them.</p>
 <h3>Acquire policy (per open, URL parameter)</h3>
 <table>
 <thead><tr><th><code>lease=</code></th><th>Behaviour when another owner holds a live lease</th></tr></thead>
@@ -282,6 +282,7 @@ W1 (current writer)            commit log (S3-CAS)            W2 (new writer)
 <li><span class="req-tag must">MUST</span> after <code>drain()</code>, reject every new durable write (commit, DDL, checkpoint) at the gate with <code>ENGINE_ERR_FENCED</code> before any storage call; wait for writes already admitted (their append returns, acked or failed); then release the lease (stamped free, epoch kept) so a waiter acquires within one poll.</li>
 <li><span class="req-tag must">MUST</span> once any append or renewal returns <code>Fenced</code>, mark the database fenced; later writes fail fast with <code>ENGINE_ERR_FENCED</code> and <code>engine_writer_state</code> reports <code>2</code> (close and reopen).</li>
 <li><span class="req-tag must">MUST</span> never publish a commit that was not durably appended: a rejected or fenced group-commit batch rolls back every member's pending versions and fails them all — no follower is acked.</li>
+<li><span class="req-tag must">MUST</span> treat a #139 purge (and the retention-clock mark it records) as a fenced write through the same gate: a draining or fenced writer cannot start one (<code>ENGINE_ERR_FENCED</code>), <code>drain()</code> waits for a purge already running before it releases the lease, and a purger that loses the lease mid-way stops at its next write (spec 03).</li>
 <li><span class="req-tag must">MUST</span> surface the condition as a distinct, retryable status: <code>ENGINE_ERR_FENCED = 8</code> (ABI v4), SQLSTATE <code>57T01</code> in server mode (vs <code>40001</code> for an ordinary conflict, which is re-run on the same handle).</li>
 </ul>
 <h3>Heartbeat without threads</h3>

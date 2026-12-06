@@ -307,6 +307,12 @@ pub const CATALOG_QUERIES: &[CatalogCap] = &[
         support: Support::Reflected,
         clients: "twilldb",
     },
+    CatalogCap {
+        marker: "twill.indexes",
+        purpose: "catalog reflection (B-tree + HNSW indexes) for `schema dump` (#134)",
+        support: Support::Reflected,
+        clients: "twilldb",
+    },
 ];
 
 /// Markers that signal a system-catalog / introspection query the subset does
@@ -399,6 +405,51 @@ pub const SQL_FEATURES: &[SqlFeatureCap] = &[
         feature: "ILIKE / NOT ILIKE",
         support: Support::Answered,
         note: "ASCII case-folding; LIKE stays case-sensitive (6E)",
+    },
+    SqlFeatureCap {
+        feature: "CREATE [UNIQUE] INDEX [IF NOT EXISTS] … [USING btree] (a, b DESC, (lower(c))) [WHERE …]; DROP INDEX",
+        support: Support::Answered,
+        note: "composite / expression / partial B-tree (#134); transactional, WAL-logged, branch-safe",
+    },
+    SqlFeatureCap {
+        feature: "index scans: =, IN, <, <=, >, >=, BETWEEN, IS NULL, composite prefix, ORDER BY … LIMIT",
+        support: Support::Answered,
+        note: "planner picks a B-tree on the single-table path + UPDATE/DELETE; EXPLAIN shows `Index Scan using …`",
+    },
+    SqlFeatureCap {
+        feature: "PRIMARY KEY / UNIQUE / CREATE UNIQUE INDEX enforcement",
+        support: Support::Answered,
+        note: "index-backed (O(log n) per row); violations are 23505",
+    },
+    SqlFeatureCap {
+        feature: "equi-joins (ON a.x = b.y / USING)",
+        support: Support::Answered,
+        note: "hash-probed instead of all-pairs nested loop (#134)",
+    },
+    SqlFeatureCap {
+        feature: "INCLUDE (…) / NULLS NOT DISTINCT / COLLATE in index keys / USING hash|gin|gist",
+        support: Support::Errored,
+        note: "syntax_error (42601); btree opclasses (`*_ops`) are accepted and ignored",
+    },
+    SqlFeatureCap {
+        feature: "FOREIGN KEY / REFERENCES enforcement (single + composite, MATCH SIMPLE)",
+        support: Support::Answered,
+        note: "foreign_key_violation (23503) with Postgres' message; checked at end of statement (#133)",
+    },
+    SqlFeatureCap {
+        feature: "ON DELETE / ON UPDATE NO ACTION, RESTRICT, CASCADE, SET NULL, SET DEFAULT",
+        support: Support::Answered,
+        note: "multi-level + self-referencing cascades; RESTRICT = NO ACTION (never deferred)",
+    },
+    SqlFeatureCap {
+        feature: "ALTER TABLE … ADD/DROP CONSTRAINT (foreign keys); DROP TABLE … CASCADE",
+        support: Support::Answered,
+        note: "ADD validates existing rows; DROP of a referenced table without CASCADE is 2BP01",
+    },
+    SqlFeatureCap {
+        feature: "DEFERRABLE / INITIALLY DEFERRED constraints; MATCH FULL / PARTIAL",
+        support: Support::Errored,
+        note: "feature_not_supported (0A000)",
     },
 ];
 
@@ -496,5 +547,7 @@ mod tests {
         assert!(has("row_number", Support::Answered));
         assert!(has("ILIKE", Support::Answered));
         assert!(has("WHERE", Support::Errored));
+        assert!(has("CREATE [UNIQUE] INDEX", Support::Answered));
+        assert!(has("INCLUDE", Support::Errored));
     }
 }
