@@ -20,6 +20,13 @@
 //! `postgres://` instead, where the server stays the sole writer and the CLI is
 //! just a client. The command help repeats this.
 //!
+//! The exception is a **read-only** open (#142): `--read-only` (or `?mode=ro` on
+//! the URL) opens an embedded database as a snapshot at its latest durable
+//! commit *without* taking the writer fence, so `sql` / `tables` / `describe` /
+//! `stats` / `gen types` / `schema dump` / `shell` can inspect a live
+//! `file://` or `gs://` database beside its running writer. See
+//! [`open_read_only`].
+//!
 //! The command bodies return `Result<String, String>` (rendered output, or an
 //! error message) so the integration tests can drive them against a temp
 //! `file://` database without spawning a process or capturing stdout.
@@ -93,6 +100,11 @@ impl Conn {
 /// `migrate`, …) and `rest` the arguments after it. Prints output to stdout and
 /// errors to stderr, returning the process exit code.
 pub fn dispatch(cmd: &str, rest: &[String]) -> i32 {
+    let rest = match read_only_args(cmd, rest) {
+        Ok(r) => r,
+        Err(e) => return finish(Err(e)),
+    };
+    let rest = rest.as_slice();
     // `shell` and `serve` run long / stream to stdio rather than buffering one
     // output string, so they bypass the buffered-output path.
     if cmd == "shell" {
@@ -132,9 +144,11 @@ fn run_core(cmd: &str, rest: &[String]) -> CmdResult {
 /// flattened error message) as a string, so the integration tests can assert on
 /// it without spawning a process or capturing stdout.
 pub fn run(cmd: &str, rest: &[String]) -> Result<String, String> {
-    run_core(cmd, rest).map_err(|e| match e {
-        Usage(m) | Runtime(m) => m,
-    })
+    read_only_args(cmd, rest)
+        .and_then(|rest| run_core(cmd, &rest))
+        .map_err(|e| match e {
+            Usage(m) | Runtime(m) => m,
+        })
 }
 
 /// Test-facing wrapper: validate `serve` arguments without binding a listener,
@@ -215,6 +229,81 @@ fn open(url: &str) -> Result<Conn, CmdError> {
             .map_err(Runtime);
     }
     open_embedded(url).map(Conn::Embedded)
+}
+
+/// The commands a `--read-only` open serves: the inspect/read surface. Commands
+/// that exist to write (migrate, seed, db reset, branch, serve) reject the flag
+/// up front rather than failing midway.
+const READ_ONLY_COMMANDS: &[&str] = &[
+    "sql", "tables", "describe", "stats", "gen", "schema", "shell",
+];
+
+/// Append the read-only open mode (`mode=ro`) to an embedded connection string,
+/// keeping any existing query parameters and `#fragment`.
+pub fn read_only_url(url: &str) -> String {
+    let (base, frag) = match url.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (url, None),
+    };
+    let sep = if base.contains('?') { '&' } else { '?' };
+    match frag {
+        Some(f) => format!("{base}{sep}mode=ro#{f}"),
+        None => format!("{base}{sep}mode=ro"),
+    }
+}
+
+/// Resolve the global `--read-only` flag: strip it and rewrite the command's
+/// embedded connection-string positional(s) to `mode=ro`. Without the flag the
+/// arguments pass through unchanged (a URL may still carry `?mode=ro` itself).
+fn read_only_args(cmd: &str, rest: &[String]) -> Result<Vec<String>, CmdError> {
+    if !has_flag(rest, "--read-only") {
+        return Ok(rest.to_vec());
+    }
+    if !READ_ONLY_COMMANDS.contains(&cmd) {
+        return Err(Usage(format!(
+            "--read-only applies to the inspect commands ({}); `{cmd}` writes",
+            READ_ONLY_COMMANDS.join(", ")
+        )));
+    }
+    let mut out = Vec::with_capacity(rest.len());
+    for a in rest.iter().filter(|a| a.as_str() != "--read-only") {
+        if a.starts_with("postgres://") {
+            return Err(Usage(
+                "--read-only opens an embedded database (file://, s3://, r2://, gs://) \
+                 without its lease; over postgres:// the server is the writer and the CLI \
+                 is already just a client"
+                    .into(),
+            ));
+        }
+        let embedded = ["file://", "s3://", "r2://", "gs://"]
+            .iter()
+            .any(|s| a.starts_with(s));
+        out.push(if embedded {
+            read_only_url(a)
+        } else {
+            a.clone()
+        });
+    }
+    Ok(out)
+}
+
+/// Open an embedded database **read-only** (#142): a snapshot at its latest
+/// durable commit, taken without the writer fence, so a live app or server
+/// keeps writing undisturbed. Writes through the returned connection fail with
+/// a clear "read-only connection" error. The reusable transport entry point for
+/// operator tooling that must run beside a live writer (e.g. `twilldb dump`).
+pub fn open_read_only(url: &str) -> Result<Conn, String> {
+    if url.starts_with("postgres://") {
+        return Err(format!(
+            "'{url}' is a live (postgres://) deployment; a read-only snapshot opens \
+             the embedded database (file://, s3://, r2://, gs://) directly"
+        ));
+    }
+    open_embedded(&read_only_url(url))
+        .map(Conn::Embedded)
+        .map_err(|e| match e {
+            Usage(m) | Runtime(m) => m,
+        })
 }
 
 /// Open the engine **embedded** at `url`, the in-process transport that links the
@@ -370,11 +459,11 @@ fn cmd_db(args: &[String]) -> CmdResult {
             tables.len()
         )));
     }
-    // Drop every table (DDL is autocommit; the engine enforces no FK, so order
-    // is irrelevant). The migration tracking table drops too, so `migrate up`
-    // re-applies from a clean slate.
+    // Drop every table. `CASCADE` drops foreign keys that reference a table
+    // (enforced since #133), so the order is irrelevant. The migration tracking
+    // table drops too, so `migrate up` re-applies from a clean slate.
     for t in &tables {
-        conn.exec(&format!("DROP TABLE IF EXISTS {t}"))
+        conn.exec(&format!("DROP TABLE IF EXISTS {t} CASCADE"))
             .map_err(|e| Runtime(format!("dropping {t}: {e}")))?;
     }
     let mut out = format!("dropped {} table(s)\n", tables.len());
@@ -486,8 +575,8 @@ fn cmd_migrate(args: &[String]) -> CmdResult {
 /// copy-on-write branch off the base, apply the pending migrations there, and
 /// report how to inspect / promote / discard it. Turns Twill's branching into a
 /// migration safety feature — verify a risky change on a zero-copy fork before
-/// touching the base, which a single-writer, autocommit-DDL engine cannot do
-/// transactionally in place.
+/// touching the base (in place, `migrate up` already applies each file in one
+/// transaction — #136 — so a failing file never leaves the base half-migrated).
 fn migrate_up_branch(url: &str, dir: &str, args: &[String]) -> CmdResult {
     if url.contains("#branch=") {
         return Err(Usage(
@@ -606,9 +695,14 @@ pub fn print_manage_help() {
          \x20 twilldb schema dump <url>               print reconstructed CREATE TABLE DDL\n\
          \x20 twilldb serve <url> [--listen H:P]      run the engine behind pgwire\n\
          \n\
+         --read-only (sql, shell, tables, describe, stats, gen types, schema dump)\n\
+         opens an embedded database as a snapshot at its latest durable commit\n\
+         without taking the writer lease — safe beside a live app or server; writes\n\
+         are rejected. Same as adding ?mode=ro to the url.\n\
+         \n\
          <url> is a connection string: file:// (and s3://, r2://, gs://) open the\n\
          engine embedded — the CLI is itself the single writer, so point it only at\n\
-         a local or stopped database. A branch is addressed as <url>#branch=<id>\n\
+         a local or stopped database (or use --read-only). A branch is addressed as <url>#branch=<id>\n\
          (embedded only). A live deployment is managed over postgres:// (read /\n\
          inspect / migrate over the wire; the server stays the sole writer)."
     );

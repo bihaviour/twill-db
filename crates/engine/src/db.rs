@@ -135,6 +135,10 @@ pub struct Database {
     /// than rebuilt from the rows) on this database's cold open. Purely a counter
     /// for tests / stats; the warm result is identical either way.
     index_pages_loaded: AtomicU64,
+    /// `true` for a read-only snapshot open (#142): no fence is held (`token`
+    /// is an inert placeholder), the storage rejects every mutation, and the
+    /// database is never registered for sharing.
+    read_only: bool,
 }
 
 fn registry() -> &'static Mutex<HashMap<String, Weak<Database>>> {
@@ -260,6 +264,7 @@ impl Database {
                 branch: None,
                 fenced: AtomicBool::new(false),
                 index_pages_loaded: AtomicU64::new(loaded),
+                read_only: false,
             })
         })
     }
@@ -291,8 +296,53 @@ impl Database {
                 branch: Some(branch),
                 fenced: AtomicBool::new(false),
                 index_pages_loaded: AtomicU64::new(loaded),
+                read_only: false,
             })
         })
+    }
+
+    /// Open the database at `url` as a **read-only snapshot** (#142): replay the
+    /// durable WAL through [`twill_storage::open_storage_read_only`] without
+    /// acquiring the writer fence or making any mutating storage call, so a live
+    /// writer — in this process or another — is neither fenced nor blocked.
+    ///
+    /// The result is private: it is never entered in the cross-handle registry,
+    /// so it neither aliases a writer's shared `Database` (it cannot write
+    /// through one) nor is aliased by a later writable open. Its state is the
+    /// latest durable commit at open time and never advances; reopen to refresh.
+    pub fn open_read_only(url: &str) -> Result<Arc<Database>> {
+        let storage = twill_storage::open_storage_read_only(url)?;
+        let mut store = Store::default();
+        replay(storage.as_ref(), &mut store)?;
+        // The snapshot is exactly what replay reconstructed: `scan_wal` may read
+        // further than the backend's open-time commit mark (a writer appended in
+        // between), and every replayed commit is complete and durable, so the
+        // replayed head is the consistent read point.
+        let loaded = warm_vector_indexes(storage.as_ref(), &mut store);
+        Ok(Arc::new(Database {
+            storage,
+            // Inert placeholder: epoch 0 is never a live fence, and the
+            // read-only storage rejects every call that would take a token.
+            token: FenceToken {
+                epoch: 0,
+                owner: WriterId(0),
+                lease_until: std::time::Instant::now(),
+            },
+            store: RwLock::new(store),
+            lane: WriteLane::new(),
+            group_commit: GroupCommit::new(),
+            key: format!("{}#readonly", registry_key(url)),
+            url: url.to_string(),
+            branch: None,
+            fenced: AtomicBool::new(false),
+            index_pages_loaded: AtomicU64::new(loaded),
+            read_only: true,
+        }))
+    }
+
+    /// Whether this is a read-only snapshot open (see [`Database::open_read_only`]).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn committed_lsn(&self) -> u64 {
@@ -387,6 +437,11 @@ impl Database {
     /// the database fenced so subsequent commits fail fast, and surface the
     /// error so the controller can step the instance down.
     pub fn renew_lease(&self) -> Result<()> {
+        if self.read_only {
+            return Err(EngineError::misuse(
+                "a read-only database holds no writer lease to renew",
+            ));
+        }
         match block_on(self.storage.renew_fence(&self.token)) {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -406,6 +461,10 @@ impl Database {
 
 impl Drop for Database {
     fn drop(&mut self) {
+        if self.read_only {
+            // Never registered and never fenced: nothing to release.
+            return;
+        }
         // Best-effort: drop the registry entry and release the fence.
         if let Ok(mut reg) = registry().lock() {
             if let Some(w) = reg.get(&self.key) {
@@ -543,6 +602,11 @@ fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
             store.drop_policy(&table, &name);
         }
         WalOp::SetRls { table, enabled } => store.set_rls(&table, enabled),
+        // Foreign-key catalog facts (#133). Replay never re-runs referential
+        // actions: cascaded row effects were logged as ordinary row ops.
+        op @ (WalOp::AddForeignKey { .. } | WalOp::DropConstraint { .. }) => {
+            apply_alter(store, &op)
+        }
         WalOp::Commit => {}
     }
 }
@@ -561,9 +625,19 @@ pub(crate) fn apply_alter(store: &mut Store, op: &WalOp) {
             store.add_column(table, column.clone(), fill);
         }
         WalOp::AlterDropColumn { table, column } => store.drop_column(table, column),
-        WalOp::AlterRenameColumn { table, from, to } => store.rename_column(table, from, to),
-        WalOp::AlterRenameTable { table, to } => store.rename_table(table, to),
+        WalOp::AlterRenameColumn { table, from, to } => {
+            store.rename_column(table, from, to);
+            crate::fk::rename_column_refs(store, table, from, to);
+        }
+        WalOp::AlterRenameTable { table, to } => {
+            store.rename_table(table, to);
+            crate::fk::rename_table_refs(store, table, to);
+        }
         WalOp::SetRls { table, enabled } => store.set_rls(table, *enabled),
+        WalOp::AddForeignKey { table, fk } => crate::fk::add_constraint(store, table, fk.clone()),
+        WalOp::DropConstraint { table, name } => {
+            crate::fk::drop_constraint(store, table, name);
+        }
         _ => {}
     }
 }

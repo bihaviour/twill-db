@@ -58,6 +58,7 @@ using db = open("gs://my-bucket/mydb");</code></pre>
 <li><strong>Scale-to-zero</strong> — stateless compute idling to nothing; cold starts warm by WAL replay. See <a href="scale-to-zero.html">Scale-to-zero</a>.</li>
 <li><strong>Durable single-writer lease</strong> — CAS-epoch fencing against split brain.</li>
 <li><strong>Copy-on-write branching</strong> — child key-prefix overlays, no page copies. See <a href="branching.html">Branching</a>.</li>
+<li><strong>Read-only snapshots</strong> — <code>gs://bucket/db?mode=ro</code> (or <code>twilldb … --read-only</code>) reads a live database beside its writer without taking the lease; each open is a cold replay of the commit log (one LIST + a GET per segment). See <a href="read-only.html">Read-only snapshots</a>.</li>
 </ul>
 </section>
 

@@ -41,12 +41,18 @@ typedef enum {
 /* ---- lifecycle ------------------------------------------------------ */
 /* url selects the storage backend by scheme: "file://./local.db" (Phase 1)
    or "s3://bucket/mydb?region=..." (Phase 2). NUL-terminated.
-   Returns NULL on failure; the caller then has no handle to query. */
+   Returns NULL on failure; the caller then has no handle to query.
+   A "mode=ro" query parameter ("file://./local.db?mode=ro") opens a read-only
+   snapshot without taking the writer fence; writes on it return
+   ENGINE_ERR_TXN (#142, no symbol change). */
 EngineHandle* engine_open(const char* url);
 void          engine_close(EngineHandle* h); /* idempotent on NULL */
 
 /* ---- one-shot execution -------------------------------------------- */
-/* DDL/DML with no result set. Row count via engine_changes(). */
+/* DDL/DML with no result set. Row count via engine_changes().
+   DDL is transactional: between engine_begin and engine_commit it stays
+   private to the transaction and engine_rollback undoes it (before #136 it
+   returned ENGINE_ERR_TXN there). */
 EngineStatus  engine_exec(EngineHandle* h, const char* sql);
 
 /* Buffered query. *out receives an owned EngineResult on ENGINE_OK, else NULL.

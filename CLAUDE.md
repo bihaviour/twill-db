@@ -249,9 +249,17 @@ These are deliberate, not omissions — don't "fix" them without checking the ro
 - `engine_branch` is implemented as of Phase 4: it forks a copy-on-write branch
   at the connection's committed LSN and returns a new branch-bound handle.
   Branch-of-branch and branching inside a transaction are rejected (NULL + error).
-- DDL (`CREATE`/`DROP TABLE`, `CREATE`/`DROP INDEX`) runs in autocommit only;
-  inside an explicit transaction it returns `ENGINE_ERR_TXN`. Row DML is fully
-  transactional.
+- DDL (`CREATE`/`ALTER`/`DROP TABLE`, `CREATE`/`DROP INDEX` incl. HNSW, views,
+  policies) is **transactional** as of #136 (it was autocommit-only in Phase 1):
+  the first DDL in a transaction takes the write lane, quiesces group commit and
+  works on a private copy-on-write `Store` overlay (`crates/engine/src/ddl.rs`)
+  that the transaction's later statements also use; `COMMIT` appends its mixed
+  DDL+DML ops as one WAL batch with one commit marker (no WAL format change —
+  replay already applies a group in order) and only then swaps the overlay in.
+  `ROLLBACK`/`ROLLBACK TO SAVEPOINT` discard/restore the overlay. A txn whose
+  snapshot predates a committed schema change to a table gets `ENGINE_ERR_CONFLICT`
+  writing it (per-table runtime `schema_lsn`). New DDL kinds plug into
+  `ddl::execute`. `twilldb migrate up` runs each file in one transaction.
 - The SQL surface is a focused subset; unsupported syntax returns `ENGINE_ERR_SQL`
   (joins, subqueries, CTEs, DISTINCT remain out of scope). Phase 5 adds the
   `vector(N)` type, the `<->`/`<=>`/`<#>` distance operators, and HNSW indexes.
@@ -260,8 +268,12 @@ These are deliberate, not omissions — don't "fix" them without checking the ro
   `json_agg`/`json_build_object` (single-table). The engine also tracks
   **foreign-key metadata** (parsed from inline `REFERENCES` / table-level
   `FOREIGN KEY`, persisted in the `CreateTable` WAL op, exposed via
-  `Connection::catalog`); it is metadata only — the engine does not enforce
-  referential integrity in this phase. The PostgREST-specific glue (version
+  `Connection::catalog`). Since #133 the engine **enforces** them
+  (`crates/engine/src/fk.rs`, a post-statement phase hooked from `conn.rs`):
+  MATCH SIMPLE, composite keys, `ON DELETE`/`ON UPDATE` `NO ACTION`/`RESTRICT`/
+  `CASCADE`/`SET NULL`/`SET DEFAULT`; cascaded effects are ordinary logged row
+  ops (replay never re-runs actions); actions persist in an additive trailing
+  `CreateTable` section + `AddForeignKey`/`DropConstraint` WAL ops. The PostgREST-specific glue (version
   probe, binary catalog reflection — tables *and* FK relationships — and
   data-path rewriting of PostgREST's fixed `pgrst_source` query templates —
   GET/POST/PATCH/DELETE *and* FK-embedding reads — into engine-runnable SQL)

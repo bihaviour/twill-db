@@ -24,17 +24,22 @@
 mod catalog;
 mod datetime;
 mod db;
+mod ddl;
+mod decimal;
 mod error;
 mod exec;
+mod fk;
 mod group_commit;
 mod json;
 mod lex;
+mod readonly;
 mod session;
 mod sql;
 mod store;
 mod value;
 mod vector;
 mod wal;
+mod window;
 
 pub mod conn;
 pub mod ffi;
@@ -43,6 +48,7 @@ pub use conn::{
     CatalogColumn, CatalogForeignKey, CatalogPolicy, CatalogTable, Connection, Statement,
 };
 pub use db::{Database, EngineStats};
+pub use decimal::Decimal;
 pub use error::{EngineError, EngineStatus, Result};
 pub use exec::ResultSet;
 pub use value::{ColumnType, Value};

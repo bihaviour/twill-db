@@ -65,8 +65,8 @@ using db = open("file://./local.db");   // pure-embedded, zero network
 const affected = db.exec("INSERT INTO notes VALUES (1, 'hello')");
 console.log(affected); // 1</code></pre>
 <div class="callout note">
-<p class="callout-title">DDL is autocommit-only</p>
-<p><code>CREATE</code>/<code>DROP TABLE</code> run only in autocommit; inside an explicit <code>transaction()</code> they fail with a transaction error. Row DML (<code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code>) is fully transactional. See the <a href="sql-reference.html">SQL reference</a> for the supported surface.</p>
+<p class="callout-title">DDL is transactional</p>
+<p><code>CREATE</code>/<code>ALTER</code>/<code>DROP TABLE</code> and <code>CREATE</code>/<code>DROP INDEX</code> work inside <code>transaction()</code> too: they stay private until it returns and roll back with its writes if it throws. Row DML (<code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code>) is fully transactional. See the <a href="sql-reference.html">SQL reference</a> for the supported surface.</p>
 </div>
 </section>
 
@@ -92,7 +92,7 @@ const some = db.query(
 <tr><td><code>number</code> (fractional)</td><td>float</td><td>Non-integer numbers bind as floats.</td></tr>
 <tr><td><code>bigint</code></td><td>integer</td><td>For values beyond the safe integer range.</td></tr>
 <tr><td><code>boolean</code></td><td>integer (<code>0</code>/<code>1</code>)</td><td><code>true</code> → <code>1</code>, <code>false</code> → <code>0</code>.</td></tr>
-<tr><td><code>string</code></td><td>string</td><td>Bound verbatim.</td></tr>
+<tr><td><code>string</code></td><td>string</td><td>Bound verbatim. Bind exact decimals for a <code>NUMERIC(p,s)</code> column as strings (<code>"19.99"</code>) — they are parsed exactly; results come back as exact strings, never floats.</td></tr>
 <tr><td><code>Uint8Array</code></td><td>blob</td><td>Carried base64-encoded across the ABI.</td></tr>
 <tr><td><code>number[]</code></td><td>vector</td><td>A numeric vector (joined as a comma list).</td></tr>
 <tr><td><code>null</code></td><td>null</td><td>Binds SQL <code>NULL</code>.</td></tr>
@@ -136,7 +136,7 @@ db.transaction((tx) =&gt; {
 });</code></pre>
 <div class="callout warning">
 <p class="callout-title">DDL inside a transaction is rejected</p>
-<p>Keep <code>CREATE</code>/<code>DROP TABLE</code> out of the transaction body — they run in autocommit only and will throw a transaction error inside <code>transaction()</code>.</p>
+<p>Schema changes may go in the transaction body: a <code>CREATE TABLE</code> plus its backfill commit together or not at all.</p>
 </div>
 </section>
 

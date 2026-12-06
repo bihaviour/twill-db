@@ -7,7 +7,7 @@
 //! the group, stamping every produced row version with the marker's commit LSN.
 //! Records after the last marker (an incomplete transaction) are discarded.
 
-use crate::catalog::{Column, ForeignKey, Policy, PolicyCommand, TableSchema};
+use crate::catalog::{Column, FkAction, ForeignKey, Policy, PolicyCommand, TableSchema};
 use crate::error::{EngineError, Result};
 use crate::value::{ColumnType, Value};
 use crate::vector::{IndexDef, IndexParams, Metric};
@@ -84,6 +84,18 @@ pub enum WalOp {
         table: String,
         enabled: bool,
     },
+    /// `ALTER TABLE <table> ADD [CONSTRAINT] FOREIGN KEY …` (#133): an additive
+    /// catalog fact; the existing rows were validated before it was logged.
+    AddForeignKey {
+        table: String,
+        fk: ForeignKey,
+    },
+    /// `ALTER TABLE <table> DROP CONSTRAINT <name>` (#133; foreign keys), also
+    /// emitted by `DROP TABLE … CASCADE` for each referencing constraint.
+    DropConstraint {
+        table: String,
+        name: String,
+    },
     Commit,
 }
 
@@ -103,6 +115,10 @@ const OP_DROP_VIEW: u8 = 13;
 const OP_CREATE_POLICY: u8 = 14;
 const OP_DROP_POLICY: u8 = 15;
 const OP_SET_RLS: u8 = 16;
+// #133 foreign-key ops. Deliberately numbered away from the dense 1..=16 run so
+// op tags added concurrently by other work cannot collide with them silently.
+const OP_ADD_FOREIGN_KEY: u8 = 40;
+const OP_DROP_CONSTRAINT: u8 = 41;
 
 impl WalOp {
     pub fn encode(&self) -> WalRecord {
@@ -171,9 +187,38 @@ impl WalOp {
                         put_str(&mut b, col);
                     }
                 }
+                // #133: per-FK referential actions follow the 6D extras, parallel
+                // to the FK section. A record written before #133 ends after the
+                // uniques; decode treats that as `NO ACTION` for every FK.
+                put_u32(&mut b, schema.foreign_keys.len() as u32);
+                for fk in &schema.foreign_keys {
+                    b.push(fk.on_delete.tag());
+                    b.push(fk.on_update.tag());
+                }
             }
             WalOp::DropTable { name } => {
                 b.push(OP_DROP);
+                put_str(&mut b, name);
+            }
+            WalOp::AddForeignKey { table, fk } => {
+                b.push(OP_ADD_FOREIGN_KEY);
+                put_str(&mut b, table);
+                put_str(&mut b, &fk.name);
+                put_str(&mut b, &fk.foreign_table);
+                put_u32(&mut b, fk.columns.len() as u32);
+                for c in &fk.columns {
+                    put_str(&mut b, c);
+                }
+                put_u32(&mut b, fk.foreign_columns.len() as u32);
+                for c in &fk.foreign_columns {
+                    put_str(&mut b, c);
+                }
+                b.push(fk.on_delete.tag());
+                b.push(fk.on_update.tag());
+            }
+            WalOp::DropConstraint { table, name } => {
+                b.push(OP_DROP_CONSTRAINT);
+                put_str(&mut b, table);
                 put_str(&mut b, name);
             }
             WalOp::CreateIndex { def } => {
@@ -344,6 +389,11 @@ fn decode_catalog_op(tag: u8, c: &mut Cursor) -> Result<WalOp> {
             table: c.str()?,
             enabled: c.u8()? != 0,
         },
+        OP_ADD_FOREIGN_KEY => decode_add_foreign_key(c)?,
+        OP_DROP_CONSTRAINT => WalOp::DropConstraint {
+            table: c.str()?,
+            name: c.str()?,
+        },
         other => return Err(EngineError::internal(format!("bad WAL op tag {other}"))),
     })
 }
@@ -352,8 +402,9 @@ fn decode_catalog_op(tag: u8, c: &mut Cursor) -> Result<WalOp> {
 fn decode_create(c: &mut Cursor) -> Result<WalOp> {
     let name = c.str()?;
     let mut columns = decode_columns(c)?;
-    let foreign_keys = decode_foreign_keys(c)?;
+    let mut foreign_keys = decode_foreign_keys(c)?;
     let (checks, uniques) = decode_table_extras(c, &mut columns)?;
+    decode_fk_actions(c, &mut foreign_keys)?;
     Ok(WalOp::CreateTable {
         schema: TableSchema {
             name,
@@ -508,9 +559,52 @@ fn decode_foreign_keys(c: &mut Cursor) -> Result<Vec<ForeignKey>> {
             columns,
             foreign_table,
             foreign_columns,
+            // Overwritten by the trailing #133 action section when present.
+            on_delete: FkAction::NoAction,
+            on_update: FkAction::NoAction,
         });
     }
     Ok(foreign_keys)
+}
+
+/// Decode an `AddForeignKey` op body (#133): table + one FK with its actions.
+fn decode_add_foreign_key(c: &mut Cursor) -> Result<WalOp> {
+    let table = c.str()?;
+    let name = c.str()?;
+    let foreign_table = c.str()?;
+    let columns = decode_str_list(c)?;
+    let foreign_columns = decode_str_list(c)?;
+    let on_delete = FkAction::from_tag(c.u8()?);
+    let on_update = FkAction::from_tag(c.u8()?);
+    Ok(WalOp::AddForeignKey {
+        table,
+        fk: ForeignKey {
+            name,
+            columns,
+            foreign_table,
+            foreign_columns,
+            on_delete,
+            on_update,
+        },
+    })
+}
+
+/// Decode the #133 per-FK action section, if present. A record written before
+/// #133 is exhausted here, leaving every FK at its `NO ACTION` default.
+fn decode_fk_actions(c: &mut Cursor, fks: &mut [ForeignKey]) -> Result<()> {
+    if c.at_end() {
+        return Ok(());
+    }
+    let n = c.u32()? as usize;
+    for i in 0..n {
+        let on_delete = FkAction::from_tag(c.u8()?);
+        let on_update = FkAction::from_tag(c.u8()?);
+        if let Some(fk) = fks.get_mut(i) {
+            fk.on_delete = on_delete;
+            fk.on_update = on_update;
+        }
+    }
+    Ok(())
 }
 
 /// Decode a count-prefixed list of strings.
@@ -543,11 +637,19 @@ fn put_opt_str(b: &mut Vec<u8>, s: Option<&str>) {
         None => b.push(0),
     }
 }
-/// Column type codec: the affinity tag, plus the dimension for `vector(n)`.
+/// Column type codec: the affinity tag, plus the dimension for `vector(n)` or
+/// the `(precision, scale)` typmod for `numeric` (precision 0 = unconstrained).
+/// Tag 5 is new with #135; logs written before it never contain it.
 fn put_coltype(b: &mut Vec<u8>, ty: ColumnType) {
     b.push(ty.tag());
-    if let ColumnType::Vector(d) = ty {
-        put_u32(b, d);
+    match ty {
+        ColumnType::Vector(d) => put_u32(b, d),
+        ColumnType::Numeric(tm) => {
+            let (p, s) = tm.unwrap_or((0, 0));
+            put_u32(b, p as u32);
+            put_u32(b, s as u32);
+        }
+        _ => {}
     }
 }
 fn put_value(b: &mut Vec<u8>, v: &Value) {
@@ -576,6 +678,12 @@ fn put_value(b: &mut Vec<u8>, v: &Value) {
             for x in vec {
                 b.extend_from_slice(&x.to_le_bytes());
             }
+        }
+        // Exact decimal as its canonical text (lossless, scale-preserving).
+        // Value tag 6 is new with #135; older logs never contain it.
+        Value::Numeric(d) => {
+            b.push(6);
+            put_str(b, &d.to_string());
         }
     }
 }
@@ -639,6 +747,12 @@ impl<'a> Cursor<'a> {
                 }
                 Value::Vector(v)
             }
+            6 => {
+                let s = self.str()?;
+                let d = crate::decimal::Decimal::parse(&s)
+                    .map_err(|_| EngineError::internal("bad numeric in WAL"))?;
+                Value::Numeric(d)
+            }
             other => return Err(EngineError::internal(format!("bad value tag {other}"))),
         })
     }
@@ -648,8 +762,96 @@ impl<'a> Cursor<'a> {
         let tag = self.u8()?;
         if tag == 4 {
             Ok(ColumnType::Vector(self.u32()?))
+        } else if tag == 5 {
+            let (p, s) = (self.u32()?, self.u32()?);
+            Ok(ColumnType::Numeric((p > 0).then_some((p as u16, s as u16))))
         } else {
             Ok(ColumnType::from_tag(tag))
         }
+    }
+}
+
+#[cfg(test)]
+mod numeric_tests {
+    //! #135: the NUMERIC column type and value codecs are additive — new tags
+    //! round-trip exactly, and a pre-#135 record (where a NUMERIC column was
+    //! recorded with the REAL tag) still decodes, keeping REAL affinity.
+    use super::*;
+    use crate::catalog::Column;
+    use crate::decimal::Decimal;
+
+    fn column(name: &str, ty: ColumnType) -> Column {
+        Column {
+            name: name.to_string(),
+            ty,
+            primary_key: false,
+            not_null: false,
+            unique: false,
+            autoincrement: false,
+            default_sql: None,
+        }
+    }
+
+    #[test]
+    fn numeric_type_and_value_round_trip() {
+        let schema = TableSchema {
+            name: "t".into(),
+            columns: vec![
+                column("a", ColumnType::Numeric(Some((10, 2)))),
+                column("b", ColumnType::Numeric(None)),
+                column("c", ColumnType::Vector(3)),
+            ],
+            foreign_keys: vec![],
+            checks: vec![],
+            uniques: vec![],
+            rls_enabled: false,
+            policies: vec![],
+        };
+        let rec = WalOp::CreateTable { schema }.encode();
+        let WalOp::CreateTable { schema } = WalOp::decode(&rec.bytes).unwrap() else {
+            panic!("not a CreateTable");
+        };
+        let tys: Vec<ColumnType> = schema.columns.iter().map(|c| c.ty).collect();
+        assert_eq!(
+            tys,
+            vec![
+                ColumnType::Numeric(Some((10, 2))),
+                ColumnType::Numeric(None),
+                ColumnType::Vector(3)
+            ]
+        );
+
+        let d = Decimal::parse("-123456789012345678901234567890.1200").unwrap();
+        let rec = WalOp::Insert {
+            table: "t".into(),
+            vid: 7,
+            values: vec![Value::Numeric(d), Value::Null, Value::Int(1)],
+        }
+        .encode();
+        let WalOp::Insert { values, .. } = WalOp::decode(&rec.bytes).unwrap() else {
+            panic!("not an Insert");
+        };
+        // Exact digits and the original scale survive.
+        assert_eq!(
+            values[0].render().as_deref(),
+            Some("-123456789012345678901234567890.1200")
+        );
+        assert!(values[1].is_null());
+    }
+
+    #[test]
+    fn pre_numeric_record_keeps_real_affinity() {
+        // A CreateTable as written before #135 (and before FK support): one
+        // `amt NUMERIC(10,2)` column recorded with the REAL tag (1).
+        let mut b = vec![OP_CREATE];
+        put_str(&mut b, "legacy");
+        put_u32(&mut b, 1);
+        put_str(&mut b, "amt");
+        b.push(ColumnType::Real.tag());
+        b.push(0);
+        let WalOp::CreateTable { schema } = WalOp::decode(&b).unwrap() else {
+            panic!("not a CreateTable");
+        };
+        assert_eq!(schema.columns[0].ty, ColumnType::Real);
     }
 }

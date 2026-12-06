@@ -4,12 +4,12 @@
 //! from opening multiple handles to the shared [`Database`].
 
 use crate::db::{commit_error, Database};
+use crate::ddl::DdlOverlay;
 use crate::error::{EngineError, Result};
 use crate::exec::{run_delete, run_insert, run_select_tuned, run_update, ResultSet, WriteCtx};
 use crate::session::SessionContext;
 use crate::sql::{self, SessionSet, Stmt};
 use crate::value::{ColumnType, Value};
-use crate::vector::{IndexDef, IndexParams};
 use crate::wal::WalOp;
 use std::ffi::CString;
 use std::os::raw::c_char;
@@ -31,6 +31,10 @@ struct Txn {
     /// (inserted / deleted vids) when the savepoint was set, so `ROLLBACK TO`
     /// can restore it.
     savepoints: Vec<Savepoint>,
+    /// The transaction's private copy-on-write store, created by its first DDL
+    /// statement (#136). While set, every statement of this transaction runs
+    /// against it instead of the shared store; `COMMIT` swaps it in.
+    ddl: Option<Box<DdlOverlay>>,
 }
 
 struct Savepoint {
@@ -40,6 +44,10 @@ struct Savepoint {
     /// Length of the buffered WAL op list at savepoint time — `ROLLBACK TO`
     /// truncates back to it so rolled-back ops never reach the durable commit.
     wal_len: usize,
+    /// The transaction's DDL overlay as it stood at the savepoint (a cheap
+    /// copy-on-write clone), or `None` if the savepoint predates the first DDL —
+    /// `ROLLBACK TO` then discards the overlay entirely (#136).
+    overlay: Option<Box<DdlOverlay>>,
 }
 
 pub struct Connection {
@@ -88,6 +96,11 @@ pub struct CatalogForeignKey {
     pub columns: Vec<String>,
     pub foreign_table: String,
     pub foreign_columns: Vec<String>,
+    /// `ON DELETE` action as SQL (`NO ACTION`, `RESTRICT`, `CASCADE`,
+    /// `SET NULL`, `SET DEFAULT`) — enforced since #133.
+    pub on_delete: String,
+    /// `ON UPDATE` action as SQL (same spellings as `on_delete`).
+    pub on_update: String,
 }
 
 /// A reflected column: its Postgres type name plus key / nullability flags.
@@ -159,37 +172,21 @@ fn pg_type_name(ty: ColumnType) -> &'static str {
         ColumnType::Text => "text",
         ColumnType::Blob => "bytea",
         ColumnType::Vector(_) => "text",
+        ColumnType::Numeric(_) => "numeric",
     }
-}
-
-/// Whether registering view `new_name` with body `query` would create a cycle in
-/// the view-dependency graph (direct or transitive self-reference). Every stored
-/// view is acyclic by this check, so query-time view expansion always terminates.
-fn view_would_cycle(
-    store: &crate::store::Store,
-    new_name: &str,
-    query: &crate::sql::SelectStmt,
-) -> bool {
-    let mut stack = sql::referenced_relations(query);
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    while let Some(n) = stack.pop() {
-        if n.eq_ignore_ascii_case(new_name) {
-            return true;
-        }
-        if !seen.insert(n.to_ascii_lowercase()) {
-            continue;
-        }
-        if let Some(view_query) = store.view(&n) {
-            stack.extend(sql::referenced_relations(view_query));
-        }
-    }
-    false
 }
 
 impl Connection {
+    /// Open the database named by `url`. A `?mode=ro` parameter opens a
+    /// read-only snapshot instead (see [`Connection::open_read_only`]); the rest
+    /// of the URL selects the backend as usual.
     pub fn open(url: &str) -> Result<Connection> {
+        let (base, read_only) = crate::readonly::split_mode(url)?;
+        if read_only {
+            return Connection::open_read_only(&base);
+        }
         Ok(Connection {
-            db: Database::open(url)?,
+            db: Database::open(&base)?,
             txn: None,
             last_error: CString::default(),
             last_changes: 0,
@@ -197,6 +194,44 @@ impl Connection {
             vector_ef_search: None,
             session: SessionContext::default(),
         })
+    }
+
+    /// Open `url` as a **read-only snapshot** (#142) — the reusable entry point
+    /// for operator tooling (ad-hoc SQL, `twilldb dump`, backups) against a live
+    /// database. No writer fence is acquired and no mutating storage call is
+    /// made, so the live writer is neither fenced nor blocked. Reads see the
+    /// latest durable commit as of open time (a fixed snapshot; reopen to
+    /// refresh). DML, DDL and branch create/delete are rejected with
+    /// [`crate::EngineStatus::ErrTxn`]. Equivalent to [`Connection::open`] with
+    /// `?mode=ro`. Branch addresses (`#branch=`) are not supported read-only.
+    pub fn open_read_only(url: &str) -> Result<Connection> {
+        let (base, _) = crate::readonly::split_mode(url)?;
+        if base.contains("#branch=") {
+            return Err(EngineError::misuse(
+                "read-only opens of a branch are not supported; open the base database",
+            ));
+        }
+        Ok(Connection {
+            db: Database::open_read_only(&base)?,
+            txn: None,
+            last_error: CString::default(),
+            last_changes: 0,
+            last_lsn: 0,
+            vector_ef_search: None,
+            session: SessionContext::default(),
+        })
+    }
+
+    /// Whether this connection is a read-only snapshot (see
+    /// [`Connection::open_read_only`]).
+    pub fn is_read_only(&self) -> bool {
+        self.db.is_read_only()
+    }
+
+    /// The committed LSN this connection's database reflects — for a read-only
+    /// snapshot, the fixed LSN it was opened at.
+    pub fn committed_lsn(&self) -> u64 {
+        self.db.committed_lsn()
     }
 
     pub fn in_transaction(&self) -> bool {
@@ -228,13 +263,21 @@ impl Connection {
         self.db.stats()
     }
 
+    /// Every table schema this connection can see: its own uncommitted DDL
+    /// overlay inside a DDL transaction (#136), else the shared catalog.
+    fn schemas(&self) -> Vec<crate::catalog::TableSchema> {
+        match self.txn.as_ref().and_then(|t| t.ddl.as_ref()) {
+            Some(ov) => ov.store.table_schemas(),
+            None => self.db.catalog(),
+        }
+    }
+
     /// Reflect the catalog (tables + columns) for wire-protocol introspection
     /// (e.g. the pgwire server answering a PostgREST schema-cache query). Returns
     /// tables sorted by name, each column carrying its Postgres type name and
     /// key/nullability flags.
     pub fn catalog(&self) -> Vec<CatalogTable> {
-        self.db
-            .catalog()
+        self.schemas()
             .into_iter()
             .map(|s| CatalogTable {
                 name: s.name,
@@ -262,6 +305,8 @@ impl Connection {
                         columns: fk.columns,
                         foreign_table: fk.foreign_table,
                         foreign_columns: fk.foreign_columns,
+                        on_delete: fk.on_delete.as_sql().to_string(),
+                        on_update: fk.on_update.as_sql().to_string(),
                     })
                     .collect(),
             })
@@ -274,7 +319,7 @@ impl Connection {
     /// reflection from this.
     pub fn policies(&self) -> Vec<CatalogPolicy> {
         let mut out: Vec<CatalogPolicy> = Vec::new();
-        for s in self.db.catalog() {
+        for s in self.schemas() {
             for p in &s.policies {
                 out.push(CatalogPolicy {
                     table: s.name.clone(),
@@ -292,8 +337,7 @@ impl Connection {
 
     /// Whether row-level security is enabled on `table` (Phase 7 reflection).
     pub fn rls_enabled(&self, table: &str) -> bool {
-        self.db
-            .catalog()
+        self.schemas()
             .iter()
             .find(|s| s.name.eq_ignore_ascii_case(table))
             .map(|s| s.rls_enabled)
@@ -306,6 +350,9 @@ impl Connection {
     /// changes), so it must not be called inside an active transaction. Writes
     /// to the returned connection are isolated from the base and any siblings.
     pub fn branch(&self, name: &str) -> Result<Connection> {
+        if self.db.is_read_only() {
+            return Err(crate::readonly::write_rejected("CREATE BRANCH"));
+        }
         if self.txn.is_some() {
             return Err(EngineError::txn(
                 "cannot branch inside an active transaction",
@@ -339,6 +386,11 @@ impl Connection {
     /// or [`Connection::create_branch`]); an unknown branch is an error. Used by
     /// the management CLI to address a branch (`<url>#branch=<id>`).
     pub fn open_branch(url: &str, branch: BranchId) -> Result<Connection> {
+        if crate::readonly::split_mode(url)?.1 {
+            return Err(EngineError::misuse(
+                "read-only opens of a branch are not supported; open the base database",
+            ));
+        }
         Ok(Connection {
             db: Database::open_branch(url, branch)?,
             txn: None,
@@ -356,6 +408,9 @@ impl Connection {
     /// CLI's `branch create`) that only need the identifier. Same rules as
     /// [`Connection::branch`]: not inside a transaction, not a branch-of-branch.
     pub fn create_branch(&self, name: &str) -> Result<BranchId> {
+        if self.db.is_read_only() {
+            return Err(crate::readonly::write_rejected("CREATE BRANCH"));
+        }
         if self.txn.is_some() {
             return Err(EngineError::txn(
                 "cannot branch inside an active transaction",
@@ -383,6 +438,9 @@ impl Connection {
     /// children. A read-through to [`twill_storage::Storage::delete_branch`] —
     /// the management CLI's `branch delete`.
     pub fn delete_branch(&self, branch: BranchId) -> Result<()> {
+        if self.db.is_read_only() {
+            return Err(crate::readonly::write_rejected("DELETE BRANCH"));
+        }
         block_on(self.db.storage.delete_branch(branch)).map_err(commit_error)
     }
 
@@ -427,6 +485,11 @@ impl Connection {
         // SETs never reach another's statements (the executor reads only what is
         // installed here, synchronously, before it runs).
         crate::exec::install_session(&self.session);
+        if self.db.is_read_only() {
+            if let Some(verb) = crate::readonly::write_verb(stmt) {
+                return Err(crate::readonly::write_rejected(verb));
+            }
+        }
         match stmt {
             // Session-context mutations apply to *subsequent* statements.
             Stmt::SetSession(set) => {
@@ -459,9 +522,15 @@ impl Connection {
             }
             Stmt::Select(sel) => {
                 let (snapshot, writer) = self.read_snapshot();
-                let store = self.db.store.read().unwrap();
-                let rs =
-                    run_select_tuned(&store, sel, snapshot, writer, params, self.vector_ef_search)?;
+                let ef = self.vector_ef_search;
+                let rs = match self.txn.as_ref().and_then(|t| t.ddl.as_ref()) {
+                    // Inside a DDL transaction, read its own overlay (#136).
+                    Some(ov) => run_select_tuned(&ov.store, sel, snapshot, writer, params, ef)?,
+                    None => {
+                        let store = self.db.store.read().unwrap();
+                        run_select_tuned(&store, sel, snapshot, writer, params, ef)?
+                    }
+                };
                 self.last_changes = 0;
                 Ok(rs)
             }
@@ -499,6 +568,16 @@ impl Connection {
                     rows: vec![vec![Value::Text(value)]],
                 })
             }
+            Stmt::Show(name) if name.eq_ignore_ascii_case("transaction_read_only") => {
+                // Postgres' GUC: lets a binding confirm a `mode=ro` open took
+                // effect (an engine predating #142 answers "" here).
+                let on = if self.db.is_read_only() { "on" } else { "off" };
+                Ok(ResultSet {
+                    columns: vec![name.to_string()],
+                    types: vec![ColumnType::Text],
+                    rows: vec![vec![Value::Text(on.to_string())]],
+                })
+            }
             Stmt::Show(name) => Ok(show_result(name)),
             Stmt::Explain(inner) => Ok(explain_result(inner)),
         }
@@ -510,14 +589,29 @@ impl Connection {
         if self.txn.is_some() {
             return Err(EngineError::txn("a transaction is already active"));
         }
-        self.txn = Some(Txn {
+        self.txn = Some(self.new_txn());
+        Ok(())
+    }
+
+    fn new_txn(&self) -> Txn {
+        Txn {
             snapshot: self.db.committed_lsn(),
             writer: false,
             wal_ops: Vec::new(),
             owner: crate::db::next_owner(),
             savepoints: Vec::new(),
-        });
-        Ok(())
+            ddl: None,
+        }
+    }
+
+    /// Discard a transaction's effects: its DDL overlay (if any) and its pending
+    /// versions in the shared store, then free the write lane.
+    fn abort_txn(&mut self, txn: Txn) {
+        if txn.writer {
+            drop(txn.ddl);
+            self.db.store.write().unwrap().rollback_owner(txn.owner);
+            self.db.lane.release();
+        }
     }
 
     pub fn commit(&mut self) -> Result<()> {
@@ -533,10 +627,7 @@ impl Connection {
             .txn
             .take()
             .ok_or_else(|| EngineError::txn("no active transaction to roll back"))?;
-        if txn.writer {
-            self.db.store.write().unwrap().rollback_owner(txn.owner);
-            self.db.lane.release();
-        }
+        self.abort_txn(txn);
         Ok(())
     }
 
@@ -547,13 +638,21 @@ impl Connection {
             .txn
             .as_mut()
             .ok_or_else(|| EngineError::txn("SAVEPOINT requires an active transaction"))?;
-        let (inserted, deleted) = self.db.store.read().unwrap().pending_snapshot(txn.owner);
+        let (inserted, deleted, overlay) = match &txn.ddl {
+            // The overlay clone captures the pending rows too.
+            Some(ov) => (Default::default(), Default::default(), Some(ov.clone())),
+            None => {
+                let (i, d) = self.db.store.read().unwrap().pending_snapshot(txn.owner);
+                (i, d, None)
+            }
+        };
         let wal_len = txn.wal_ops.len();
         txn.savepoints.push(Savepoint {
             name: name.to_string(),
             inserted,
             deleted,
             wal_len,
+            overlay,
         });
         Ok(())
     }
@@ -586,8 +685,15 @@ impl Connection {
             .iter()
             .rposition(|s| s.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| EngineError::txn(format!("no such savepoint: {name}")))?;
-        if txn.writer {
-            let sp = &txn.savepoints[at];
+        let sp = &txn.savepoints[at];
+        if let Some(ov) = &sp.overlay {
+            // Savepoint set after the first DDL: restore the overlay as it was.
+            txn.ddl = Some(ov.clone());
+        } else if txn.writer {
+            // Savepoint predates any DDL: drop the overlay (undoing every DDL and
+            // post-DDL write), then trim the pre-DDL pending rows in the shared
+            // store, which the overlay never touched.
+            txn.ddl = None;
             self.db.store.write().unwrap().rollback_to_savepoint(
                 txn.owner,
                 &sp.inserted,
@@ -606,6 +712,9 @@ impl Connection {
     /// coordinator takes over the write lane (releasing it after enqueue) and, on
     /// failure, discards this transaction's pending versions.
     fn finish_commit(&mut self, txn: Txn) -> Result<()> {
+        if txn.ddl.is_some() {
+            return self.finish_ddl_commit(txn);
+        }
         if txn.writer {
             if !txn.wal_ops.is_empty() {
                 let mut records: Vec<WalRecord> =
@@ -621,6 +730,53 @@ impl Connection {
         Ok(())
     }
 
+    /// Commit a transaction that ran DDL (#136). It holds the write lane and the
+    /// group-commit pipeline is quiesced (since its first DDL), so it appends its
+    /// mixed catalog + row ops directly as one batch with one `Commit` marker,
+    /// then — only once durable — swaps its overlay in as the shared store.
+    fn finish_ddl_commit(&mut self, mut txn: Txn) -> Result<()> {
+        let ov = *txn.ddl.take().unwrap();
+        // Release savepoint clones so the overlay's tables are uniquely owned
+        // once the old shared store is dropped (no copy-on-write at publish).
+        txn.savepoints.clear();
+        if txn.wal_ops.is_empty() {
+            // Only no-op DDL (e.g. IF NOT EXISTS hits): nothing to publish.
+            self.abort_txn(txn);
+            return Ok(());
+        }
+        let mut records: Vec<WalRecord> = txn.wal_ops.iter().map(|op| op.encode()).collect();
+        records.push(WalOp::Commit.encode());
+        let appended = block_on(self.db.storage.append_wal(&self.db.token, &records));
+        let commit_lsn = match appended {
+            Ok(l) => l.0,
+            Err(e) => {
+                drop(ov);
+                self.abort_txn(txn);
+                return Err(commit_error(e));
+            }
+        };
+        {
+            let mut store = self.db.store.write().unwrap();
+            let old = std::mem::replace(&mut *store, ov.store);
+            drop(old);
+            store.finalize_owner(txn.owner, commit_lsn);
+            for name in &ov.touched {
+                if let Some(t) = store.table_mut(name) {
+                    t.schema_lsn = commit_lsn;
+                }
+            }
+            store.committed_lsn = store.committed_lsn.max(commit_lsn);
+        }
+        // VH-1: checkpoint freshly built vector indexes as pages while the lane
+        // is still held (an exclusive, consistent point at the committed head).
+        for name in &ov.created_indexes {
+            self.db.checkpoint_vector_index(name, commit_lsn);
+        }
+        self.db.lane.release();
+        self.last_lsn = commit_lsn as i64;
+        Ok(())
+    }
+
     fn ensure_writer(&mut self) {
         if !self.txn.as_ref().unwrap().writer {
             self.db.lane.acquire();
@@ -633,13 +789,7 @@ impl Connection {
     fn exec_dml(&mut self, stmt: &Stmt, params: &[Value]) -> Result<ResultSet> {
         let implicit = self.txn.is_none();
         if implicit {
-            self.txn = Some(Txn {
-                snapshot: self.db.committed_lsn(),
-                writer: false,
-                wal_ops: Vec::new(),
-                owner: crate::db::next_owner(),
-                savepoints: Vec::new(),
-            });
+            self.txn = Some(self.new_txn());
         }
         self.ensure_writer();
         let wc = WriteCtx {
@@ -648,53 +798,81 @@ impl Connection {
             params,
         };
 
+        let table = match stmt {
+            Stmt::Insert { table, .. }
+            | Stmt::Update { table, .. }
+            | Stmt::Delete { table, .. } => table.as_str(),
+            _ => unreachable!(),
+        };
+        // Run against the transaction's DDL overlay when it has one (#136), else
+        // the shared store; the guard is scoped so it drops before any commit.
         let result = {
-            let mut store = self.db.store.write().unwrap();
-            match stmt {
-                Stmt::Insert {
-                    table,
-                    columns,
-                    source,
-                    on_conflict,
-                    returning,
-                } => run_insert(
-                    &mut store,
-                    table,
-                    columns,
-                    source,
-                    on_conflict,
-                    returning.as_deref(),
-                    &wc,
-                ),
-                Stmt::Update {
-                    table,
-                    sets,
-                    from,
-                    filter,
-                    returning,
-                } => run_update(
-                    &mut store,
-                    table,
-                    sets,
-                    from.as_ref(),
-                    filter,
-                    returning.as_deref(),
-                    &wc,
-                ),
-                Stmt::Delete {
-                    table,
-                    using,
-                    filter,
-                    returning,
-                } => run_delete(
-                    &mut store,
-                    table,
-                    using.as_ref(),
-                    filter,
-                    returning.as_deref(),
-                    &wc,
-                ),
-                _ => unreachable!(),
+            let mut shared;
+            let store: &mut crate::store::Store = match self.txn.as_mut().unwrap().ddl.as_mut() {
+                Some(ov) => &mut ov.store,
+                None => {
+                    shared = self.db.store.write().unwrap();
+                    &mut shared
+                }
+            };
+            // An autocommit statement resolves the schema when it runs (after
+            // the lane), so only an explicit transaction can hold a stale one.
+            let schema_check = if implicit {
+                Ok(())
+            } else {
+                crate::ddl::check_schema_conflict(store, table, wc.snapshot)
+            };
+            match schema_check {
+                Err(e) => Err(e),
+                Ok(()) => match stmt {
+                    Stmt::Insert {
+                        table,
+                        columns,
+                        source,
+                        on_conflict,
+                        returning,
+                    } => run_insert(
+                        store,
+                        table,
+                        columns,
+                        source,
+                        on_conflict,
+                        returning.as_deref(),
+                        &wc,
+                    ),
+                    Stmt::Update {
+                        table,
+                        sets,
+                        from,
+                        filter,
+                        returning,
+                    } => run_update(
+                        store,
+                        table,
+                        sets,
+                        from.as_ref(),
+                        filter,
+                        returning.as_deref(),
+                        &wc,
+                    ),
+                    Stmt::Delete {
+                        table,
+                        using,
+                        filter,
+                        returning,
+                    } => run_delete(
+                        store,
+                        table,
+                        using.as_ref(),
+                        filter,
+                        returning.as_deref(),
+                        &wc,
+                    ),
+                    _ => unreachable!(),
+                }
+                // Foreign keys (#133): referential actions + checks run after the
+                // statement applied; on failure the statement is undone in place.
+                .and_then(|mut m| crate::fk::enforce(store, &mut m.wal, &wc).map(|()| m)),
             }
         };
 
@@ -724,509 +902,47 @@ impl Connection {
         }
     }
 
-    // ---- DDL (autocommit only in Phase 1) -------------------------------
+    // ---- DDL (transactional, #136) ---------------------------------------
 
+    /// Run a DDL statement. Inside an explicit transaction it joins that
+    /// transaction (private until `COMMIT`, undone by `ROLLBACK`); in autocommit
+    /// it runs as its own one-statement transaction. See [`crate::ddl`].
     fn exec_ddl(&mut self, stmt: &Stmt) -> Result<()> {
-        if self.txn.is_some() {
-            return Err(EngineError::txn(
-                "DDL is only supported in autocommit (not inside a transaction) in Phase 1",
-            ));
+        let implicit = self.txn.is_none();
+        if implicit {
+            self.txn = Some(self.new_txn());
         }
-        self.db.lane.acquire();
-        // DDL is autocommit and appends directly (not via the group-commit
-        // coordinator), so drain any in-flight commits first: holding the lane
-        // blocks new ones from starting, and quiesce waits for those already
-        // queued, giving DDL a consistent, exclusive point to run.
-        self.db.group_commit.quiesce();
-        let res = self.do_ddl(stmt);
-        self.db.lane.release();
+        let res = self.ddl_in_txn(stmt, implicit);
         self.last_changes = 0;
-        if let Ok(Some(lsn)) = &res {
-            self.last_lsn = *lsn as i64;
+        if implicit {
+            let txn = self.txn.take().unwrap();
+            match res {
+                Ok(()) => self.finish_commit(txn)?,
+                Err(e) => {
+                    self.abort_txn(txn);
+                    return Err(e);
+                }
+            }
         }
-        res.map(|_| ())
+        res
     }
 
-    /// Resolve parsed foreign keys into catalog form: default the referenced
-    /// columns to the referenced table's primary key, validate the column counts
-    /// agree, and synthesize a `<table>_<cols>_fkey` name when none was declared.
-    /// The engine does not enforce referential integrity in this phase; FKs are
-    /// metadata for the pgwire server to reflect into PostgREST's schema cache.
-    fn resolve_foreign_keys(
-        &self,
-        table: &str,
-        local_columns: &[crate::catalog::Column],
-        specs: &[crate::sql::ForeignKeySpec],
-    ) -> Result<Vec<crate::catalog::ForeignKey>> {
-        let store = self.db.store.read().unwrap();
-        // The primary-key column(s) of a referenced table — looked up in the
-        // store, or among the columns being created for a self-reference.
-        let referenced_pk = |ft: &str| -> Option<Vec<String>> {
-            let pk_of = |cols: &[crate::catalog::Column]| -> Vec<String> {
-                cols.iter()
-                    .filter(|c| c.primary_key)
-                    .map(|c| c.name.clone())
-                    .collect()
-            };
-            let pk = if ft.eq_ignore_ascii_case(table) {
-                pk_of(local_columns)
-            } else {
-                pk_of(&store.table(ft)?.schema.columns)
-            };
-            (!pk.is_empty()).then_some(pk)
-        };
-
-        let mut out = Vec::with_capacity(specs.len());
-        for fk in specs {
-            let foreign_columns = if fk.foreign_columns.is_empty() {
-                referenced_pk(&fk.foreign_table).ok_or_else(|| {
-                    EngineError::sql(format!(
-                        "foreign key on {table} references {} which has no known primary key",
-                        fk.foreign_table
-                    ))
-                })?
-            } else {
-                fk.foreign_columns.clone()
-            };
-            if foreign_columns.len() != fk.columns.len() {
-                return Err(EngineError::sql(format!(
-                    "foreign key on {table}: {} local column(s) reference {} column(s)",
-                    fk.columns.len(),
-                    foreign_columns.len()
-                )));
-            }
-            let name = fk
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("{table}_{}_fkey", fk.columns.join("_")));
-            out.push(crate::catalog::ForeignKey {
-                name,
-                columns: fk.columns.clone(),
-                foreign_table: fk.foreign_table.clone(),
-                foreign_columns,
-            });
+    fn ddl_in_txn(&mut self, stmt: &Stmt, implicit: bool) -> Result<()> {
+        self.ensure_writer();
+        let txn = self.txn.as_mut().unwrap();
+        if txn.ddl.is_none() {
+            // Holding the lane blocks new commits from starting; quiesce waits for
+            // those already queued so every other transaction's pending versions
+            // are finalized in the shared store before we take our private copy.
+            self.db.group_commit.quiesce();
+            txn.ddl = Some(Box::new(DdlOverlay::new(&self.db.store.read().unwrap())));
         }
-        Ok(out)
-    }
-
-    fn do_ddl(&self, stmt: &Stmt) -> Result<Option<u64>> {
-        match stmt {
-            Stmt::CreateTable {
-                name,
-                columns,
-                foreign_keys,
-                primary_key,
-                uniques,
-                checks,
-                if_not_exists,
-            } => {
-                if self.db.store.read().unwrap().has_table(name) {
-                    if *if_not_exists {
-                        return Ok(None);
-                    }
-                    return Err(EngineError::sql(format!("table {name} already exists")));
-                }
-                let mut cols: Vec<crate::catalog::Column> = columns
-                    .iter()
-                    .map(|c| crate::catalog::Column {
-                        name: c.name.clone(),
-                        ty: c.ty,
-                        primary_key: c.primary_key,
-                        not_null: c.not_null,
-                        unique: c.unique,
-                        autoincrement: c.autoincrement,
-                        default_sql: c.default_sql.clone(),
-                    })
-                    .collect();
-                // Fold a table-level PRIMARY KEY (cols) into the columns (a column
-                // listed there is primary-key and implicitly NOT NULL).
-                for pk in primary_key {
-                    let idx = cols
-                        .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(pk))
-                        .ok_or_else(|| {
-                            EngineError::sql(format!("PRIMARY KEY references unknown column {pk}"))
-                        })?;
-                    cols[idx].primary_key = true;
-                    cols[idx].not_null = true;
-                }
-                let fks = self.resolve_foreign_keys(name, &cols, foreign_keys)?;
-                let schema = crate::catalog::TableSchema {
-                    name: name.clone(),
-                    columns: cols,
-                    foreign_keys: fks,
-                    checks: checks.clone(),
-                    uniques: uniques.clone(),
-                    rls_enabled: false,
-                    policies: Vec::new(),
-                };
-                let records = vec![
-                    WalOp::CreateTable {
-                        schema: schema.clone(),
-                    }
-                    .encode(),
-                    WalOp::Commit.encode(),
-                ];
-                let commit_lsn = block_on(self.db.storage.append_wal(&self.db.token, &records))
-                    .map_err(commit_error)?;
-                let mut store = self.db.store.write().unwrap();
-                store.insert_table(schema);
-                store.committed_lsn = store.committed_lsn.max(commit_lsn.0);
-                Ok(Some(commit_lsn.0))
-            }
-            Stmt::AlterTable { table, action } => self.do_alter(table, action),
-            Stmt::DropTable { name, if_exists } => {
-                if !self.db.store.read().unwrap().has_table(name) {
-                    if *if_exists {
-                        return Ok(None);
-                    }
-                    return Err(EngineError::sql(format!("no such table: {name}")));
-                }
-                let records = vec![
-                    WalOp::DropTable { name: name.clone() }.encode(),
-                    WalOp::Commit.encode(),
-                ];
-                let commit_lsn = block_on(self.db.storage.append_wal(&self.db.token, &records))
-                    .map_err(commit_error)?;
-                let mut store = self.db.store.write().unwrap();
-                store.drop_table(name);
-                store.committed_lsn = store.committed_lsn.max(commit_lsn.0);
-                Ok(Some(commit_lsn.0))
-            }
-            Stmt::CreateIndex {
-                name,
-                table,
-                column,
-                params,
-                if_not_exists,
-            } => self.do_create_index(name, table, column, *params, *if_not_exists),
-            Stmt::DropIndex { name, if_exists } => self.do_drop_index(name, *if_exists),
-            Stmt::CreateView {
-                name,
-                query,
-                sql,
-                or_replace,
-                if_not_exists,
-            } => self.do_create_view(name, query, sql, *or_replace, *if_not_exists),
-            Stmt::DropView { name, if_exists } => self.do_drop_view(name, *if_exists),
-            Stmt::CreatePolicy(def) => self.do_create_policy(def),
-            Stmt::DropPolicy {
-                name,
-                table,
-                if_exists,
-            } => self.do_drop_policy(name, table, *if_exists),
-            _ => unreachable!(),
-        }
-    }
-
-    /// `CREATE POLICY` (Phase 7 RLS): validate the target table and that the
-    /// predicate texts parse, durably log a `CreatePolicy` catalog fact, then
-    /// register it. Autocommit, like `CREATE TABLE`.
-    fn do_create_policy(&self, def: &crate::sql::PolicyDef) -> Result<Option<u64>> {
-        {
-            let store = self.db.store.read().unwrap();
-            let t = store
-                .table(&def.table)
-                .ok_or_else(|| EngineError::sql(format!("no such table: {}", def.table)))?;
-            if t.schema
-                .policies
-                .iter()
-                .any(|p| p.name.eq_ignore_ascii_case(&def.name))
-            {
-                return Err(EngineError::sql(format!(
-                    "policy {} already exists on {}",
-                    def.name, def.table
-                )));
-            }
-        }
-        // Fail fast on a malformed predicate so a bad policy never becomes a
-        // durable fact that would later break every query on the table.
-        if let Some(u) = &def.using {
-            sql::parse_expr(u)?;
-        }
-        if let Some(c) = &def.check {
-            sql::parse_expr(c)?;
-        }
-        let policy = crate::catalog::Policy {
-            name: def.name.clone(),
-            command: def.command,
-            roles: def.roles.clone(),
-            using: def.using.clone(),
-            check: def.check.clone(),
-        };
-        let records = vec![
-            WalOp::CreatePolicy {
-                table: def.table.clone(),
-                policy: policy.clone(),
-            }
-            .encode(),
-            WalOp::Commit.encode(),
-        ];
-        let commit_lsn =
-            block_on(self.db.storage.append_wal(&self.db.token, &records)).map_err(commit_error)?;
-        let mut store = self.db.store.write().unwrap();
-        store.add_policy(&def.table, policy);
-        store.committed_lsn = store.committed_lsn.max(commit_lsn.0);
-        Ok(Some(commit_lsn.0))
-    }
-
-    fn do_drop_policy(&self, name: &str, table: &str, if_exists: bool) -> Result<Option<u64>> {
-        {
-            let store = self.db.store.read().unwrap();
-            let has = store.table(table).is_some_and(|t| {
-                t.schema
-                    .policies
-                    .iter()
-                    .any(|p| p.name.eq_ignore_ascii_case(name))
-            });
-            if !has {
-                if if_exists {
-                    return Ok(None);
-                }
-                return Err(EngineError::sql(format!(
-                    "no such policy: {name} on {table}"
-                )));
-            }
-        }
-        let records = vec![
-            WalOp::DropPolicy {
-                table: table.to_string(),
-                name: name.to_string(),
-            }
-            .encode(),
-            WalOp::Commit.encode(),
-        ];
-        let commit_lsn =
-            block_on(self.db.storage.append_wal(&self.db.token, &records)).map_err(commit_error)?;
-        let mut store = self.db.store.write().unwrap();
-        store.drop_policy(table, name);
-        store.committed_lsn = store.committed_lsn.max(commit_lsn.0);
-        Ok(Some(commit_lsn.0))
-    }
-
-    /// `CREATE [OR REPLACE] VIEW … AS <select>` (deferred 6B item): reject a name
-    /// that collides with a table or (without `OR REPLACE`) an existing view and
-    /// any definition cycle, durably log the statement text, then register the
-    /// parsed body. Autocommit, like `CREATE TABLE`.
-    fn do_create_view(
-        &self,
-        name: &str,
-        query: &crate::sql::SelectStmt,
-        sql: &str,
-        or_replace: bool,
-        if_not_exists: bool,
-    ) -> Result<Option<u64>> {
-        {
-            let store = self.db.store.read().unwrap();
-            if store.has_table(name) {
-                return Err(EngineError::sql(format!(
-                    "cannot create view {name}: a table with that name already exists"
-                )));
-            }
-            if store.has_view(name) && !or_replace {
-                if if_not_exists {
-                    return Ok(None);
-                }
-                return Err(EngineError::sql(format!("view {name} already exists")));
-            }
-            if view_would_cycle(&store, name, query) {
-                return Err(EngineError::sql(format!(
-                    "cannot create view {name}: the definition is recursive (unsupported)"
-                )));
-            }
-        }
-        let records = vec![
-            WalOp::CreateView {
-                name: name.to_string(),
-                sql: sql.to_string(),
-            }
-            .encode(),
-            WalOp::Commit.encode(),
-        ];
-        let commit_lsn =
-            block_on(self.db.storage.append_wal(&self.db.token, &records)).map_err(commit_error)?;
-        let mut store = self.db.store.write().unwrap();
-        store.insert_view(name.to_string(), query.clone());
-        store.committed_lsn = store.committed_lsn.max(commit_lsn.0);
-        Ok(Some(commit_lsn.0))
-    }
-
-    fn do_drop_view(&self, name: &str, if_exists: bool) -> Result<Option<u64>> {
-        if !self.db.store.read().unwrap().has_view(name) {
-            if if_exists {
-                return Ok(None);
-            }
-            return Err(EngineError::sql(format!("no such view: {name}")));
-        }
-        let records = vec![
-            WalOp::DropView {
-                name: name.to_string(),
-            }
-            .encode(),
-            WalOp::Commit.encode(),
-        ];
-        let commit_lsn =
-            block_on(self.db.storage.append_wal(&self.db.token, &records)).map_err(commit_error)?;
-        let mut store = self.db.store.write().unwrap();
-        store.drop_view(name);
-        store.committed_lsn = store.committed_lsn.max(commit_lsn.0);
-        Ok(Some(commit_lsn.0))
-    }
-
-    /// `CREATE INDEX … USING hnsw`: validate the target column is a vector,
-    /// durably log the definition, then build the in-memory graph from the
-    /// column's current rows (autocommit, like `CREATE TABLE`).
-    fn do_create_index(
-        &self,
-        name: &str,
-        table: &str,
-        column: &str,
-        params: IndexParams,
-        if_not_exists: bool,
-    ) -> Result<Option<u64>> {
-        {
-            let store = self.db.store.read().unwrap();
-            if store.has_index(name) {
-                if if_not_exists {
-                    return Ok(None);
-                }
-                return Err(EngineError::sql(format!("index {name} already exists")));
-            }
-            let t = store
-                .table(table)
-                .ok_or_else(|| EngineError::sql(format!("no such table: {table}")))?;
-            let col = t
-                .schema
-                .column_index(column)
-                .ok_or_else(|| EngineError::sql(format!("no such column: {table}.{column}")))?;
-            if !t.schema.columns[col].ty.is_vector() {
-                return Err(EngineError::sql(format!(
-                    "HNSW index requires a vector column; {table}.{column} is not a vector"
-                )));
-            }
-        }
-        let def = IndexDef {
-            name: name.to_string(),
-            table: table.to_string(),
-            column: column.to_string(),
-            params,
-        };
-        let records = vec![
-            WalOp::CreateIndex { def: def.clone() }.encode(),
-            WalOp::Commit.encode(),
-        ];
-        let commit_lsn =
-            block_on(self.db.storage.append_wal(&self.db.token, &records)).map_err(commit_error)?;
-        {
-            let mut store = self.db.store.write().unwrap();
-            store.create_index(def);
-            store.committed_lsn = store.committed_lsn.max(commit_lsn.0);
-        }
-        // VH-1: checkpoint the freshly built graph as pages so a cold reopen can
-        // load it without replaying every vector through HNSW insertion. The lane
-        // is held (autocommit DDL), so this is an exclusive, consistent point.
-        self.db.checkpoint_vector_index(name, commit_lsn.0);
-        Ok(Some(commit_lsn.0))
-    }
-
-    fn do_drop_index(&self, name: &str, if_exists: bool) -> Result<Option<u64>> {
-        if !self.db.store.read().unwrap().has_index(name) {
-            if if_exists {
-                return Ok(None);
-            }
-            return Err(EngineError::sql(format!("no such index: {name}")));
-        }
-        let records = vec![
-            WalOp::DropIndex {
-                name: name.to_string(),
-            }
-            .encode(),
-            WalOp::Commit.encode(),
-        ];
-        let commit_lsn =
-            block_on(self.db.storage.append_wal(&self.db.token, &records)).map_err(commit_error)?;
-        let mut store = self.db.store.write().unwrap();
-        store.drop_index(name);
-        store.committed_lsn = store.committed_lsn.max(commit_lsn.0);
-        Ok(Some(commit_lsn.0))
-    }
-
-    /// `ALTER TABLE` (stage 6D): durably log the schema mutation, then apply it
-    /// to the in-memory store (reshaping row versions for column add/drop).
-    fn do_alter(&self, table: &str, action: &crate::sql::AlterAction) -> Result<Option<u64>> {
-        use crate::sql::AlterAction;
-        if !self.db.store.read().unwrap().has_table(table) {
-            return Err(EngineError::sql(format!("no such table: {table}")));
-        }
-        let op = match action {
-            AlterAction::AddColumn(spec) => {
-                if self
-                    .db
-                    .store
-                    .read()
-                    .unwrap()
-                    .table(table)
-                    .is_some_and(|t| t.schema.column_index(&spec.name).is_some())
-                {
-                    return Err(EngineError::sql(format!(
-                        "column {} already exists in {table}",
-                        spec.name
-                    )));
-                }
-                WalOp::AlterAddColumn {
-                    table: table.to_string(),
-                    column: crate::catalog::Column {
-                        name: spec.name.clone(),
-                        ty: spec.ty,
-                        // A freshly added column cannot be the primary key.
-                        primary_key: false,
-                        not_null: spec.not_null,
-                        unique: spec.unique,
-                        autoincrement: spec.autoincrement,
-                        default_sql: spec.default_sql.clone(),
-                    },
-                }
-            }
-            AlterAction::DropColumn { name, if_exists } => {
-                let exists = self
-                    .db
-                    .store
-                    .read()
-                    .unwrap()
-                    .table(table)
-                    .is_some_and(|t| t.schema.column_index(name).is_some());
-                if !exists {
-                    if *if_exists {
-                        return Ok(None);
-                    }
-                    return Err(EngineError::sql(format!("no such column: {table}.{name}")));
-                }
-                WalOp::AlterDropColumn {
-                    table: table.to_string(),
-                    column: name.clone(),
-                }
-            }
-            AlterAction::RenameColumn { from, to } => WalOp::AlterRenameColumn {
-                table: table.to_string(),
-                from: from.clone(),
-                to: to.clone(),
-            },
-            AlterAction::RenameTable { to } => WalOp::AlterRenameTable {
-                table: table.to_string(),
-                to: to.clone(),
-            },
-            AlterAction::SetRls(enabled) => WalOp::SetRls {
-                table: table.to_string(),
-                enabled: *enabled,
-            },
-        };
-        let records = vec![op.encode(), WalOp::Commit.encode()];
-        let commit_lsn =
-            block_on(self.db.storage.append_wal(&self.db.token, &records)).map_err(commit_error)?;
-        let mut store = self.db.store.write().unwrap();
-        crate::db::apply_alter(&mut store, &op);
-        store.committed_lsn = store.committed_lsn.max(commit_lsn.0);
-        Ok(Some(commit_lsn.0))
+        let ov = txn.ddl.as_mut().unwrap();
+        // Autocommit DDL is exempt from the schema-conflict check (see exec_dml).
+        let snapshot = if implicit { u64::MAX } else { txn.snapshot };
+        let ops = crate::ddl::execute(ov, stmt, snapshot)?;
+        txn.wal_ops.extend(ops);
+        Ok(())
     }
 
     // ---- prepared statements --------------------------------------------

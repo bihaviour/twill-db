@@ -62,6 +62,7 @@
 <ul class="reqs">
 <li><span class="req-tag must">Local / stopped database</span> → manage embedded (<code>file://</code> directly).</li>
 <li><span class="req-tag must">Live deployment</span> → manage over <code>postgres://</code>, so the server remains the sole writer and the CLI is just a client.</li>
+<li><span class="req-tag may">Live embedded database, read-only</span> → <code>--read-only</code> (or <code>?mode=ro</code>) on the inspect commands (<code>sql</code>, <code>shell</code>, <code>tables</code>, <code>describe</code>, <code>stats</code>, <code>gen types</code>, <code>schema dump</code>) opens a snapshot at the latest durable commit <em>without</em> the writer lease (#142), so the CLI is not a participant. Writes are rejected; the write commands refuse the flag. The transport entry point is <code>manage::open_read_only(url)</code>, the foundation for a lease-free <code>twilldb dump</code>.</li>
 </ul>
 </div>
 </section>
@@ -114,14 +115,14 @@
 <h3>Apply semantics</h3>
 <ul class="reqs">
 <li><span class="req-tag must">MUST</span> apply pending versions (those not in the tracking table) in ascending order, one file at a time, recording each in <code>_twilldb_migrations</code> on success.</li>
-<li><span class="req-tag must">MUST</span> split a file into statements and run them in order. DML-only files run inside one transaction; a file containing DDL runs its DDL in autocommit (see the constraint below) — so a file is the unit of <em>ordering</em>, not always of <em>atomicity</em>.</li>
-<li><span class="req-tag must">MUST</span> stop on the first failing statement and report which migration/statement failed; already-applied earlier migrations remain applied.</li>
+<li><span class="req-tag must">MUST</span> split a file into statements and run them in order. Each file — DDL and DML alike — runs inside <strong>one</strong> transaction together with its tracking-row insert, so a file is the unit of both <em>ordering</em> and <em>atomicity</em> (see below). A file must not contain its own transaction control.</li>
+<li><span class="req-tag must">MUST</span> stop on the first failing statement, roll the whole file back (it stays pending, unrecorded), and report which migration/statement failed; already-applied earlier migrations remain applied.</li>
 <li><span class="req-tag should">SHOULD</span> detect <strong>drift</strong>: if an already-applied file's checksum no longer matches, <code>migrate up</code>/<code>status</code> warns (a previously-applied migration was edited — a footgun in every migration tool).</li>
 </ul>
 
-<div class="callout warning">
-<p class="callout-title">Constraint: DDL is autocommit-only — migrations are not always one transaction</p>
-<p>Twill runs <code>CREATE</code>/<code>ALTER</code>/<code>DROP</code> in autocommit; DDL inside an explicit transaction returns <code>ENGINE_ERR_TXN</code> (a deliberate Phase-1 boundary, still in force). So a migration that mixes schema and data <em>cannot</em> be a single atomic transaction the way Postgres allows. The design accepts this rather than fighting the engine:</p>
+<div class="callout note">
+<p class="callout-title">Atomic migrations (#136): one file, one transaction</p>
+<p>DDL is transactional in the engine (spec 02 §Transactional DDL), so <code>migrate up</code> wraps each file in <code>BEGIN … COMMIT</code> and inserts its <code>_twilldb_migrations</code> row inside the same transaction: the migration is recorded <em>only</em> if it commits, on both the <code>file://</code> and <code>postgres://</code> transports. A failing statement rolls back the file's DDL and DML together. (Before #136 DDL was autocommit-only and a mixed file could be left half-applied.) Remaining guidance:</p>
 <ul class="reqs">
 <li><span class="req-tag should">Guidance</span>: keep one concern per migration (schema changes separate from large data backfills) so a partial failure is easy to reason about.</li>
 <li><span class="req-tag should">Mitigation — Twill's advantage</span>: <code>migrate up --branch</code> applies to a <em>copy-on-write branch</em> first (zero data copy), lets you verify, then you promote — a preview-and-swap that is safer than Postgres's in-place transactional DDL for risky changes. This turns the single-writer/branchable architecture into a migration <em>feature</em>, not just a constraint.</li>
@@ -154,7 +155,7 @@
 <ul class="reqs">
 <li><span class="req-tag must-not">OUT</span> — GUI/studio, cloud login/link, hosted control plane (no Twill cloud).</li>
 <li><span class="req-tag must-not">OUT</span> — any new engine or storage-seam surface; management consumes the existing <code>Connection</code> API only.</li>
-<li><span class="req-tag may">DEFERRED</span> — transactional, all-or-nothing migrations (blocked by autocommit-only DDL; branch-and-swap is the v1 answer).</li>
+<li><span class="req-tag must">DONE (#136)</span> — transactional, all-or-nothing migrations (each file one transaction; branch-and-swap remains the preview path).</li>
 <li><span class="req-tag may">DEFERRED</span> — schema diff / declarative schema; v1 migrations are imperative ordered SQL.</li>
 </ul>
 </section>
@@ -165,7 +166,7 @@
 <a class="xref" href="18-cli-tooling.html"><span class="xref-title">Scaffolding CLI &amp; Distribution</span><span class="xref-desc">The other half of the same binary; this management surface is additive behind a feature.</span></a>
 <a class="xref" href="07-server-mode.html"><span class="xref-title">Server Mode</span><span class="xref-desc">The pgwire transport the Milestone-3 live-deployment commands drive against.</span></a>
 <a class="xref" href="phase-4-branching-lifecycle.html"><span class="xref-title">Phase 4 — Branching &amp; Lifecycle</span><span class="xref-desc">The copy-on-write branching the branch commands and preview-and-swap migrations ride.</span></a>
-<a class="xref" href="16-sql-compatibility.html"><span class="xref-title">SQL Compatibility</span><span class="xref-desc">The SQL surface sql/shell/migrations run; the DDL-autocommit boundary that shapes migration atomicity.</span></a>
+<a class="xref" href="16-sql-compatibility.html"><span class="xref-title">SQL Compatibility</span><span class="xref-desc">The SQL surface sql/shell/migrations run; transactional DDL that makes each migration file atomic.</span></a>
 <a class="xref" href="08-bun-integration.html"><span class="xref-title">Bun Integration</span><span class="xref-desc">The client gen types targets, and the catalog reflection it reuses.</span></a>
 </div>
 </section>

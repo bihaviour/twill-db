@@ -8,6 +8,7 @@
 
 use crate::catalog::{Policy, PolicyCommand, TableSchema};
 use crate::datetime;
+use crate::decimal::{numeric_arith, to_numeric, ArithOp, Decimal};
 use crate::error::{EngineError, Result};
 use crate::session::SessionContext;
 use crate::sql::{
@@ -328,7 +329,7 @@ fn eval(e: &Expr, ctx: &EvalCtx) -> Result<Value> {
     match e {
         Expr::Null => Ok(Value::Null),
         Expr::Int(i) => Ok(Value::Int(*i)),
-        Expr::Real(r) => Ok(Value::Real(*r)),
+        Expr::Numeric(d) => Ok(Value::Numeric(d.clone())),
         Expr::Str(s) => Ok(Value::Text(s.clone())),
         Expr::Vector(v) => Ok(Value::Vector(v.clone())),
         Expr::Lit(v) => Ok(v.clone()),
@@ -341,6 +342,9 @@ fn eval(e: &Expr, ctx: &EvalCtx) -> Result<Value> {
         // A qualified `table.col`. In the relational path the qualifier selects
         // the source; the single-table path ignores it (resolves by name).
         Expr::Qualified(table, name) => resolve_value(ctx, Some(table), name),
+        // A window call left after planning sits outside the select list /
+        // ORDER BY (e.g. an UPDATE SET or a JOIN condition).
+        Expr::Window(_) => Err(crate::window::misplaced("this context")),
         Expr::Unary { op, e } => eval_unary(op, e, ctx),
         Expr::IsNull { e, negated } => {
             let v = eval(e, ctx)?;
@@ -441,6 +445,7 @@ fn eval_unary(op: &UnOp, e: &Expr, ctx: &EvalCtx) -> Result<Value> {
             Value::Null => Ok(Value::Null),
             Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
             Value::Real(r) => Ok(Value::Real(-r)),
+            Value::Numeric(d) => Ok(Value::Numeric(d.neg())),
             other => Err(EngineError::sql(format!(
                 "cannot negate {}",
                 other.type_name()
@@ -508,12 +513,18 @@ fn cast_value(v: Value, target: CastTarget) -> Result<Value> {
         CastTarget::Int => match v {
             Value::Int(i) => Ok(Value::Int(i)),
             Value::Real(r) => Ok(Value::Int(r.round() as i64)),
+            // numeric → int rounds half away from zero, as in Postgres.
+            Value::Numeric(d) => d
+                .to_i64()
+                .map(Value::Int)
+                .ok_or_else(|| EngineError::sql("bigint out of range")),
             Value::Text(s) => parse_int_text(&s),
             other => Err(cast_err(&other, "integer")),
         },
         CastTarget::Real => match v {
             Value::Int(i) => Ok(Value::Real(i as f64)),
             Value::Real(r) => Ok(Value::Real(r)),
+            Value::Numeric(d) => Ok(Value::Real(d.to_f64())),
             Value::Text(s) => s.trim().parse::<f64>().map(Value::Real).map_err(|_| {
                 EngineError::sql(format!("invalid input syntax for type real: {s:?}"))
             }),
@@ -527,6 +538,7 @@ fn cast_value(v: Value, target: CastTarget) -> Result<Value> {
             Some(b) => Ok(Value::Int(b as i64)),
             None => Ok(Value::Null),
         },
+        CastTarget::Numeric(typmod) => to_numeric(v, typmod),
         CastTarget::Passthrough => Ok(v),
     }
 }
@@ -713,6 +725,17 @@ fn arith(op: BinOp, l: Value, r: Value) -> Result<Value> {
     if l.is_null() || r.is_null() {
         return Ok(Value::Null);
     }
+    // A NUMERIC operand (with an int/numeric/text partner) stays exact (#135).
+    let aop = match op {
+        BinOp::Add => ArithOp::Add,
+        BinOp::Sub => ArithOp::Sub,
+        BinOp::Mul => ArithOp::Mul,
+        BinOp::Div => ArithOp::Div,
+        _ => ArithOp::Mod,
+    };
+    if let Some(res) = numeric_arith(aop, &l, &r) {
+        return res;
+    }
     let both_int = matches!(l, Value::Int(_)) && matches!(r, Value::Int(_));
     let ln = num(&l)?;
     let rn = num(&r)?;
@@ -771,6 +794,7 @@ fn num(v: &Value) -> Result<f64> {
     match v {
         Value::Int(i) => Ok(*i as f64),
         Value::Real(r) => Ok(*r),
+        Value::Numeric(d) => Ok(d.to_f64()),
         Value::Text(s) => s
             .trim()
             .parse::<f64>()
@@ -909,6 +933,7 @@ fn needs_relational(sel: &SelectStmt) -> bool {
             Some(FromClause::Join { .. }) | Some(FromClause::Derived { .. })
         )
         || select_has_subquery(sel)
+        || crate::window::has_window(sel, true)
 }
 
 /// Whether any clause of `sel` contains a subquery expression.
@@ -1025,6 +1050,7 @@ fn lit_type(v: &Value) -> ColumnType {
         Value::Real(_) => ColumnType::Real,
         Value::Blob(_) => ColumnType::Blob,
         Value::Vector(x) => ColumnType::Vector(x.len() as u32),
+        Value::Numeric(_) => ColumnType::Numeric(None),
         _ => ColumnType::Text,
     }
 }
@@ -1389,7 +1415,7 @@ fn knn_select(
 fn expr_type(expr: &Expr, schema: Option<&TableSchema>) -> ColumnType {
     match expr {
         Expr::Int(_) => ColumnType::Integer,
-        Expr::Real(_) => ColumnType::Real,
+        Expr::Numeric(_) => ColumnType::Numeric(None),
         Expr::Str(_) => ColumnType::Text,
         Expr::Vector(v) => ColumnType::Vector(v.len() as u32),
         Expr::Lit(v) => lit_type(v),
@@ -1407,11 +1433,49 @@ fn expr_type(expr: &Expr, schema: Option<&TableSchema>) -> ColumnType {
             Some(s) => agg_type(*func, arg, s),
             None => ColumnType::Text,
         },
-        Expr::Func { name, .. } => func_type(name),
+        Expr::Binary { op, l, r } => {
+            numeric_binary_type(*op, expr_type(l, schema), expr_type(r, schema))
+                .unwrap_or(ColumnType::Text)
+        }
+        Expr::Func { name, args } => {
+            numeric_func_type(name, args.first().map(|a| expr_type(a, schema)))
+                .unwrap_or_else(|| func_type(name))
+        }
         Expr::Qualified(_, name) => schema
             .and_then(|s| s.column_index(name).map(|i| s.columns[i].ty))
             .unwrap_or(ColumnType::Text),
         _ => ColumnType::Text,
+    }
+}
+
+/// NUMERIC arithmetic stays NUMERIC unless a REAL operand makes it REAL
+/// (Postgres: int ⊕ numeric is numeric, numeric ⊕ float8 is float8). `None`
+/// when neither side is NUMERIC — the caller keeps its pre-#135 default.
+fn numeric_binary_type(op: BinOp, l: ColumnType, r: ColumnType) -> Option<ColumnType> {
+    let arith = matches!(
+        op,
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+    );
+    let num = |t: ColumnType| matches!(t, ColumnType::Numeric(_));
+    if !arith || !(num(l) || num(r)) {
+        return None;
+    }
+    Some(if l == ColumnType::Real || r == ColumnType::Real {
+        ColumnType::Real
+    } else {
+        ColumnType::Numeric(None)
+    })
+}
+
+/// The exact-math functions return NUMERIC for a NUMERIC argument.
+fn numeric_func_type(name: &str, first: Option<ColumnType>) -> Option<ColumnType> {
+    let exact = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "round" | "trunc" | "ceil" | "ceiling" | "floor" | "abs" | "sign" | "mod"
+    );
+    match first {
+        Some(ColumnType::Numeric(_)) if exact => Some(ColumnType::Numeric(None)),
+        _ => None,
     }
 }
 
@@ -1431,6 +1495,7 @@ fn cast_column_type(t: CastTarget) -> ColumnType {
     match t {
         CastTarget::Int | CastTarget::Bool => ColumnType::Integer,
         CastTarget::Real => ColumnType::Real,
+        CastTarget::Numeric(typmod) => ColumnType::Numeric(typmod),
         CastTarget::Text | CastTarget::Passthrough => ColumnType::Text,
     }
 }
@@ -1439,6 +1504,7 @@ fn cast_column_type(t: CastTarget) -> ColumnType {
 fn agg_type(func: AggFunc, arg: &AggArg, schema: &TableSchema) -> ColumnType {
     match func {
         AggFunc::Count => ColumnType::Integer,
+        AggFunc::Avg | AggFunc::Sum if agg_is_numeric(arg, schema) => ColumnType::Numeric(None),
         AggFunc::Avg => ColumnType::Real,
         AggFunc::JsonAgg | AggFunc::GroupConcat => ColumnType::Text,
         AggFunc::Sum => match arg {
@@ -1452,6 +1518,11 @@ fn agg_type(func: AggFunc, arg: &AggArg, schema: &TableSchema) -> ColumnType {
             AggArg::Star => ColumnType::Text,
         },
     }
+}
+
+/// Whether an aggregate's argument is statically NUMERIC (sum/avg stay exact).
+fn agg_is_numeric(arg: &AggArg, schema: &TableSchema) -> bool {
+    matches!(arg, AggArg::Expr(e) if matches!(expr_type(e, Some(schema)), ColumnType::Numeric(_)))
 }
 
 fn constant_select(sel: &SelectStmt, params: &[Value]) -> Result<ResultSet> {
@@ -1737,6 +1808,9 @@ fn compute_aggregate(
                 }
             })
             .unwrap_or(Value::Null),
+        AggFunc::Sum | AggFunc::Avg if exact_numeric_fold(&vals) => {
+            return numeric_sum_avg(func, &vals);
+        }
         AggFunc::Sum => {
             if vals.is_empty() {
                 Value::Null
@@ -1755,6 +1829,30 @@ fn compute_aggregate(
             }
         }
     })
+}
+
+/// `sum`/`avg` fold exactly when the group holds a NUMERIC and nothing REAL
+/// or non-numeric (Postgres: sum/avg over numeric are numeric).
+fn exact_numeric_fold(vals: &[Value]) -> bool {
+    vals.iter().any(|v| matches!(v, Value::Numeric(_)))
+        && vals
+            .iter()
+            .all(|v| matches!(v, Value::Numeric(_) | Value::Int(_)))
+}
+
+/// Exact `sum` (scale = the widest input scale) and `avg` (`sum / count` under
+/// Postgres' division-scale rule, e.g. `avg(1, 2)` = `1.5000000000000000`).
+fn numeric_sum_avg(func: AggFunc, vals: &[Value]) -> Result<Value> {
+    let mut sum = Decimal::zero();
+    for v in vals {
+        if let Some(d) = v.as_decimal() {
+            sum = sum.add(&d)?;
+        }
+    }
+    if matches!(func, AggFunc::Avg) {
+        sum = sum.div(&Decimal::from_i64(vals.len() as i64))?;
+    }
+    Ok(Value::Numeric(sum))
 }
 
 fn null_aware_cmp(a: &Value, b: &Value) -> Ordering {
@@ -1782,7 +1880,7 @@ fn agg_name(f: AggFunc) -> String {
 /// The default output column name Postgres would assign an unaliased item: the
 /// column for a bare column ref, the function name for a call/aggregate, else a
 /// positional `?columnN?`-style fallback.
-fn column_name(expr: &Expr, alias: &Option<String>, idx: usize) -> String {
+pub(crate) fn column_name(expr: &Expr, alias: &Option<String>, idx: usize) -> String {
     if let Some(a) = alias {
         return a.clone();
     }
@@ -1792,6 +1890,7 @@ fn column_name(expr: &Expr, alias: &Option<String>, idx: usize) -> String {
         Expr::Aggregate { func, .. } => agg_name(*func),
         Expr::Func { name, .. } => name.to_ascii_lowercase(),
         Expr::Cast { e, .. } => column_name(e, &None, idx),
+        Expr::Window(w) => w.func.name().to_string(),
         _ => format!("col{}", idx + 1),
     }
 }
@@ -1801,6 +1900,9 @@ fn column_name(expr: &Expr, alias: &Option<String>, idx: usize) -> String {
 /// helpers plus the JSON builders PostgREST-style projections lean on.
 fn call_func(name: &str, args: Vec<Value>) -> Result<Value> {
     let lname = name.to_ascii_lowercase();
+    if let Some(res) = numeric_func(&lname, &args) {
+        return res;
+    }
     match lname.as_str() {
         // NULL handling.
         "coalesce" => Ok(args
@@ -1965,12 +2067,43 @@ fn call_func(name: &str, args: Vec<Value>) -> Result<Value> {
     }
 }
 
+/// The exact-math functions over a NUMERIC first argument (#135): `round`,
+/// `trunc`, `ceil`/`ceiling`, `floor`, `abs`, `sign`, `mod` keep the value
+/// exact (Postgres semantics, half away from zero). `None` → not applicable;
+/// the float/int implementations in [`call_func`] handle every other case.
+fn numeric_func(name: &str, args: &[Value]) -> Option<Result<Value>> {
+    let Some(Value::Numeric(x)) = args.first() else {
+        return None;
+    };
+    // The optional digits argument (`round(x, 2)`); NULL → NULL.
+    let digits = match args.get(1) {
+        None => Some(0),
+        Some(Value::Null) => None,
+        Some(_) => Some(num_arg(args, 1).unwrap_or(0.0) as i64),
+    };
+    let n = |d: Decimal| Some(Ok(Value::Numeric(d)));
+    match name {
+        "round" => digits.map_or(Some(Ok(Value::Null)), |s| n(x.round(s))),
+        "trunc" => digits.map_or(Some(Ok(Value::Null)), |s| n(x.trunc(s))),
+        "ceil" | "ceiling" => n(x.ceil()),
+        "floor" => n(x.floor()),
+        "abs" => n(x.abs()),
+        "sign" => n(Decimal::from_i64(x.signum())),
+        "mod" => match args.get(1) {
+            Some(Value::Null) | None => Some(Ok(Value::Null)),
+            Some(_) => numeric_arith(ArithOp::Mod, &args[0], &args[1]),
+        },
+        _ => None,
+    }
+}
+
 /// A numeric argument as `f64` (Int/Real, or numeric text); `None` for NULL,
 /// missing, or non-numeric.
 fn num_arg(args: &[Value], i: usize) -> Option<f64> {
     match args.get(i) {
         Some(Value::Int(n)) => Some(*n as f64),
         Some(Value::Real(r)) => Some(*r),
+        Some(Value::Numeric(d)) => Some(d.to_f64()),
         Some(Value::Text(s)) => s.trim().parse::<f64>().ok(),
         _ => None,
     }
@@ -1982,6 +2115,7 @@ fn unary_real(args: &[Value], name: &str, f: impl Fn(f64) -> f64) -> Result<Valu
         Some(Value::Null) | None => Ok(Value::Null),
         Some(Value::Int(n)) => Ok(Value::Real(f(*n as f64))),
         Some(Value::Real(r)) => Ok(Value::Real(f(*r))),
+        Some(Value::Numeric(d)) => Ok(Value::Real(f(d.to_f64()))),
         Some(other) => Err(EngineError::sql(format!(
             "{name}() of {}",
             other.type_name()
@@ -2428,6 +2562,8 @@ fn value_to_json(v: &Value) -> String {
             let parts: Vec<String> = xs.iter().map(|x| format!("{x}")).collect();
             format!("[{}]", parts.join(","))
         }
+        // An exact decimal is already valid JSON number text.
+        Value::Numeric(d) => d.to_string(),
     }
 }
 
@@ -2777,7 +2913,7 @@ fn finalize_cell(
 ) -> Result<Value> {
     Ok(match slot {
         Some(v) => {
-            let v = c.ty.coerce(v.clone());
+            let v = c.ty.coerce_checked(v.clone())?;
             if c.autoincrement {
                 if let Value::Int(n) = &v {
                     *autoinc = (*autoinc).max(n + 1);
@@ -2791,7 +2927,7 @@ fn finalize_cell(
             Value::Int(a)
         }
         None => match &c.default_sql {
-            Some(d) => c.ty.coerce(eval_const_sql(d)?),
+            Some(d) => c.ty.coerce_checked(eval_const_sql(d)?)?,
             None => Value::Null,
         },
     })
@@ -2947,7 +3083,7 @@ fn upsert_update(
         let idx = schema
             .column_index(col)
             .ok_or_else(|| EngineError::sql(format!("no such column: {col}")))?;
-        nv[idx] = schema.columns[idx].ty.coerce(eval(expr, &ctx)?);
+        nv[idx] = schema.columns[idx].ty.coerce_checked(eval(expr, &ctx)?)?;
     }
     check_not_null(schema, &nv, table)?;
     check_vector_dims(schema, &nv, table)?;
@@ -3213,7 +3349,7 @@ fn compute_updates_join(
             check_no_conflict(v, wc.snapshot, wc.owner)?;
             let mut nv = v.values.clone();
             for (idx, expr) in &targets {
-                nv[*idx] = schema.columns[*idx].ty.coerce(eval(expr, &ctx)?);
+                nv[*idx] = schema.columns[*idx].ty.coerce_checked(eval(expr, &ctx)?)?;
             }
             check_not_null(schema, &nv, table)?;
             check_vector_dims(schema, &nv, table)?;
@@ -3271,7 +3407,7 @@ fn compute_updates(
         check_no_conflict(v, wc.snapshot, wc.owner)?;
         let mut nv = v.values.clone();
         for (idx, expr) in &targets {
-            nv[*idx] = schema.columns[*idx].ty.coerce(eval(expr, &ctx)?);
+            nv[*idx] = schema.columns[*idx].ty.coerce_checked(eval(expr, &ctx)?)?;
         }
         check_not_null(schema, &nv, table)?;
         check_vector_dims(schema, &nv, table)?;
@@ -3357,6 +3493,35 @@ fn apply_updates(
     })
 }
 
+/// #133: apply the row rewrites of a foreign-key referential action (`ON …
+/// CASCADE` key updates, `SET NULL`, `SET DEFAULT`) to `table`, validated like
+/// an UPDATE (NOT NULL, CHECK, PRIMARY KEY / UNIQUE). Row-level security is not
+/// applied, as in Postgres, where referential actions run as the table owner.
+/// Returns the emitted `(Delete old, Insert new)` op pairs, in input order.
+pub(crate) fn apply_fk_updates(
+    store: &mut Store,
+    table: &str,
+    updates: Vec<(u64, Vec<Value>)>,
+    wc: &WriteCtx,
+) -> Result<Vec<WalOp>> {
+    let schema = store
+        .table(table)
+        .ok_or_else(|| EngineError::sql(format!("no such table: {table}")))?
+        .schema
+        .clone();
+    let check_exprs: Vec<Expr> = schema
+        .checks
+        .iter()
+        .map(|s| crate::sql::parse_expr(s))
+        .collect::<Result<_>>()?;
+    for (_, nv) in &updates {
+        check_not_null(&schema, nv, table)?;
+        check_row_constraints(&check_exprs, &schema, nv)?;
+    }
+    check_update_uniques(store, &schema, table, &updates, wc.owner)?;
+    Ok(apply_updates(store, &schema, table, updates, None, wc)?.wal)
+}
+
 /// PK keys that would clash with a new value, split into two buckets:
 ///
 /// * `committed` — keys of rows live in the latest committed state (checked at
@@ -3421,6 +3586,8 @@ fn value_key(v: &Value) -> String {
         Value::Text(s) => format!("t{s}"),
         Value::Blob(b) => format!("b{}", crate::value::base64_encode(b)),
         Value::Vector(_) => format!("v{}", crate::value::format_vector(v.as_vector().unwrap())),
+        // Normalized so `1.5` and `1.50` group / dedupe together.
+        Value::Numeric(d) => format!("n{}", d.normalized()),
     }
 }
 
@@ -3516,6 +3683,9 @@ mod relational {
         ctes: &HashMap<String, Relation>,
         apply_tail: bool,
     ) -> Result<ResultSet> {
+        if crate::window::has_window(sel, apply_tail) {
+            return window_core(store, sel, snapshot, writer, params, ctes, apply_tail);
+        }
         let rel = build_from(store, sel.from.as_ref(), snapshot, writer, params, ctes)?;
         let cols = &rel.cols;
         let scan = Scan {
@@ -3563,6 +3733,28 @@ mod relational {
             types,
             rows,
         })
+    }
+
+    /// A core with window functions (#138): run its window-free inner core, add
+    /// the window columns, then project / order / limit over that relation.
+    fn window_core(
+        store: &Store,
+        sel: &SelectStmt,
+        snapshot: u64,
+        writer: Option<u64>,
+        params: &[Value],
+        ctes: &HashMap<String, Relation>,
+        apply_tail: bool,
+    ) -> Result<ResultSet> {
+        let plan = crate::window::plan(sel, apply_tail)?;
+        let inner = eval_core(store, &plan.inner, snapshot, writer, params, ctes, false)?;
+        let (ext, outer) = crate::window::finish(plan, inner)?;
+        let mut scope = HashMap::new();
+        scope.insert(
+            crate::window::REL.to_string(),
+            relation_from_result(crate::window::REL, ext),
+        );
+        eval_core(store, &outer, snapshot, writer, params, &scope, apply_tail)
     }
 
     /// The store + snapshot + params a relational scan reads against, bundled so
@@ -4204,6 +4396,21 @@ mod relational {
                 CastTarget::Passthrough => expr_type_rel(e, cols),
                 other => cast_column_type(*other),
             },
+            Expr::Binary { op, l, r } if op.vec_metric().is_none() => {
+                numeric_binary_type(*op, expr_type_rel(l, cols), expr_type_rel(r, cols))
+                    .unwrap_or(ColumnType::Text)
+            }
+            Expr::Func { name, args } if !args.is_empty() => {
+                numeric_func_type(name, Some(expr_type_rel(&args[0], cols)))
+                    .unwrap_or_else(|| expr_type(expr, None))
+            }
+            Expr::Aggregate {
+                func: AggFunc::Sum | AggFunc::Avg,
+                arg: AggArg::Expr(e),
+                ..
+            } if matches!(expr_type_rel(e, cols), ColumnType::Numeric(_)) => {
+                ColumnType::Numeric(None)
+            }
             Expr::Aggregate { func, arg, .. } => match func {
                 AggFunc::Count => ColumnType::Integer,
                 AggFunc::Avg => ColumnType::Real,

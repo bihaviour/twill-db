@@ -40,7 +40,7 @@ import { open, type Database } from "@twilldb/bun";
 // Opened once when this module is first imported.
 export const db: Database = open(process.env.TWILLDB_URL ?? "file://./app.db");
 
-// Create schema on boot (DDL runs in autocommit).
+// Create schema on boot.
 db.exec(`CREATE TABLE IF NOT EXISTS notes (
   id   INTEGER PRIMARY KEY,
   body TEXT NOT NULL,

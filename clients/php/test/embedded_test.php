@@ -117,6 +117,29 @@ check('transaction commits on return, rolls back on throw', static function () {
     });
 });
 
+check('DDL is transactional: rolls back with DML on throw (#136)', static function () {
+    withDb(static function (Database $db) {
+        $db->exec('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+        $threw = false;
+        try {
+            $db->transaction(static function (Database $tx) {
+                $tx->exec('CREATE TABLE side (id INTEGER PRIMARY KEY)');
+                $tx->exec('INSERT INTO t VALUES (1)');
+                throw new \RuntimeException('boom');
+            });
+        } catch (\RuntimeException $e) {
+            $threw = true;
+        }
+        assertTrue($threw, 'transaction should re-throw');
+        assertSame('0', $db->query('SELECT COUNT(*) AS c FROM t')[0]['c'], 'row rolled back');
+        $db->transaction(static function (Database $tx) {
+            $tx->exec('CREATE TABLE side (id INTEGER PRIMARY KEY)');
+            $tx->exec('INSERT INTO side VALUES (7)');
+        });
+        assertSame('7', $db->query('SELECT id FROM side')[0]['id'], 'committed DDL + DML');
+    });
+});
+
 check('SQL NULL maps to PHP null', static function () {
     withDb(static function (Database $db) {
         $db->exec('CREATE TABLE n (id INTEGER PRIMARY KEY, v TEXT)');
@@ -162,6 +185,38 @@ check('lastLsn advances after a commit', static function () {
         $db->transaction(static fn (Database $tx) => $tx->exec('INSERT INTO t (id) VALUES (1)'));
         assertTrue($db->lastLsn() > $before, 'LSN should advance');
     });
+});
+
+check('read-only snapshot beside a live writer (#142)', static function () {
+    $dir = \sys_get_temp_dir() . '/twilldb-php-ro-' . \bin2hex(\random_bytes(6));
+    \mkdir($dir, 0700, true);
+    $url = 'file://' . $dir . '/t.db';
+    $writer = Database::open($url);
+    try {
+        $writer->exec('CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)');
+        $writer->exec("INSERT INTO notes (id, body) VALUES (1, 'one')");
+        $ro = Database::open($url, true);
+        try {
+            assertTrue($ro->isReadOnly(), 'read-only handle');
+            assertTrue(!$writer->isReadOnly(), 'writer handle');
+            assertSame('one', $ro->query('SELECT body FROM notes')[0]['body']);
+            $threw = false;
+            try {
+                $ro->exec("INSERT INTO notes (id, body) VALUES (2, 'two')");
+            } catch (EngineError $e) {
+                $threw = $e->getCode() === EngineError::ERR_TXN && \str_contains($e->getMessage(), 'read-only');
+            }
+            assertTrue($threw, 'write rejected with ERR_TXN');
+            $writer->exec("INSERT INTO notes (id, body) VALUES (2, 'two')");
+            assertSame('1', $ro->query('SELECT COUNT(*) AS n FROM notes')[0]['n']);
+        } finally {
+            $ro->close();
+        }
+    } finally {
+        $writer->close();
+        @\array_map('unlink', \glob($dir . '/*') ?: []);
+        @\rmdir($dir);
+    }
 });
 
 echo "\n{$count} checks, {$failures} failed\n";

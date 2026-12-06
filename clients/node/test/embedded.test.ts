@@ -78,6 +78,27 @@ test("transaction commits on return, rolls back on throw", () => {
   });
 });
 
+test("DDL is transactional: rolls back with DML on throw (#136)", () => {
+  withDb((db) => {
+    db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    assert.throws(() => {
+      db.transaction((tx) => {
+        tx.exec("CREATE TABLE side (id INTEGER PRIMARY KEY)");
+        tx.exec("INSERT INTO t VALUES (1)");
+        throw new Error("boom");
+      });
+    });
+    assert.throws(() => db.query("SELECT * FROM side"));
+    assert.equal(db.query<{ c: string }>("SELECT COUNT(*) AS c FROM t")[0].c, "0");
+
+    db.transaction((tx) => {
+      tx.exec("CREATE TABLE side (id INTEGER PRIMARY KEY)");
+      tx.exec("INSERT INTO side VALUES (7)");
+    });
+    assert.equal(db.query<{ id: string }>("SELECT id FROM side")[0].id, "7");
+  });
+});
+
 test("SQL NULL maps to JS null", () => {
   withDb((db) => {
     db.exec("CREATE TABLE n (id INTEGER PRIMARY KEY, v TEXT)");
@@ -122,5 +143,38 @@ test("lastLsn advances after a commit", () => {
     const before = db.lastLsn;
     db.transaction((tx) => tx.exec("INSERT INTO t (id) VALUES (1)"));
     assert.equal(db.lastLsn > before, true);
+  });
+});
+
+test("read-only snapshot beside a live writer (#142)", () => {
+  withDb((writer, dir) => {
+    writer.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)");
+    writer.exec("INSERT INTO notes VALUES (1, 'one')");
+    const ro = open(`file://${join(dir, "t.db")}`, { readonly: true });
+    try {
+      assert.equal(ro.readonly, true);
+      assert.equal(writer.readonly, false);
+      assert.deepEqual(ro.query("SELECT body FROM notes"), [{ body: "one" }]);
+      assert.throws(
+        () => ro.exec("INSERT INTO notes VALUES (2, 'two')"),
+        (e: unknown) => e instanceof EngineError && /read-only/.test(e.message),
+      );
+      writer.exec("INSERT INTO notes VALUES (2, 'two')");
+      assert.deepEqual(ro.query("SELECT COUNT(*) AS n FROM notes"), [{ n: "1" }]);
+    } finally {
+      ro.close();
+    }
+  });
+});
+
+test("NUMERIC is exact and surfaces as a string (never a lossy float)", () => {
+  withDb((db) => {
+    db.exec("CREATE TABLE pay (id INTEGER PRIMARY KEY, amt NUMERIC(24,2))");
+    db.query("INSERT INTO pay VALUES (?, ?)", [1, 19.99]);
+    db.query("INSERT INTO pay VALUES (?, ?)", [2, "1234567890123456789.125"]);
+    const rows = db.query<{ amt: string }>("SELECT amt FROM pay ORDER BY id");
+    assert.deepEqual(rows, [{ amt: "19.99" }, { amt: "1234567890123456789.13" }]);
+    assert.deepEqual(db.query("SELECT 0.1 + 0.2 AS s"), [{ s: "0.3" }]);
+    assert.throws(() => db.exec("INSERT INTO pay VALUES (3, 1e30)"), /numeric field overflow/);
   });
 });

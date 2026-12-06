@@ -130,6 +130,7 @@ pub struct IndexDef {
     pub params: IndexParams,
 }
 
+#[derive(Clone)]
 struct Node {
     vid: u64,
     vector: Vec<f32>,
@@ -149,6 +150,7 @@ struct Node {
 /// An HNSW vector index over one table column. Holds the graph plus a `vid ->
 /// node` map; MVCC visibility is resolved by the executor against the row
 /// versions the returned vids identify, so the index itself stays MVCC-agnostic.
+#[derive(Clone)]
 pub struct VectorIndex {
     pub def: IndexDef,
     nodes: Vec<Node>,

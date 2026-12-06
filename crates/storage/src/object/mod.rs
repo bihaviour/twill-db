@@ -222,6 +222,14 @@ impl ObjectStorage {
         ObjectStorage::with_store(Arc::new(store), &prefix, Config::default())
     }
 
+    /// Whether nothing durable exists under this prefix: no writer ever took
+    /// the lease and no log/layer was ever written. A read-only open (#142)
+    /// reports such a URL as `NotFound` rather than showing an empty database.
+    pub(crate) fn is_uninitialized(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.epoch == 0 && g.durable_lsn == 0 && g.deltas.is_empty() && g.image.is_none()
+    }
+
     // ---- key helpers -----------------------------------------------------
     fn lease_key(&self) -> String {
         format!("{}lease", self.prefix)
