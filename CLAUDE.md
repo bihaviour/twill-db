@@ -279,8 +279,12 @@ These are deliberate, not omissions — don't "fix" them without checking the ro
   snapshot predates a committed schema change to a table gets `ENGINE_ERR_CONFLICT`
   writing it (per-table runtime `schema_lsn`). New DDL kinds plug into
   `ddl::execute`. `twilldb migrate up` runs each file in one transaction.
-- The SQL surface is a focused subset; unsupported syntax returns `ENGINE_ERR_SQL`
-  (joins, subqueries, CTEs, DISTINCT remain out of scope). Phase 5 adds the
+- The SQL surface is a focused subset; unsupported syntax returns `ENGINE_ERR_SQL`.
+  Phase 1 shipped single-table only; joins, subqueries, non-recursive CTEs and
+  `DISTINCT` arrived in Phase 6B. Still rejected by design: recursive CTEs,
+  `LATERAL`, `GROUPING SETS`/`ROLLUP`/`CUBE`, and correlated subqueries under
+  aggregation or nested deeper than one level — see
+  `pages/specs/16-sql-compatibility.html` for the authoritative map. Phase 5 adds the
   `vector(N)` type, the `<->`/`<=>`/`<#>` distance operators, and HNSW indexes.
   The PostgREST-compat work (#27) additionally grows the *engine* surface with
   `::` casts, `GROUP BY`/`HAVING`, `LIMIT … OFFSET`, scalar functions, and
