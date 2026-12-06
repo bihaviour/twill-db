@@ -9,9 +9,7 @@ use crate::datapath;
 use crate::introspect::{self, Canned, SERVER_VERSION};
 use crate::protocol::{read_message, read_startup, Frontend, Out, Startup};
 use crate::reflect;
-use crate::types::{
-    column_type_oid, decode_param, encode_value, infer_column_oid, type_len, OID_TEXT,
-};
+use crate::types::{column_type_oid, encode_value, infer_column_oid, type_len, OID_TEXT};
 use engine::{Connection, EngineError, EngineStatus, Value};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -445,18 +443,27 @@ impl Session {
         if self.skip_until_sync {
             return;
         }
-        if !self.stmts.contains_key(&stmt) {
+        let Some(prep) = self.stmts.get(&stmt) else {
             return self.fail(
                 out,
                 "26000",
                 &format!("unknown prepared statement '{stmt}'"),
             );
-        }
-        let values: Vec<Value> = params
+        };
+        // Decode each parameter as the type the client declared in Parse
+        // (#157); an undeclared one (OID 0) keeps the untyped inference.
+        let decoded: Result<Vec<Value>, _> = params
             .iter()
             .enumerate()
-            .map(|(i, raw)| decode_param(raw, fmt_at(&param_formats, i)))
+            .map(|(i, raw)| {
+                let oid = prep.param_oids.get(i).copied().unwrap_or(0);
+                crate::params::decode_typed(raw, fmt_at(&param_formats, i), oid, i + 1)
+            })
             .collect();
+        let values = match decoded {
+            Ok(v) => v,
+            Err((code, msg)) => return self.fail(out, code, &msg),
+        };
         self.portals.insert(
             portal,
             Portal {
