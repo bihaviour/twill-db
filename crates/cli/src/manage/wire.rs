@@ -22,7 +22,8 @@
 //! (rejected for `postgres://` in [`super`]).
 
 use engine::{
-    CatalogColumn, CatalogForeignKey, CatalogTable, ColumnType, EngineStats, ResultSet, Value,
+    CatalogColumn, CatalogForeignKey, CatalogTable, ColumnType, EngineStats, ResultSet,
+    TemporalKind, Value,
 };
 use twill_bench::pgclient::{ExecError, PgClient, QueryResult};
 
@@ -210,6 +211,15 @@ fn parse_column_type(s: &str) -> ColumnType {
             .map(ColumnType::Vector)
             .unwrap_or(ColumnType::Text),
         "numeric" => ColumnType::Numeric(None),
+        "date" => ColumnType::Temporal(TemporalKind::Date),
+        "time" | "time without time zone" => ColumnType::Temporal(TemporalKind::Time),
+        "timestamp" | "timestamp without time zone" => {
+            ColumnType::Temporal(TemporalKind::Timestamp)
+        }
+        "timestamptz" | "timestamp with time zone" => {
+            ColumnType::Temporal(TemporalKind::TimestampTz)
+        }
+        "interval" => ColumnType::Temporal(TemporalKind::Interval),
         s if s.starts_with("numeric(") && s.ends_with(')') => {
             let inner = &s[8..s.len() - 1];
             match inner.split_once(',').map(|(p, sc)| (p.parse(), sc.parse())) {
@@ -230,6 +240,7 @@ fn pg_type_name(ty: ColumnType) -> &'static str {
         ColumnType::Real => "real",
         ColumnType::Blob => "bytea",
         ColumnType::Numeric(_) => "numeric",
+        ColumnType::Temporal(k) => k.pg_name(),
         // `vector(N)` flattens to text on the pgwire reflection path, matching the
         // engine's own `catalog()`.
         ColumnType::Text | ColumnType::Vector(_) => "text",

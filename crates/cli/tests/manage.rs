@@ -449,6 +449,75 @@ fn db_reset_is_safe_by_default_and_rebuilds() {
 }
 
 #[test]
+fn date_time_columns_in_gen_types_and_schema_dump() {
+    // #137: native date/time columns map to TS strings (the embedded ABI hands
+    // back Postgres text) and dump as re-parseable Postgres type names.
+    let dir = scratch("temporal");
+    let url = db_url(&dir);
+    manage::run(
+        "sql",
+        &args(&[
+            &url,
+            "CREATE TABLE ev (id integer primary key, day date NOT NULL, \
+             at timestamp with time zone DEFAULT now(), local_at timestamp, \
+             dur interval, t time)",
+        ]),
+    )
+    .unwrap();
+    let ts = manage::run("gen", &args(&["types", &url])).unwrap();
+    assert!(ts.contains("day: string;"), "date mapping: {ts}");
+    assert!(
+        ts.contains("at: string | null;"),
+        "timestamptz mapping: {ts}"
+    );
+    assert!(ts.contains("dur: string | null;"), "interval mapping: {ts}");
+
+    let dump = manage::run("schema", &args(&["dump", &url])).unwrap();
+    for want in [
+        "day date NOT NULL",
+        "at timestamptz DEFAULT",
+        "local_at timestamp",
+        "dur interval",
+        "t time",
+    ] {
+        assert!(dump.contains(want), "{want}: {dump}");
+    }
+    // The dump re-parses into the same native types.
+    let dir2 = scratch("temporal2");
+    let url2 = db_url(&dir2);
+    for stmt in dump.split(';') {
+        let s = stmt.trim();
+        if !s.is_empty() {
+            manage::run("sql", &args(&[&url2, s])).unwrap();
+        }
+    }
+    let d = manage::run("describe", &args(&[&url2, "ev"])).unwrap();
+    assert!(
+        d.contains("timestamptz") && d.contains("interval"),
+        "got: {d}"
+    );
+    // Values render in Postgres text form.
+    manage::run(
+        "sql",
+        &args(&[
+            &url,
+            "INSERT INTO ev (id, day, at) VALUES (1, '2024-01-31', '2024-01-31 10:00+07')",
+        ]),
+    )
+    .unwrap();
+    let out = manage::run(
+        "sql",
+        &args(&[&url, "SELECT day + INTERVAL '1 month', at FROM ev"]),
+    )
+    .unwrap();
+    assert!(out.contains("2024-02-29 00:00:00"), "got: {out}");
+    assert!(out.contains("2024-01-31 03:00:00+00"), "got: {out}");
+
+    fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&dir2).ok();
+}
+
+#[test]
 fn schema_dump_reconstructs_reparseable_ddl() {
     let dir = scratch("schemadump");
     let url = db_url(&dir);

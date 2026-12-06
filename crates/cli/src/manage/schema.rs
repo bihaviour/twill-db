@@ -87,5 +87,6 @@ fn sql_type(ty: ColumnType) -> String {
         ColumnType::Vector(n) => format!("vector({n})"),
         ColumnType::Numeric(Some((p, s))) => format!("numeric({p},{s})"),
         ColumnType::Numeric(None) => "numeric".to_string(),
+        ColumnType::Temporal(k) => k.sql_name().to_string(),
     }
 }
