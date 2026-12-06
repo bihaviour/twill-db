@@ -440,6 +440,9 @@ pub enum Expr {
         query: Box<SelectStmt>,
         negated: bool,
     },
+    /// A window function call `f(…) OVER (…)` (#138). Valid only in the select
+    /// list / ORDER BY; evaluated by `window.rs`.
+    Window(Box<crate::window::WindowCall>),
 }
 
 /// The storage class a `::type` cast coerces to. Types we don't specifically
@@ -683,6 +686,9 @@ struct Parser {
     max_param: usize,
     /// Index assigned to each `:name`, so a repeated name reuses its slot.
     named_params: std::collections::HashMap<String, usize>,
+    /// The `WINDOW` definitions of the select core parsed last, so the
+    /// enclosing `select()` can resolve `OVER name` in its `ORDER BY` (#138).
+    window_defs: Vec<(String, crate::window::WindowSpec)>,
 }
 
 impl Parser {
@@ -694,6 +700,7 @@ impl Parser {
             next_param: 1,
             max_param: 0,
             named_params: std::collections::HashMap::new(),
+            window_defs: Vec::new(),
         }
     }
 
@@ -1795,6 +1802,7 @@ impl Parser {
         let with = self.parse_with()?;
         let mut q = self.select_core()?;
         q.with = with;
+        let window_defs = std::mem::take(&mut self.window_defs);
         loop {
             let op = if self.eat_kw("union") {
                 SetOp::Union
@@ -1822,6 +1830,7 @@ impl Parser {
             });
         }
         q.order_by = self.parse_order_by()?;
+        crate::window::resolve_named_keys(&mut q.order_by, &window_defs)?;
         let (limit, offset) = self.parse_limit_offset()?;
         q.limit = limit;
         q.offset = offset;
@@ -1886,6 +1895,21 @@ impl Parser {
         } else {
             None
         };
+        // `WINDOW w AS (…), …` — named windows, resolved into the calls here.
+        let mut defs: Vec<(String, crate::window::WindowSpec)> = Vec::new();
+        if self.eat_kw("window") {
+            loop {
+                let name = self.ident()?;
+                self.expect_kw("as")?;
+                let spec = self.window_spec()?;
+                defs.push((name, crate::window::resolve_def(spec, &defs)?));
+                if !self.skip(Tok::Comma) {
+                    break;
+                }
+            }
+        }
+        crate::window::resolve_named_items(&mut items, &defs)?;
+        self.window_defs = defs;
         Ok(SelectStmt {
             with: Vec::new(),
             distinct,
@@ -2527,6 +2551,106 @@ impl Parser {
     /// consumed and the cursor sits on `(`. Aggregate names produce
     /// [`Expr::Aggregate`]; everything else a scalar [`Expr::Func`].
     fn func_call(&mut self, name: String) -> Result<Expr> {
+        let call = self.plain_func_call(name)?;
+        if self.eat_kw("over") {
+            let spec = if self.peek() == &Tok::LParen {
+                self.window_spec()?
+            } else {
+                crate::window::WindowSpec {
+                    base: Some(self.ident()?),
+                    ..Default::default()
+                }
+            };
+            return crate::window::make_call(call, spec);
+        }
+        Ok(call)
+    }
+
+    /// `( [name] [PARTITION BY …] [ORDER BY …] [frame] )` — a window spec; the
+    /// cursor sits on `(`.
+    fn window_spec(&mut self) -> Result<crate::window::WindowSpec> {
+        use crate::window::WindowSpec;
+        self.expect(Tok::LParen)?;
+        let mut spec = WindowSpec::default();
+        if let Some(w) = self.peek_word() {
+            let clause = ["partition", "order", "rows", "range", "groups"]
+                .iter()
+                .any(|k| w.eq_ignore_ascii_case(k));
+            if !clause {
+                spec.base = Some(self.ident()?);
+            }
+        }
+        if self.eat_kw("partition") {
+            self.expect_kw("by")?;
+            loop {
+                spec.partition_by.push(self.expr()?);
+                if !self.skip(Tok::Comma) {
+                    break;
+                }
+            }
+        }
+        spec.order_by = self.parse_order_by()?;
+        if self.is_kw("rows") || self.is_kw("range") || self.is_kw("groups") {
+            spec.frame = Some(self.window_frame()?);
+        }
+        self.expect(Tok::RParen)?;
+        Ok(spec)
+    }
+
+    /// `{ROWS|RANGE} {bound | BETWEEN bound AND bound}`.
+    fn window_frame(&mut self) -> Result<crate::window::Frame> {
+        let rows = if self.eat_kw("rows") {
+            true
+        } else if self.eat_kw("range") {
+            false
+        } else {
+            return Err(EngineError::sql("GROUPS window frames are not supported"));
+        };
+        let (start, end) = if self.eat_kw("between") {
+            let s = self.frame_bound()?;
+            self.expect_kw("and")?;
+            (s, self.frame_bound()?)
+        } else {
+            (self.frame_bound()?, crate::window::Bound::CurrentRow)
+        };
+        if self.is_kw("exclude") {
+            return Err(EngineError::sql("window frame EXCLUDE is not supported"));
+        }
+        Ok(crate::window::Frame { rows, start, end })
+    }
+
+    fn frame_bound(&mut self) -> Result<crate::window::Bound> {
+        use crate::window::Bound;
+        if self.eat_kw("unbounded") {
+            return if self.eat_kw("preceding") {
+                Ok(Bound::UnboundedPreceding)
+            } else {
+                self.expect_kw("following")?;
+                Ok(Bound::UnboundedFollowing)
+            };
+        }
+        if self.eat_kw("current") {
+            self.expect_kw("row")?;
+            return Ok(Bound::CurrentRow);
+        }
+        let n = match self.bump() {
+            Tok::Int(n) if n >= 0 => n as u64,
+            other => {
+                return Err(EngineError::sql(format!(
+                    "frame offset must be a non-negative integer literal, got {other:?}"
+                )))
+            }
+        };
+        if self.eat_kw("preceding") {
+            Ok(Bound::Preceding(n))
+        } else {
+            self.expect_kw("following")?;
+            Ok(Bound::Following(n))
+        }
+    }
+
+    /// A function or aggregate call (no `OVER`); cursor sits on `(`.
+    fn plain_func_call(&mut self, name: String) -> Result<Expr> {
         if let Some(func) = agg_func(&name) {
             return self.aggregate_call(func);
         }
@@ -2932,6 +3056,7 @@ fn is_clause_kw(w: &str) -> bool {
         "union",
         "intersect",
         "except",
+        "window",
     ]
     .iter()
     .any(|k| w.eq_ignore_ascii_case(k))
@@ -2958,6 +3083,7 @@ fn is_from_boundary_kw(w: &str) -> bool {
         "union",
         "intersect",
         "except",
+        "window",
         "as",
     ]
     .iter()

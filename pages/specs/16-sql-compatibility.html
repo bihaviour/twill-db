@@ -142,7 +142,7 @@
 <tr><td>Subqueries: scalar, <code>IN (SELECT …)</code>, <code>EXISTS</code>, derived tables <code>FROM (SELECT …)</code>, correlated</td><td>✅ / ◑</td><td>Non-correlated scalar/<code>IN</code>/<code>EXISTS</code> and derived tables (6B). Correlated scalar/<code>EXISTS</code> subqueries in a non-aggregated <code>SELECT</code>/<code>WHERE</code> evaluate per outer row (bound to the outer row, then folded). Correlation under aggregation or nested deeper than one level stays ✗.</td></tr>
 <tr><td>CTEs <code>WITH … AS (…)</code>, recursive CTEs</td><td>✅ / ✗</td><td>Non-recursive <code>WITH</code> materialized as derived tables (6B). Recursive CTEs are ✗.</td></tr>
 <tr><td>Set ops <code>UNION [ALL]</code> / <code>INTERSECT</code> / <code>EXCEPT</code></td><td>✅ (6B)</td><td>Combine two result sets (arity checked); <code>ALL</code> keeps multiset semantics.</td></tr>
-<tr><td>Window functions <code>OVER (…)</code></td><td>✗</td><td>OLAP-shaped; out of scope for the core (compose DuckDB, spec 12).</td></tr>
+<tr><td>Window functions <code>OVER (…)</code></td><td>✅ (#138)</td><td><code>row_number</code>/<code>rank</code>/<code>dense_rank</code>/<code>percent_rank</code>/<code>cume_dist</code>/<code>ntile</code>, <code>lag</code>/<code>lead</code>/<code>first_value</code>/<code>last_value</code>, and <code>count/sum/avg/min/max … OVER (PARTITION BY … ORDER BY …)</code> with PostgreSQL's default frame (<code>RANGE UNBOUNDED PRECEDING .. CURRENT ROW</code>, peers included; no <code>ORDER BY</code> = whole partition). Explicit <code>ROWS BETWEEN n PRECEDING AND n FOLLOWING</code> frames and named windows (<code>WINDOW w AS (…)</code>, extendable as <code>OVER (w ORDER BY …)</code>). Select list + <code>ORDER BY</code> only; in <code>WHERE</code>/<code>GROUP BY</code>/<code>HAVING</code> → <code>42P20</code>. Windows run after grouping (<code>sum(sum(x)) OVER ()</code>). ✗: <code>RANGE</code> offset frames, <code>GROUPS</code>, <code>EXCLUDE</code>, <code>DISTINCT</code>/<code>FILTER</code> windows, <code>nth_value</code>.</td></tr>
 <tr><td><code>LATERAL</code>, <code>GROUPING SETS</code>/<code>ROLLUP</code>/<code>CUBE</code>, <code>TABLESAMPLE</code></td><td>✗</td><td>Out of scope.</td></tr>
 </tbody>
 </table>
@@ -157,7 +157,7 @@
 <tr><td>Comparison <code>= &lt;&gt; != &lt; &lt;= &gt; &gt;=</code>, logical <code>AND/OR/NOT</code>, three-valued logic</td><td>✅</td><td>—</td></tr>
 <tr><td>Arithmetic <code>+ - * / %</code>, unary <code>-</code>/<code>+</code></td><td>✅</td><td>Int overflow promotes to real; integer <code>/</code> and <code>%</code> by zero → NULL (SQLite-ish).</td></tr>
 <tr><td><code>IS [NOT] NULL</code></td><td>✅</td><td>—</td></tr>
-<tr><td><code>[NOT] LIKE</code> / <code>ILIKE</code> / <code>… ESCAPE c</code></td><td>◑ (6A)</td><td><code>%</code>/<code>_</code> wildcards, <strong>ASCII case-insensitive</strong>. <code>ESCAPE</code> and <code>ILIKE</code> parse (6A); the case-sensitive <code>LIKE</code> vs <code>ILIKE</code> split is deferred to 6E.</td></tr>
+<tr><td><code>[NOT] LIKE</code> / <code>[NOT] ILIKE</code> / <code>… ESCAPE c</code></td><td>✅ (6A/6E, #138)</td><td><code>%</code>/<code>_</code> wildcards. <code>LIKE</code> is case-sensitive, <code>ILIKE</code> folds ASCII case (6E split). Verified on the single-table and relational (join) paths and over pgwire (<code>crates/engine/tests/window_138.rs</code>, <code>crates/server/tests/pg_compat.rs</code>).</td></tr>
 <tr><td>Vector distance <code>&lt;-&gt;</code> / <code>&lt;=&gt;</code> / <code>&lt;#&gt;</code></td><td>✅</td><td>Phase 5.</td></tr>
 <tr><td>String concat <code>||</code></td><td>✅ (6A)</td><td>NULL-propagating; binds looser than <code>+</code>/<code>-</code>, tighter than comparison.</td></tr>
 <tr><td><code>BETWEEN … AND …</code>, <code>IN (list)</code>, <code>NOT IN</code></td><td>✅ (6A)</td><td>Three-valued logic preserved; <code>IN (SELECT …)</code> waits for 6B.</td></tr>
@@ -302,9 +302,21 @@
 </section>
 
 <section>
+<h3>Window functions (#138) <span class="badge badge-status status-review">Implemented</span></h3>
+<p>Window functions were promoted out of the non-goals: running balances and ranked lists are OLTP-app shapes, not just analytics. They are pure frontend growth — no WAL, catalog, ABI or storage-seam change (<code>ENGINE_ABI_VERSION</code> and <code>STORAGE_TRAIT_VERSION</code> unchanged).</p>
+<div class="callout success">
+<p class="callout-title">Shipped</p>
+<p>The parser builds an <code>Expr::Window</code> for <code>f(…) OVER (…)</code> / <code>OVER name</code> and resolves <code>WINDOW</code> definitions at parse time. Evaluation lives in <code>crates/engine/src/window.rs</code> as a rewrite of one select core: (1) an <em>inner</em> window-free core — the original <code>FROM</code>/<code>WHERE</code>/<code>GROUP BY</code>/<code>HAVING</code>, the window-free select items, plus hidden helper columns for every window argument / partition key / order key — runs through the ordinary relational executor (so RLS, joins, CTEs, derived tables and grouping apply unchanged); (2) the window pass sorts by partition + order keys, splits partitions and peer groups, and evaluates each function over its frame (aggregate frames starting at <code>UNBOUNDED PRECEDING</code> accumulate incrementally, so a running balance is linear); (3) an <em>outer</em> select restores the projection order and applies <code>DISTINCT</code>/<code>ORDER BY</code>/<code>LIMIT</code>/<code>OFFSET</code>. Any query with a window routes to the relational path. Tests: <code>crates/engine/tests/window_138.rs</code>; over the wire in <code>crates/server/tests/pg_compat.rs</code>.</p>
+</div>
+<ul>
+<li>Follow-ups: <code>RANGE</code> frames with value offsets, <code>GROUPS</code> frames, <code>EXCLUDE</code>, <code>nth_value</code>, <code>FILTER (WHERE …)</code> on window aggregates, <code>string_agg</code>/<code>json_agg</code> as windows, and a shared-sort optimisation when several windows use the same spec.</li>
+</ul>
+</section>
+
+<section>
 <h2>Deliberate non-goals (kept rejected)</h2>
 <ul>
-<li><strong>OLAP-shaped query features</strong> — window functions, <code>GROUPING SETS</code>/<code>ROLLUP</code>/<code>CUBE</code>, <code>LATERAL</code>, recursive CTEs. Composed via DuckDB over shared storage (spec <a href="12-capabilities.html">12</a>), not built into the OLTP core.</li>
+<li><strong>OLAP-shaped query features</strong> — <code>GROUPING SETS</code>/<code>ROLLUP</code>/<code>CUBE</code>, <code>LATERAL</code>, recursive CTEs. Composed via DuckDB over shared storage (spec <a href="12-capabilities.html">12</a>), not built into the OLTP core.</li>
 <li><strong>Procedural &amp; extensibility surface</strong> — PL/pgSQL, <code>CREATE FUNCTION</code>/<code>TRIGGER</code>/<code>EXTENSION</code>/<code>SCHEMA</code>, roles/<code>GRANT</code>, <code>LISTEN</code>/<code>NOTIFY</code>, full-text search. Auth and services are composed <em>around</em> the engine, not welded in.</li>
 <li><strong>Exact-decimal / arbitrary-precision numerics</strong> — <code>NUMERIC(p,s)</code> maps to <code>f64</code>. A true decimal type would extend the value model (spec 02) and is out of scope here.</li>
 <li><strong>PostgreSQL's structured/extensible type system</strong> — arrays, composite types, ranges, enums, geometric/network types, <code>hstore</code>. Encode app-side into <code>Text</code>/<code>Blob</code>.</li>
