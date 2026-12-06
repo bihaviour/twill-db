@@ -84,8 +84,13 @@ typedef enum {
     ENGINE_ERR_STORAGE   = 4,   /* backend I/O, CAS rejected, S3 fault */
     ENGINE_ERR_TXN       = 5,   /* illegal state-machine transition */
     ENGINE_ERR_MISUSE    = 6,   /* null handle, use-after-free, bad arg */
-    ENGINE_ERR_INTERNAL  = 7    /* bug; engine remains defined, never UB */
+    ENGINE_ERR_INTERNAL  = 7,   /* bug; engine remains defined, never UB */
+    ENGINE_ERR_FENCED    = 8    /* v4 (#141): not (or no longer) the writer —
+                                   fenced / draining / lease busy; retryable */
 } EngineStatus;
+/* v4 (#141) lease handoff: engine_drain, engine_renew_lease,
+   engine_writer_state, engine_open_status, engine_open_error — see
+   06-lifecycle-controller "Embedded lease handoff". */
 
 /* ---- lifecycle ------------------------------------------------------ */
 /* url: "file://./local.db" or "s3://bucket/mydb?region=..." (NUL-terminated).

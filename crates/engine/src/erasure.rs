@@ -130,10 +130,12 @@ impl Database {
                 "purge the base database; a branch is erased by expiring it",
             ));
         }
-        if self.is_fenced() {
+        if self.writer_state() != crate::lease::WriterState::Writer {
+            // #141: fenced by a newer writer, or draining — retryable on the
+            // current writer, never here.
             return Err(EngineError::new(
-                EngineStatus::ErrConflict,
-                "this writer was fenced by a newer one; it cannot purge",
+                EngineStatus::ErrFenced,
+                "this writer is fenced or draining; it cannot purge (retryable on the current writer)",
             ));
         }
         let storage = &self.storage;

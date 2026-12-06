@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deploy on Cloud Run · Twill DB docs</title>
+<meta name="description" content="Run Twill DB embedded in a Bun app on Google Cloud Run: service settings, the writer-lease handoff during revision rollouts (drain on SIGTERM, retryable ERR_FENCED / 57T01), crash-expiry bounds, and the measured cold-start budget.">
+<link rel="stylesheet" href="../assets/app.css">
+<script>try{var t=localStorage.getItem('bd-theme')||((window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<button class="nav-toggle" aria-label="Toggle navigation">☰</button>
+<div class="layout">
+<aside class="sidebar" id="sidebar"></aside>
+<main class="content" id="main">
+<article>
+<header class="page-header">
+<div class="spec-meta">
+<span class="badge badge-status status-review">User guide</span>
+<span class="spec-date">Guide · #141</span>
+</div>
+<h1>Deploy on Cloud Run (embedded)</h1>
+<p class="lede">The embedded profile: a Bun app on Cloud Run with the engine in-process through <code>@twilldb/bun</code>, <strong>one writer</strong> (max instances = 1), bursty traffic, data that must not be lost — a money ledger, say. The hard moment is a deploy: for a while the old and the new revision run side by side, and a crashed instance may still appear to hold the database. This page is the recipe that keeps writes working through that window with no stuck lease, no lost acknowledged commit, and no split brain.</p>
+</header>
+
+<section>
+<h2>Pick the storage first</h2>
+<p>Everything below is backend-agnostic, but on Cloud Run <em>where the bytes live</em> decides whether two overlapping instances are truly fenced. The fence is a compare-and-swap; it is only as strong as the storage's CAS across machines.</p>
+<table>
+<thead><tr><th>Option</th><th>Cross-instance fence</th><th>Status</th></tr></thead>
+<tbody>
+<tr><td><code>file:///mnt/db/ledger.db</code> on a <strong>Filestore (NFS) volume mount</strong></td><td>Yes — the cross-handle append lock is <code>flock</code> on <code>ledger.db.lease</code>, which the Linux NFS client maps to NFS byte-range locks; every commit is <code>fsync</code>'d.</td><td><strong>Recommended today.</strong></td></tr>
+<tr><td><code>gs://bucket/db</code> with a native GCS client (conditional writes via <code>ifGenerationMatch</code>)</td><td>Yes — the CAS is GCS's own precondition.</td><td><strong>Not yet implemented.</strong> Today <code>gs://</code> resolves to the directory-backed object floor under <code>$TWILL_OBJECT_ROOT</code>; a native GCS client is a tracked follow-up.</td></tr>
+<tr><td><code>gs://…</code> with <code>TWILL_OBJECT_ROOT</code> on a <strong>Cloud Storage FUSE</strong> volume</td><td><strong>No</strong> — the floor's CAS lock (<code>.cas-lock</code>, <code>flock</code>) is not shared across machines by a FUSE-mounted bucket.</td><td>Dev / staging only. Do not hold a ledger here: two overlapping instances could both claim a commit-log slot.</td></tr>
+</tbody>
+</table>
+<div class="callout warning">
+<p class="callout-title">Why this matters for a ledger</p>
+<p>The handoff below never relies on clocks or on the old instance behaving — it relies on the epoch CAS. Put the database where that CAS is real across machines, or the guarantee is only as good as Cloud Run's timing.</p>
+</div>
+</section>
+
+<section>
+<h2>Service settings</h2>
+<table>
+<thead><tr><th>Setting</th><th>Value</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Max instances</td><td><code>1</code></td><td>One writer per database. Cloud Run may still run an old and a new instance side by side during a rollout — that overlap is what the lease handoff handles.</td></tr>
+<tr><td>Min instances</td><td><code>1</code> for a ledger (or <code>0</code> to scale to zero)</td><td>A warm instance never pays the cold start below. With <code>0</code> the first request after idle pays a full open + WAL replay.</td></tr>
+<tr><td>CPU allocation</td><td><strong>Always allocated</strong> (<code>--no-cpu-throttling</code>)</td><td>Lets <code>keepLeaseAlive()</code> run between requests and the drain finish promptly. With request-based CPU the timer is throttled; that is safe (an idle lease simply lapses and the next write re-stamps it) but a waiting new instance then sees an expired lease and takes over instead of waiting for a drain.</td></tr>
+<tr><td>Graceful shutdown</td><td>Handle <code>SIGTERM</code>: <code>db.drain()</code> then <code>db.close()</code></td><td>Cloud Run sends <code>SIGTERM</code> and allows a <strong>10 s</strong> grace period before <code>SIGKILL</code>. A drain takes one in-flight commit plus one lease write — well inside it.</td></tr>
+<tr><td>Concurrency</td><td><code>20</code>–<code>80</code></td><td>Bun runs FFI calls on its one JS thread, so commits from one instance are serialized; very high concurrency only queues requests behind them.</td></tr>
+<tr><td>Startup</td><td>Listen first, open the DB with <code>openWhenWritable()</code></td><td>A blocking open that waits for the old instance's lease would stall the startup probe; the async helper polls without blocking the event loop.</td></tr>
+<tr><td>Execution environment</td><td><code>gen2</code></td><td>Required for NFS / Cloud Storage volume mounts.</td></tr>
+</tbody>
+</table>
+<pre data-lang="bash"><code>gcloud run deploy ledger \
+  --image=REGION-docker.pkg.dev/PROJECT/apps/ledger:latest \
+  --max-instances=1 --min-instances=1 --no-cpu-throttling \
+  --concurrency=40 --timeout=60 --execution-environment=gen2 \
+  --add-volume=name=db,type=nfs,location=FILESTORE_IP:/ledger \
+  --add-volume-mount=volume=db,mount-path=/mnt/db \
+  --set-env-vars=TWILL_URL=file:///mnt/db/ledger.db</code></pre>
+</section>
+
+<section>
+<h2>The handoff during a rollout</h2>
+<ol>
+<li><strong>New instance starts</strong> and opens the database. The old instance still holds a <em>live</em> lease, so the open waits (<code>lease=wait</code>, the default) — or, with <code>openWhenWritable()</code>, polls asynchronously.</li>
+<li>Cloud Run routes traffic to the new revision and sends <strong><code>SIGTERM</code></strong> to the old instance.</li>
+<li>The old instance calls <strong><code>db.drain()</code></strong>: new writes are rejected at once with the retryable <code>ERR_FENCED</code>; commits already in flight become durable and are acknowledged normally; then the lease is <em>released</em> (stamped free, epoch kept).</li>
+<li>The new instance sees the release on its next poll (100 ms) and acquires. Its replay includes every commit the old one acknowledged.</li>
+<li>Anything that hit the old instance after the drain gets <code>ERR_FENCED</code> — answer <code>503</code> with <code>Retry-After</code>; the retry lands on the new revision.</li>
+</ol>
+<p>If the old instance never drains (crashed, hung, killed), the new one acquires when the lease <strong>expires</strong> — at most one TTL after the old instance's last renewal — or, at the latest, takes over when <code>lease_wait_ms</code> runs out. Taking over is always <em>safe</em>: the acquire bumps the CAS epoch, so the old instance's next commit fails <code>ERR_FENCED</code> without writing a byte, and an append that raced the take-over is either already in the new instance's replay or rejected. On object storage the new holder also seals the log tail with an empty barrier segment when it takes over an unreleased lease, so a straggling append from the old holder cannot land after the new holder's replay.</p>
+</section>
+
+<section>
+<h2>Lease parameters and bounds</h2>
+<p>All three are connection-string parameters, identical on <code>file://</code>, <code>gs://</code>, <code>s3://</code> and <code>r2://</code> (the Bun/Node options <code>lease</code>, <code>leaseWaitMs</code>, <code>leaseTtlMs</code> append them):</p>
+<table>
+<thead><tr><th>Parameter</th><th>Default</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>lease=wait|takeover|fail</code></td><td><code>wait</code></td><td>What an open does if another instance holds a <em>live</em> lease: wait (bounded) then take over; take over at once; or fail immediately with the retryable <code>ERR_FENCED</code> (“writer lease busy”).</td></tr>
+<tr><td><code>lease_wait_ms</code></td><td><code>10000</code></td><td>Upper bound for <code>wait</code>.</td></tr>
+<tr><td><code>lease_ttl_ms</code></td><td><code>10000</code></td><td>How long one acquire/renewal keeps the lease live (50 ms – 600 s).</td></tr>
+</tbody>
+</table>
+<ul class="reqs">
+<li><span class="req-tag must">Renewal</span> Every write re-stamps the lease once less than half its TTL remains (lazily — the embedded engine runs no threads). <code>db.keepLeaseAlive(3000)</code> or <code>db.renewLease()</code> keeps a read-mostly instance's lease live. A busy writer's lease therefore never lapses; an idle one lapses within one TTL, which is harmless — with no contender, the next write re-stamps it under the same epoch.</li>
+<li><span class="req-tag must">Crash expiry</span> A crashed holder blocks a waiting instance for <strong>at most <code>lease_ttl_ms</code></strong> after its last renewal (10 s by default — the same as Cloud Run's grace period).</li>
+<li><span class="req-tag must">Writable within</span> <strong><code>min(lease_wait_ms, remaining TTL) + 100 ms</code></strong>; after a clean drain, one poll (~100 ms).</li>
+<li><span class="req-tag should">Clocks</span> Expiry is wall-clock; skew between instances only shifts <em>when</em> a waiter takes over, never whether the fence holds.</li>
+</ul>
+</section>
+
+<section>
+<h2>The retryable error</h2>
+<table>
+<thead><tr><th>Surface</th><th>Value</th></tr></thead>
+<tbody>
+<tr><td>C ABI</td><td><code>ENGINE_ERR_FENCED = 8</code> (ABI v4); <code>engine_writer_state(h)</code> → <code>2</code> fenced, <code>1</code> draining</td></tr>
+<tr><td><code>@twilldb/bun</code> / <code>@twilldb/node</code></td><td><code>EngineError</code> with <code>status === 8</code>, <code>fenced === true</code>, <code>retryable === true</code>; <code>db.writerState</code></td></tr>
+<tr><td>PHP</td><td><code>EngineError::ERR_FENCED</code>, <code>$e-&gt;retryable</code>; <code>$db-&gt;writerState()</code></td></tr>
+<tr><td>Server mode (pgwire)</td><td>SQLSTATE <code>57T01</code> — distinct from <code>40001</code>: reconnect, don't re-run on this connection</td></tr>
+</tbody>
+</table>
+<p>It always means: <em>this instance is not (or no longer) the writer, and nothing of the failed statement was committed.</em> Don't retry on the same handle — reopen, or return <code>503</code> so the request is retried against the current writer. Ordinary write conflicts stay <code>ENGINE_ERR_CONFLICT</code> / <code>40001</code> (re-run the transaction on the same handle).</p>
+</section>
+
+<section>
+<h2>Example: <code>@twilldb/bun</code> on Cloud Run</h2>
+<pre data-lang="ts"><code>import { openWhenWritable, withRetry, EngineError, type Database } from "@twilldb/bun";
+
+const URL = process.env.TWILL_URL ?? "file:///mnt/db/ledger.db";
+let db: Database | null = null;
+
+// Listen first so the startup probe passes, then wait for the old revision to
+// drain (async poll — never blocks the event loop; takes over after 15 s).
+const ready = openWhenWritable(URL, { timeoutMs: 15_000 }).then((d) =&gt; {
+  d.exec("CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY, account TEXT, cents INTEGER)");
+  d.keepLeaseAlive(3_000); // read-mostly periods keep the lease live too
+  return (db = d);
+});
+
+Bun.serve({
+  port: Number(process.env.PORT ?? 8080),
+  async fetch(req) {
+    const d = db ?? (await ready);
+    if (req.method !== "POST") {
+      return Response.json(d.query("SELECT account, sum(cents) AS cents FROM ledger GROUP BY account"));
+    }
+    const { account, cents } = await req.json();
+    try {
+      await withRetry(() =&gt; d.transaction((tx) =&gt; {
+        tx.query("INSERT INTO ledger (account, cents) VALUES (?, ?)", [account, cents]);
+      }));
+      return new Response("ok");
+    } catch (e) {
+      if (e instanceof EngineError &amp;&amp; e.fenced) {
+        // Draining or superseded: nothing was committed. Let the client retry
+        // — it will reach the new revision.
+        return new Response("writer moving, retry", { status: 503, headers: { "Retry-After": "1" } });
+      }
+      throw e;
+    }
+  },
+});
+
+process.on("SIGTERM", () =&gt; {
+  if (db) {
+    db.drain(); // reject new writes, finish in-flight commits, release the lease
+    db.close();
+  }
+  process.exit(0);
+});</code></pre>
+<p><code>withRetry</code> retries <code>ERR_CONFLICT</code>/<code>ERR_STORAGE</code> with backoff and re-throws <code>ERR_FENCED</code> unless you pass a <code>reopen</code> callback. The same <code>drain()</code>/<code>renewLease()</code>/<code>writerState</code> surface exists in <code>@twilldb/node</code> and the PHP binding.</p>
+</section>
+
+<section>
+<h2>Cold-start budget</h2>
+<p>With <code>min-instances=0</code> a cold instance opens the database before its first query: list + read the commit log, acquire the lease, replay the WAL, run the query. Measured with <code>twill-bench coldstart</code> through the object-client seam with a seeded <strong>GCS latency model</strong> (assumed, not measured: GET first byte p50 30 / p95 80 ms; conditional PUT p50 45 / p95 120 ms; LIST p50 35 / p95 90 ms per 1000 keys; 100 MB/s), 1 KB rows, 20 trials each:</p>
+<table>
+<thead><tr><th>DB size</th><th>Commits (log segments)</th><th>GETs per open</th><th>First query p50</th><th>p95</th></tr></thead>
+<tbody>
+<tr><td>1 MB</td><td>3 (500 rows / commit)</td><td>10</td><td>0.81 s</td><td>0.92 s</td></tr>
+<tr><td>10 MB</td><td>21</td><td>46</td><td>2.3 s</td><td>2.6 s</td></tr>
+<tr><td>100 MB</td><td>201</td><td>406</td><td>17.7 s</td><td>18.3 s</td></tr>
+<tr><td>1 MB</td><td>101 (10 rows / commit)</td><td>206</td><td>7.8 s</td><td>8.2 s</td></tr>
+<tr><td>1 MB</td><td>1001 (1 row / commit)</td><td>2006</td><td>73.0 s</td><td>74.3 s</td></tr>
+</tbody>
+</table>
+<p>CPU (decode + replay) is ~6–7 ms per MB; everything else is object-store round trips (each open also issues ~8 LISTs: layer discovery, the erasure-checkpoint lookup, log listings and the acquire's catch-up check). The lesson is in the last two rows: <strong>cold start grows with the number of commits ever made, not with bytes</strong> — the open path reads every commit-log segment, twice (backend recovery, then the engine's replay), one request at a time. A ledger that commits row by row crosses a minute within a thousand commits. Until a WAL checkpoint/log truncation lands, <strong>run a ledger with <code>min-instances=1</code></strong> (no cold starts in steady state; a rollout pays one open on the new instance, overlapped with the old one serving), and batch writes per transaction where you can.</p>
+<div class="callout note">
+<p class="callout-title">Real-GCS numbers are pending</p>
+<p>No GCS credentials were available where these were produced, and there is no native GCS client yet. To measure the same path against a real bucket, mount it (Cloud Run Cloud Storage volume, or <code>gcsfuse</code> on a VM in the bucket's region) and run with no injected latency:</p>
+<pre data-lang="bash"><code>cargo build -p twill-bench --release
+./target/release/twill-bench coldstart --store fs --root /mnt/gcs/twill-coldstart \
+  --model none --sizes-mb 1,10,100 --trials 20</code></pre>
+<p>Reproduce the modelled table with <code>twill-bench coldstart --sizes-mb 1,10,100 --trials 20</code> (add <code>--batch-rows 1</code> for row-per-commit, <code>--sleep</code> to really sleep instead of using the virtual clock — the two agree within 1%).</p>
+</div>
+</section>
+
+<section>
+<h2>Related</h2>
+<div class="xref-grid">
+<a class="xref" href="scale-to-zero.html"><span class="xref-title">Scale-to-zero &amp; lifecycle</span><span class="xref-desc">The single-writer lease and what a cold open costs.</span></a>
+<a class="xref" href="storage-gs.html"><span class="xref-title">gs:// (Google Cloud)</span><span class="xref-desc">Bucket layout, credentials, and the native-client status.</span></a>
+<a class="xref" href="read-only.html"><span class="xref-title">Read-only snapshots</span><span class="xref-desc">Reports and backups beside the live writer, no lease taken.</span></a>
+<a class="xref" href="c-abi.html"><span class="xref-title">C ABI reference</span><span class="xref-desc">engine_drain, engine_renew_lease, engine_writer_state, ENGINE_ERR_FENCED.</span></a>
+<a class="xref" href="../specs/06-lifecycle-controller.html"><span class="xref-title">Lifecycle controller (spec)</span><span class="xref-desc">The embedded handoff design and its bounds.</span></a>
+</div>
+</section>
+
+<nav class="page-nav" id="page-nav"></nav>
+</article>
+<footer class="doc-footer">Twill DB documentation · Licensed under BUSL-1.1. · <a href="../author/index.html">Author</a></footer>
+</main>
+<aside class="toc"><div class="toc-inner"><p class="toc-title">On this page</p><nav id="toc"></nav></div></aside>
+</div>
+<script src="../assets/docs-section.js"></script>
+<script src="../assets/app.js"></script>
+</body>
+</html>

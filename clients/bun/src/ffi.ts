@@ -95,6 +95,12 @@ const ABI = {
   engine_changes: { args: [FFIType.ptr], returns: FFIType.i64 },
   engine_last_lsn: { args: [FFIType.ptr], returns: FFIType.i64 },
   engine_abi_version: { args: [], returns: FFIType.i32 },
+  // writer-lease handoff (ABI v4, #141)
+  engine_open_status: { args: [], returns: FFIType.i32 },
+  engine_open_error: { args: [], returns: FFIType.ptr },
+  engine_drain: { args: [FFIType.ptr], returns: FFIType.i32 },
+  engine_renew_lease: { args: [FFIType.ptr], returns: FFIType.i32 },
+  engine_writer_state: { args: [FFIType.ptr], returns: FFIType.i32 },
   // freeing
   engine_result_free: { args: [FFIType.ptr], returns: FFIType.void },
 } as const;
@@ -116,7 +122,7 @@ export const lib = opened.symbols;
 export const libPath = LIB_PATH;
 
 /** The ABI version the wrapper was written against. */
-export const EXPECTED_ABI_VERSION = 3;
+export const EXPECTED_ABI_VERSION = 4;
 
 // Verify the loaded library matches the wrapper's expected ABI, failing fast
 // rather than calling a stale symbol (undefined behaviour).
@@ -154,4 +160,7 @@ export const STATUS = {
   ERR_TXN: 5,
   ERR_MISUSE: 6,
   ERR_INTERNAL: 7,
+  /** Not (or no longer) the writer: fenced, draining, or lease busy at open.
+   *  Nothing was committed; retryable against the current writer (ABI v4). */
+  ERR_FENCED: 8,
 } as const;

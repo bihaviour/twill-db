@@ -23,6 +23,10 @@
 //!
 //! The whole procedure runs under the backend lock and behind the writer fence,
 //! so the database's own writer cannot interleave and a stale writer is fenced.
+//! #141: the fence is re-checked around the checkpoint PUT (a checkpoint a
+//! fenced-out holder managed to write is withdrawn before any cleanup) and
+//! before every cleanup write, so an instance that lost the lease to a
+//! take-over mid-purge stops instead of completing it.
 
 use super::*;
 use crate::erasure::validate_purge;
@@ -88,16 +92,16 @@ pub(super) fn purge(
         lsn_before,
         page_floor: g.durable_lsn.max(g.page_floor()),
     };
-    let key = commit_checkpoint(s, &mut g, meta, base)?;
+    let key = commit_checkpoint(s, token, &mut g, meta, base)?;
     out.artifacts_rewritten += 1;
 
     // ---- 2. the PITR floor -------------------------------------------------
-    s.obj_put(&s.retention_key(), &horizon.to_le_bytes())?;
+    s.fenced_put(token, &s.retention_key(), &horizon.to_le_bytes())?;
     g.retention_floor = horizon;
 
     // ---- 3. physical cleanup ----------------------------------------------
-    scrub_slots(s, &slots, first_seq, horizon, &mut out)?;
-    delete_superseded(s, &mut g, stale, &key, horizon, &mut out)?;
+    scrub_slots(s, token, &slots, first_seq, horizon, &mut out)?;
+    delete_superseded(s, token, &mut g, stale, &key, horizon, &mut out)?;
     Ok(out)
 }
 
@@ -153,6 +157,7 @@ fn count_erased(slots: &[Slot], horizon: u64, prev_horizon: u64, out: &mut Purge
 /// in memory. Returns its key.
 fn commit_checkpoint(
     s: &ObjectStorage,
+    token: &FenceToken,
     g: &mut Inner,
     meta: CkptMeta,
     base: &[WalRecord],
@@ -166,8 +171,9 @@ fn commit_checkpoint(
         base: base.iter().map(|r| r.bytes.clone()).collect(),
     };
     // A plain PUT: the single fenced writer owns this key, and a re-run at an
-    // unchanged horizon atomically replaces its own earlier checkpoint.
-    s.obj_put(&key, &codec::encode_checkpoint(&ckpt))?;
+    // unchanged horizon atomically replaces its own earlier checkpoint. #141:
+    // fence-checked before and after, withdrawn if the lease moved between.
+    s.publish_checkpoint(token, &key, &codec::encode_checkpoint(&ckpt))?;
     g.next_seq = g.next_seq.max(meta.first_seq);
     g.ckpt = Some(meta);
     Ok(key)
@@ -201,6 +207,7 @@ fn rewrite_slot(sl: &Slot, horizon: u64) -> Option<Vec<LogItem>> {
 /// Delete the slots below `first_seq`; rewrite retained slots in place.
 fn scrub_slots(
     s: &ObjectStorage,
+    token: &FenceToken,
     slots: &[Slot],
     first_seq: u64,
     horizon: u64,
@@ -208,10 +215,10 @@ fn scrub_slots(
 ) -> Result<(), StorageError> {
     for sl in slots {
         if sl.seq < first_seq {
-            s.obj_delete(&sl.key)?;
+            s.fenced_delete(token, &sl.key)?;
             out.artifacts_deleted += 1;
         } else if let Some(items) = rewrite_slot(sl, horizon) {
-            s.obj_put(&sl.key, &codec::encode_segment(&items))?;
+            s.fenced_put(token, &sl.key, &codec::encode_segment(&items))?;
             out.artifacts_rewritten += 1;
         }
     }
@@ -222,6 +229,7 @@ fn scrub_slots(
 /// drop the in-memory page state they backed), and marks below the horizon.
 fn delete_superseded(
     s: &ObjectStorage,
+    token: &FenceToken,
     g: &mut Inner,
     stale: Vec<String>,
     key: &str,
@@ -229,18 +237,18 @@ fn delete_superseded(
     out: &mut PurgeOutcome,
 ) -> Result<(), StorageError> {
     for k in stale {
-        s.obj_delete(&k)?;
+        s.fenced_delete(token, &k)?;
         out.artifacts_deleted += 1;
     }
     for k in s.obj_list(&s.log_prefix())? {
         if k != key && parse_ckpt_name(&k).is_some() {
-            s.obj_delete(&k)?;
+            s.fenced_delete(token, &k)?;
             out.artifacts_deleted += 1;
         }
     }
     for prefix in [format!("{}delta/", s.prefix), format!("{}image/", s.prefix)] {
         for k in s.obj_list(&prefix)? {
-            s.obj_delete(&k)?;
+            s.fenced_delete(token, &k)?;
             s.cache.lock().unwrap().remove(&k);
             out.artifacts_deleted += 1;
         }
@@ -251,7 +259,7 @@ fn delete_superseded(
     g.memtable_bytes = 0;
     for k in s.obj_list(&s.marks_prefix())? {
         if parse_mark_name(&k).is_some_and(|m| m.lsn.0 < horizon) {
-            s.obj_delete(&k)?;
+            s.fenced_delete(token, &k)?;
             out.artifacts_deleted += 1;
         }
     }
