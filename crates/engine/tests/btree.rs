@@ -251,11 +251,7 @@ fn unique_indexes_enforce_including_expressions() {
         .exec("CREATE UNIQUE INDEX tags_org_lname ON tags (org, (lower(name)))")
         .unwrap_err();
     assert_eq!(err.status, EngineStatus::ErrConstraint);
-    assert!(
-        err.message.starts_with("UNIQUE constraint failed"),
-        "{}",
-        err.message
-    );
+    assert!(err.message.starts_with("UNIQUE constraint failed"));
     db.exec("DELETE FROM tags WHERE id = 2").unwrap();
     db.exec("CREATE UNIQUE INDEX tags_org_lname ON tags (org, (lower(name))) WHERE archived = 0")
         .unwrap();
@@ -264,11 +260,7 @@ fn unique_indexes_enforce_including_expressions() {
         .exec("INSERT INTO tags VALUES (3, 1, 'RED', 0)")
         .unwrap_err();
     assert_eq!(err.status, EngineStatus::ErrConstraint);
-    assert!(
-        err.message.starts_with("UNIQUE constraint failed"),
-        "{}",
-        err.message
-    );
+    assert!(err.message.starts_with("UNIQUE constraint failed"));
     // Another org, an archived row (outside the partial index), and NULLs are fine.
     db.exec("INSERT INTO tags VALUES (3, 2, 'RED', 0)").unwrap();
     db.exec("INSERT INTO tags VALUES (4, 1, 'RED', 1)").unwrap();
@@ -305,11 +297,7 @@ fn unique_indexes_enforce_including_expressions() {
     ] {
         let e = db.exec(bad).unwrap_err();
         assert_eq!(e.status, EngineStatus::ErrConstraint, "{bad}");
-        assert!(
-            e.message.starts_with("UNIQUE constraint failed"),
-            "{}",
-            e.message
-        );
+        assert!(e.message.starts_with("UNIQUE constraint failed"));
     }
     db.exec("INSERT INTO u VALUES (2, 'z@y', 1, NULL), (3, 'w@y', 1, NULL)")
         .unwrap();
@@ -1081,5 +1069,253 @@ fn temporal_indexes_order_and_probe_like_a_scan() {
             "SELECT id, at FROM ev ORDER BY at + INTERVAL '0' DESC LIMIT 5"
         )
     );
+    let _ = fs::remove_file(&p);
+}
+
+/// Upserts honour every unique key — column `UNIQUE`, composite `UNIQUE` and a
+/// `CREATE UNIQUE INDEX` — with Postgres / SQLite semantics: a targeted `ON
+/// CONFLICT` arbitrates only its target (another unique clash is 23505), an
+/// untargeted `DO NOTHING` / `OR IGNORE` skips any unique clash, `OR REPLACE`
+/// deletes every conflicting row. Enforcement survives a reopen (replay).
+#[test]
+fn upserts_resolve_every_unique_key() {
+    // (unique DDL, arbiter clause for it, the clashing `a` value)
+    let kinds = [
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT UNIQUE, b INTEGER, note TEXT)",
+            vec!["(a)", "ON CONSTRAINT t_a_key"],
+            "'k'",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b INTEGER, note TEXT, UNIQUE (a, b))",
+            vec!["(b, a)", "ON CONSTRAINT t_a_b_key"],
+            "'k'",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b INTEGER, note TEXT)",
+            vec!["ON CONSTRAINT t_la"],
+            "'K'",
+        ),
+    ];
+    for (ddl, arbiters, clash) in kinds {
+        let p = db_path("upsert");
+        let mut db = open(&p);
+        db.exec(ddl).unwrap();
+        if !ddl.contains("UNIQUE") {
+            db.exec("CREATE UNIQUE INDEX t_la ON t ((lower(a)))")
+                .unwrap();
+        }
+        db.exec("INSERT INTO t VALUES (1, 'k', 1, 'n1'), (2, 'm', 2, 'n2')")
+            .unwrap();
+        let rows = |db: &mut Connection| q(db, "SELECT id, a, note FROM t ORDER BY id");
+        let start = rows(&mut db);
+
+        // Clashes on the unique key that the statement does not arbitrate.
+        for bad in [
+            format!("INSERT INTO t VALUES (3, {clash}, 1, 'x')"),
+            format!("INSERT INTO t VALUES (3, {clash}, 1, 'x') ON CONFLICT (id) DO NOTHING"),
+            format!("INSERT INTO t VALUES (3, {clash}, 1, 'x') ON CONFLICT (id) DO UPDATE SET note = 'u'"),
+            format!("INSERT INTO t VALUES (2, 'z', 2, 'x') ON CONFLICT (id) DO UPDATE SET a = {clash}, b = 1"),
+            "INSERT INTO t VALUES (3, 'q', 9, 'x'), (4, 'q', 9, 'y') ON CONFLICT (id) DO UPDATE SET note = 'u'".to_string(),
+        ] {
+            let e = db.exec(&bad).unwrap_err();
+            assert_eq!(e.status, EngineStatus::ErrConstraint, "{ddl}: {bad}");
+            assert!(e.message.starts_with("UNIQUE constraint failed"), "{ddl}: {bad}");
+            assert_eq!(rows(&mut db), start, "{ddl}: {bad} must not write");
+        }
+        // Untargeted DO NOTHING / OR IGNORE skip any unique clash, keep the rest.
+        db.exec(&format!(
+            "INSERT INTO t VALUES (3, {clash}, 1, 'x'), (5, 'p', 5, 'n5') ON CONFLICT DO NOTHING"
+        ))
+        .unwrap();
+        db.exec(&format!(
+            "INSERT OR IGNORE INTO t VALUES (6, {clash}, 1, 'x')"
+        ))
+        .unwrap();
+        // Arbitrating the unique key itself: skip, or update its holder.
+        for arb in &arbiters {
+            db.exec(&format!(
+                "INSERT INTO t VALUES (7, {clash}, 1, 'x') ON CONFLICT {arb} DO NOTHING"
+            ))
+            .unwrap();
+            db.exec(&format!(
+                "INSERT INTO t VALUES (7, {clash}, 1, 'x') ON CONFLICT {arb} DO UPDATE SET note = 'upd'"
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            rows(&mut db),
+            [["1", "k", "upd"], ["2", "m", "n2"], ["5", "p", "n5"]],
+            "{ddl}"
+        );
+        // A target that names no unique key is rejected.
+        assert_eq!(
+            db.exec("INSERT INTO t VALUES (8, 'w', 8, 'x') ON CONFLICT (note) DO NOTHING")
+                .unwrap_err()
+                .status,
+            EngineStatus::ErrSql
+        );
+        // OR REPLACE deletes every conflicting row (row 2 by id, row 1 by key).
+        db.exec(&format!(
+            "INSERT OR REPLACE INTO t VALUES (2, {clash}, 1, 'r')"
+        ))
+        .unwrap();
+        let after = rows(&mut db);
+        assert_eq!(
+            after.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(),
+            ["2", "5"],
+            "{ddl}"
+        );
+
+        // Replay keeps both the data and the enforcement.
+        drop(db);
+        let mut db = open(&p);
+        assert_eq!(rows(&mut db), after, "{ddl}");
+        let e = db
+            .exec(&format!(
+                "INSERT INTO t VALUES (9, {clash}, 1, 'x') ON CONFLICT (id) DO NOTHING"
+            ))
+            .unwrap_err();
+        assert_eq!(e.status, EngineStatus::ErrConstraint, "{ddl} after reopen");
+        let _ = fs::remove_file(&p);
+    }
+}
+
+/// Two writers race to insert rows with *distinct* primary keys but the same
+/// unique key, through real group commit (the write lane is released before the
+/// durable append, so the other writer's insert can still be pending). For each
+/// unique kind — column `UNIQUE`, composite `UNIQUE`, `CREATE UNIQUE INDEX` —
+/// and for plain and upsert inserts, at most one of each pair may commit; the
+/// loser gets 23505 or a retryable conflict. Also checked after a reopen.
+#[test]
+fn concurrent_writers_never_commit_a_duplicate_unique_key() {
+    use std::sync::Barrier;
+    const KEYS: usize = 150;
+    let kinds = [
+        (
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER UNIQUE, j INTEGER)",
+            "",
+        ),
+        (
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, j INTEGER, UNIQUE (k, j))",
+            "",
+        ),
+        (
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, j INTEGER)",
+            "CREATE UNIQUE INDEX u_kj ON u ((k + j))",
+        ),
+    ];
+    for (ddl, ix) in kinds {
+        for upsert in ["", " ON CONFLICT (id) DO NOTHING"] {
+            let p = db_path("race");
+            {
+                let mut setup = open(&p);
+                setup.exec(ddl).unwrap();
+                if !ix.is_empty() {
+                    setup.exec(ix).unwrap();
+                }
+            }
+            let barrier = Barrier::new(2);
+            std::thread::scope(|s| {
+                for who in 0..2usize {
+                    let (p, barrier) = (&p, &barrier);
+                    s.spawn(move || {
+                        let mut c = open(p);
+                        barrier.wait();
+                        for k in 0..KEYS {
+                            let id = who * 100_000 + k;
+                            let sql = format!("INSERT INTO u VALUES ({id}, {k}, 0){upsert}");
+                            match c.exec(&sql) {
+                                Ok(()) => {}
+                                Err(e)
+                                    if matches!(
+                                        e.status,
+                                        EngineStatus::ErrConstraint | EngineStatus::ErrConflict
+                                    ) => {}
+                                Err(e) => panic!("{ddl}: unexpected {e:?}"),
+                            }
+                        }
+                    });
+                }
+            });
+            for round in ["live", "reopened"] {
+                let mut db = open(&p);
+                let total = q(&mut db, "SELECT count(*) FROM u");
+                let distinct = q(&mut db, "SELECT count(DISTINCT k) FROM u");
+                assert_eq!(
+                    total, distinct,
+                    "{ddl}{upsert} ({round}): duplicate key committed"
+                );
+                assert_eq!(total, [[KEYS.to_string()]], "{ddl}{upsert} ({round})");
+                drop(db);
+            }
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+/// Review follow-ups: clock-reading keys are rejected, a unique key that cannot
+/// be evaluated refuses the write, EXPLAIN mirrors the executor's plan, and
+/// rendered DDL quotes reserved words so it re-parses.
+#[test]
+fn index_edge_cases_from_review() {
+    let p = db_path("edges");
+    let mut db = open(&p);
+    db.exec("CREATE TABLE ev (id INTEGER PRIMARY KEY, \"order\" INTEGER, code TEXT, at TEXT)")
+        .unwrap();
+    for bad in [
+        "CREATE INDEX ev_d ON ev ((date('now')))",
+        "CREATE INDEX ev_d ON ev (id) WHERE at > datetime('NOW', '-1 day')",
+    ] {
+        assert_eq!(
+            db.exec(bad).unwrap_err().status,
+            EngineStatus::ErrSql,
+            "{bad}"
+        );
+    }
+
+    db.exec("CREATE UNIQUE INDEX ev_code ON ev ((code::int))")
+        .unwrap();
+    db.exec("INSERT INTO ev VALUES (1, 1, '7', 'x')").unwrap();
+    let e = db
+        .exec("INSERT INTO ev VALUES (2, 2, 'abc', 'x')")
+        .unwrap_err();
+    assert_eq!(e.status, EngineStatus::ErrSql);
+    assert!(e.message.contains("ev_code"));
+    assert_eq!(
+        db.exec("INSERT INTO ev VALUES (3, 3, '07', 'x')")
+            .unwrap_err()
+            .status,
+        EngineStatus::ErrConstraint
+    );
+
+    // Aggregates and relational shapes do not use index order / index scans.
+    db.exec("CREATE INDEX ev_order ON ev (\"order\")").unwrap();
+    assert_eq!(
+        plan(
+            &mut db,
+            "SELECT count(*) FROM ev ORDER BY \"order\" LIMIT 1"
+        ),
+        "Seq Scan on ev"
+    );
+    assert!(!plan(
+        &mut db,
+        "SELECT id FROM ev WHERE id = 1 AND id IN (SELECT id FROM ev)"
+    )
+    .contains("Index Scan"));
+    assert!(
+        plan(&mut db, "SELECT id FROM ev ORDER BY \"order\" DESC LIMIT 1").contains("ev_order")
+    );
+
+    // A reserved-word column renders quoted and the definition re-parses.
+    let def = db
+        .indexes()
+        .into_iter()
+        .find(|i| i.name == "ev_order")
+        .unwrap()
+        .definition;
+    assert_eq!(def, "CREATE INDEX ev_order ON ev USING btree (\"order\")");
+    db.exec("DROP INDEX ev_order").unwrap();
+    db.exec(&def).unwrap();
     let _ = fs::remove_file(&p);
 }
