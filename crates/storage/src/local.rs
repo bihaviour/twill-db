@@ -160,6 +160,51 @@ impl LocalFileStorage {
         })
     }
 
+    /// Open an **existing** `.db` file for reading only (#142). Unlike
+    /// [`LocalFileStorage::open`] this never creates the file, never writes a
+    /// header, and never heals (truncates) a torn trailing frame — the torn tail
+    /// may be a live writer's in-flight append. The OS handle is read-only, so
+    /// any write attempted through it would fail at the OS as well. Recovery
+    /// stops at the last good frame exactly as a writer's would, so the view is
+    /// the durable prefix at open time.
+    pub fn open_read_only(url: &str) -> Result<LocalFileStorage, StorageError> {
+        let path = parse_file_url(url)?;
+        let file = OpenOptions::new().read(true).open(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                StorageError::NotFound(format!("no database at {path:?}"))
+            } else {
+                StorageError::Invalid(format!("cannot open {path:?} read-only: {e}"))
+            }
+        })?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| StorageError::Transient(e.to_string()))?
+            .len();
+        let inner = if file_len < HEADER_SIZE {
+            // A writer created the file but has not yet made its header durable:
+            // an empty database (nothing is committed yet).
+            Inner {
+                file,
+                end: HEADER_SIZE,
+                next_lsn: 1,
+                durable_lsn: 0,
+                commit_lsn: 0,
+                epoch: 0,
+                retention_floor: 0,
+                pages: HashMap::new(),
+                branches: HashMap::new(),
+                next_branch_id: 1,
+                stats: StorageStats::default(),
+            }
+        } else {
+            recover(file)?
+        };
+        Ok(LocalFileStorage {
+            path,
+            inner: Mutex::new(inner),
+        })
+    }
+
     /// The backing file path (for diagnostics / branch sibling files).
     pub fn path(&self) -> &std::path::Path {
         &self.path
@@ -296,6 +341,11 @@ impl Storage for LocalFileStorage {
             .read(true)
             .open(&path)
             .map_err(|e| StorageError::Transient(e.to_string()))?;
+        // A file whose header is not yet durable holds no records (only reachable
+        // through a read-only open racing a brand-new writer; see `open_read_only`).
+        if file.metadata().map(|m| m.len()).unwrap_or(0) < HEADER_SIZE {
+            return Ok(Vec::new());
+        }
         let (frames, _end, _next) = read_log(&mut file)?;
         let mut out = Vec::new();
         for f in frames {

@@ -29,6 +29,7 @@ mod exec;
 mod group_commit;
 mod json;
 mod lex;
+mod readonly;
 mod session;
 mod sql;
 mod store;

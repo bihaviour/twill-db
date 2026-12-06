@@ -124,3 +124,24 @@ test("lastLsn advances after a commit", () => {
     assert.equal(db.lastLsn > before, true);
   });
 });
+
+test("read-only snapshot beside a live writer (#142)", () => {
+  withDb((writer, dir) => {
+    writer.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)");
+    writer.exec("INSERT INTO notes VALUES (1, 'one')");
+    const ro = open(`file://${join(dir, "t.db")}`, { readonly: true });
+    try {
+      assert.equal(ro.readonly, true);
+      assert.equal(writer.readonly, false);
+      assert.deepEqual(ro.query("SELECT body FROM notes"), [{ body: "one" }]);
+      assert.throws(
+        () => ro.exec("INSERT INTO notes VALUES (2, 'two')"),
+        (e: unknown) => e instanceof EngineError && /read-only/.test(e.message),
+      );
+      writer.exec("INSERT INTO notes VALUES (2, 'two')");
+      assert.deepEqual(ro.query("SELECT COUNT(*) AS n FROM notes"), [{ n: "1" }]);
+    } finally {
+      ro.close();
+    }
+  });
+});

@@ -187,9 +187,16 @@ fn view_would_cycle(
 }
 
 impl Connection {
+    /// Open the database named by `url`. A `?mode=ro` parameter opens a
+    /// read-only snapshot instead (see [`Connection::open_read_only`]); the rest
+    /// of the URL selects the backend as usual.
     pub fn open(url: &str) -> Result<Connection> {
+        let (base, read_only) = crate::readonly::split_mode(url)?;
+        if read_only {
+            return Connection::open_read_only(&base);
+        }
         Ok(Connection {
-            db: Database::open(url)?,
+            db: Database::open(&base)?,
             txn: None,
             last_error: CString::default(),
             last_changes: 0,
@@ -197,6 +204,44 @@ impl Connection {
             vector_ef_search: None,
             session: SessionContext::default(),
         })
+    }
+
+    /// Open `url` as a **read-only snapshot** (#142) — the reusable entry point
+    /// for operator tooling (ad-hoc SQL, `twilldb dump`, backups) against a live
+    /// database. No writer fence is acquired and no mutating storage call is
+    /// made, so the live writer is neither fenced nor blocked. Reads see the
+    /// latest durable commit as of open time (a fixed snapshot; reopen to
+    /// refresh). DML, DDL and branch create/delete are rejected with
+    /// [`crate::EngineStatus::ErrTxn`]. Equivalent to [`Connection::open`] with
+    /// `?mode=ro`. Branch addresses (`#branch=`) are not supported read-only.
+    pub fn open_read_only(url: &str) -> Result<Connection> {
+        let (base, _) = crate::readonly::split_mode(url)?;
+        if base.contains("#branch=") {
+            return Err(EngineError::misuse(
+                "read-only opens of a branch are not supported; open the base database",
+            ));
+        }
+        Ok(Connection {
+            db: Database::open_read_only(&base)?,
+            txn: None,
+            last_error: CString::default(),
+            last_changes: 0,
+            last_lsn: 0,
+            vector_ef_search: None,
+            session: SessionContext::default(),
+        })
+    }
+
+    /// Whether this connection is a read-only snapshot (see
+    /// [`Connection::open_read_only`]).
+    pub fn is_read_only(&self) -> bool {
+        self.db.is_read_only()
+    }
+
+    /// The committed LSN this connection's database reflects — for a read-only
+    /// snapshot, the fixed LSN it was opened at.
+    pub fn committed_lsn(&self) -> u64 {
+        self.db.committed_lsn()
     }
 
     pub fn in_transaction(&self) -> bool {
@@ -306,6 +351,9 @@ impl Connection {
     /// changes), so it must not be called inside an active transaction. Writes
     /// to the returned connection are isolated from the base and any siblings.
     pub fn branch(&self, name: &str) -> Result<Connection> {
+        if self.db.is_read_only() {
+            return Err(crate::readonly::write_rejected("CREATE BRANCH"));
+        }
         if self.txn.is_some() {
             return Err(EngineError::txn(
                 "cannot branch inside an active transaction",
@@ -339,6 +387,11 @@ impl Connection {
     /// or [`Connection::create_branch`]); an unknown branch is an error. Used by
     /// the management CLI to address a branch (`<url>#branch=<id>`).
     pub fn open_branch(url: &str, branch: BranchId) -> Result<Connection> {
+        if crate::readonly::split_mode(url)?.1 {
+            return Err(EngineError::misuse(
+                "read-only opens of a branch are not supported; open the base database",
+            ));
+        }
         Ok(Connection {
             db: Database::open_branch(url, branch)?,
             txn: None,
@@ -356,6 +409,9 @@ impl Connection {
     /// CLI's `branch create`) that only need the identifier. Same rules as
     /// [`Connection::branch`]: not inside a transaction, not a branch-of-branch.
     pub fn create_branch(&self, name: &str) -> Result<BranchId> {
+        if self.db.is_read_only() {
+            return Err(crate::readonly::write_rejected("CREATE BRANCH"));
+        }
         if self.txn.is_some() {
             return Err(EngineError::txn(
                 "cannot branch inside an active transaction",
@@ -383,6 +439,9 @@ impl Connection {
     /// children. A read-through to [`twill_storage::Storage::delete_branch`] —
     /// the management CLI's `branch delete`.
     pub fn delete_branch(&self, branch: BranchId) -> Result<()> {
+        if self.db.is_read_only() {
+            return Err(crate::readonly::write_rejected("DELETE BRANCH"));
+        }
         block_on(self.db.storage.delete_branch(branch)).map_err(commit_error)
     }
 
@@ -427,6 +486,11 @@ impl Connection {
         // SETs never reach another's statements (the executor reads only what is
         // installed here, synchronously, before it runs).
         crate::exec::install_session(&self.session);
+        if self.db.is_read_only() {
+            if let Some(verb) = crate::readonly::write_verb(stmt) {
+                return Err(crate::readonly::write_rejected(verb));
+            }
+        }
         match stmt {
             // Session-context mutations apply to *subsequent* statements.
             Stmt::SetSession(set) => {
@@ -497,6 +561,16 @@ impl Connection {
                     columns: vec![sql::VECTOR_EF_SEARCH_GUC.to_string()],
                     types: vec![ColumnType::Text],
                     rows: vec![vec![Value::Text(value)]],
+                })
+            }
+            Stmt::Show(name) if name.eq_ignore_ascii_case("transaction_read_only") => {
+                // Postgres' GUC: lets a binding confirm a `mode=ro` open took
+                // effect (an engine predating #142 answers "" here).
+                let on = if self.db.is_read_only() { "on" } else { "off" };
+                Ok(ResultSet {
+                    columns: vec![name.to_string()],
+                    types: vec![ColumnType::Text],
+                    rows: vec![vec![Value::Text(on.to_string())]],
                 })
             }
             Stmt::Show(name) => Ok(show_result(name)),

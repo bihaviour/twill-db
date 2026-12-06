@@ -662,3 +662,64 @@ fn postgres_transport_applies_migrations() {
 
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn read_only_inspects_a_live_database_without_its_lease() {
+    // #142: a live writer holds the database (here, in-process); `--read-only`
+    // (or `?mode=ro`) inspects it as a snapshot without taking the lease, and
+    // rejects writes with a clear error.
+    let dir = scratch("readonly");
+    let url = db_url(&dir);
+    let mut writer = engine::Connection::open(&url).unwrap();
+    writer
+        .exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    writer.exec("INSERT INTO notes VALUES (1, 'hi')").unwrap();
+
+    let out = manage::run(
+        "sql",
+        &args(&[&url, "SELECT body FROM notes", "--read-only", "--json"]),
+    )
+    .unwrap();
+    assert_eq!(out, "[{\"body\":\"hi\"}]");
+    let tables = manage::run("tables", &args(&[&url, "--read-only"])).unwrap();
+    assert!(tables.contains("notes"), "got: {tables}");
+    let dump = manage::run("schema", &args(&["dump", &url, "--read-only"])).unwrap();
+    assert!(dump.contains("CREATE TABLE notes"), "got: {dump}");
+    let ro_url = format!("{url}?mode=ro");
+    let out = manage::run("sql", &args(&[&ro_url, "SELECT COUNT(*) FROM notes"])).unwrap();
+    assert!(out.contains('1'), "got: {out}");
+
+    let err = manage::run(
+        "sql",
+        &args(&[&url, "INSERT INTO notes VALUES (2, 'x')", "--read-only"]),
+    )
+    .unwrap_err();
+    assert!(err.contains("read-only"), "got: {err}");
+
+    // Write commands refuse the flag up front; postgres:// is not embedded.
+    let err = manage::run("migrate", &args(&["up", &url, "--read-only"])).unwrap_err();
+    assert!(err.contains("--read-only"), "got: {err}");
+    let err = manage::run(
+        "sql",
+        &args(&["postgres://u@127.0.0.1:1/x", "SELECT 1", "--read-only"]),
+    )
+    .unwrap_err();
+    assert!(err.contains("embedded"), "got: {err}");
+
+    // The reusable transport entry point (#140 builds on it).
+    let mut conn = manage::open_read_only(&url).unwrap();
+    assert_eq!(conn.query("SELECT id FROM notes").unwrap().rows.len(), 1);
+    assert!(conn.exec("DELETE FROM notes").is_err());
+
+    // The writer was never fenced or blocked.
+    writer
+        .exec("INSERT INTO notes VALUES (2, 'still')")
+        .unwrap();
+    assert_eq!(manage::read_only_url("file://a.db"), "file://a.db?mode=ro");
+    assert_eq!(
+        manage::read_only_url("gs://b/d?x=1#branch=2"),
+        "gs://b/d?x=1&mode=ro#branch=2"
+    );
+    fs::remove_dir_all(&dir).ok();
+}

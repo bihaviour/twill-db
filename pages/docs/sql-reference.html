@@ -424,6 +424,7 @@ COMMIT;   -- returns only once the records are durable on the backend</code></pr
 <li><span class="req-tag may">MAY</span> quote identifiers with double quotes <code>"x"</code> or backticks <code>`x`</code>. (Square brackets denote vector literals here, so <code>[x]</code> is not an identifier quote.)</li>
 <li><span class="req-tag may">MAY</span> issue <code>SET</code>, <code>SET TRANSACTION ISOLATION LEVEL …</code>, <code>PRAGMA</code>, <code>VACUUM</code>, <code>ANALYZE</code>, <code>RESET</code>, <code>DISCARD</code> — accepted as no-ops (the engine runs one snapshot-isolation mode).</li>
 <li><span class="req-tag may">MAY</span> issue <code>SHOW name</code> (returns a one-row result) and <code>EXPLAIN [ANALYZE] …</code> (returns a one-line plan; the engine has one strategy per shape).</li>
+<li><span class="req-tag may">MAY</span> issue <code>SHOW transaction_read_only</code> — <code>on</code> for a connection opened read-only (<code>?mode=ro</code>), <code>off</code> otherwise. On a read-only connection every DML/DDL statement fails with <code>ENGINE_ERR_TXN</code> (<code>cannot execute INSERT in a read-only connection …</code>); see <a href="read-only.html">Read-only snapshots</a>.</li>
 </ul>
 </section>
 

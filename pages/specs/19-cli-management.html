@@ -62,6 +62,7 @@
 <ul class="reqs">
 <li><span class="req-tag must">Local / stopped database</span> → manage embedded (<code>file://</code> directly).</li>
 <li><span class="req-tag must">Live deployment</span> → manage over <code>postgres://</code>, so the server remains the sole writer and the CLI is just a client.</li>
+<li><span class="req-tag may">Live embedded database, read-only</span> → <code>--read-only</code> (or <code>?mode=ro</code>) on the inspect commands (<code>sql</code>, <code>shell</code>, <code>tables</code>, <code>describe</code>, <code>stats</code>, <code>gen types</code>, <code>schema dump</code>) opens a snapshot at the latest durable commit <em>without</em> the writer lease (#142), so the CLI is not a participant. Writes are rejected; the write commands refuse the flag. The transport entry point is <code>manage::open_read_only(url)</code>, the foundation for a lease-free <code>twilldb dump</code>.</li>
 </ul>
 </div>
 </section>

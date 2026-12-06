@@ -243,6 +243,16 @@ void          engine_result_free(EngineResult* r);   /* idempotent on NULL */
 <p class="callout-title">Note</p>
 <p>W1 (commit latency) and W2 (write serialization) are different bottlenecks with different levers: the group-commit queue defeats W1; the many-small-databases design defeats W2. The single irreducible case — many writers contending on the <em>same row in the same database</em> at high rate — is routed to coupled Postgres. See <a href="10-hot-row-contention.html">Hot-Row Contention Strategy</a>.</p>
 </div>
+
+<h3>Read-only snapshot opens (#142)</h3>
+<p>A connection string with <code>?mode=ro</code> (or <code>Connection::open_read_only</code>) opens a <strong>read-only snapshot</strong> beside a live writer, in this process or another. <code>Database::open_read_only</code> replays the durable WAL through <code>twill_storage::open_storage_read_only</code> into a private <code>Database</code> that is <em>not</em> entered in the cross-handle registry and holds no fence (an inert epoch-0 placeholder token; its <code>Drop</code> releases nothing).</p>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> not acquire the fence, take the write lane, or make any mutating storage call — the live writer is neither fenced nor blocked.</li>
+<li><span class="req-tag must">MUST</span> expose only whole transactions: the snapshot is the replayed head (each transaction's ops grouped up to its <code>Commit</code> marker), fixed at open time; reopen to refresh.</li>
+<li><span class="req-tag must">MUST</span> reject DML, DDL, and branch create/delete (<code>Connection::run</code> / <code>branch</code> / <code>create_branch</code> / <code>delete_branch</code>) with <code>ENGINE_ERR_TXN</code> ("cannot execute INSERT in a read-only connection") before any lane or storage call; the read-only storage rejects mutations again underneath.</li>
+<li><span class="req-tag must-not">MUST NOT</span> alias the writable shared <code>Database</code> for the same URL (in either direction).</li>
+</ul>
+<p>No C symbol changes and <code>ENGINE_ABI_VERSION</code> stays 3: the mode is part of the <code>engine_open</code> URL. <code>SHOW transaction_read_only</code> answers <code>on</code>/<code>off</code>, which the client libraries use to refuse a stale engine that would have ignored <code>mode=ro</code> and opened read-write.</p>
 </section>
 
 <section>

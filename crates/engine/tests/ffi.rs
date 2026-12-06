@@ -306,3 +306,37 @@ fn s3_scheme_opens_the_object_backend() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn read_only_mode_via_connection_string() {
+    // #142: `?mode=ro` selects a read-only snapshot through the frozen
+    // `engine_open` — no new symbol. Writes fail with ENGINE_ERR_TXN (5) and a
+    // clear message; reads work beside the live writer handle.
+    let p = db_path();
+    let w = engine_open(cs(&format!("file://{}", p.display())).as_ptr());
+    assert!(!w.is_null());
+    assert_eq!(
+        engine_exec(w, cs("CREATE TABLE t (id INTEGER PRIMARY KEY)").as_ptr()),
+        0
+    );
+    assert_eq!(engine_exec(w, cs("INSERT INTO t VALUES (1)").as_ptr()), 0);
+
+    let r = engine_open(cs(&format!("file://{}?mode=ro", p.display())).as_ptr());
+    assert!(!r.is_null(), "read-only open beside a live writer");
+    assert_eq!(engine_exec(r, cs("INSERT INTO t VALUES (2)").as_ptr()), 5);
+    let msg = rd(engine_last_error(r)).unwrap();
+    assert!(msg.contains("read-only"), "{msg}");
+    let mut out: *mut EngineResult = ptr::null_mut();
+    assert_eq!(
+        engine_query(r, cs("SELECT id FROM t").as_ptr(), &mut out),
+        0
+    );
+    assert_eq!(engine_result_rows(out), 1);
+    engine_result_free(out);
+    assert!(engine_branch(r, cs("b").as_ptr()).is_null());
+
+    // The writer is unaffected.
+    assert_eq!(engine_exec(w, cs("INSERT INTO t VALUES (2)").as_ptr()), 0);
+    engine_close(r);
+    engine_close(w);
+}

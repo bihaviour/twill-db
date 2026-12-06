@@ -24,6 +24,7 @@
 //!   single monotonic LSN counter with `append_wal`, so LSN order is total.
 
 mod branch;
+mod readonly;
 mod types;
 
 pub mod conformance;
@@ -31,6 +32,7 @@ pub mod local;
 pub mod object;
 
 pub use branch::BranchStorage;
+pub use readonly::{open_storage_read_only, ReadOnlyStorage};
 pub use types::{
     BranchId, BranchRef, FenceToken, LogEntry, Lsn, Page, PageId, StorageError, StorageStats,
     WalRecord, WriterId, PAGE_SIZE,

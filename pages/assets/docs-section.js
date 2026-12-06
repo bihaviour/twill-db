@@ -46,6 +46,7 @@ window.SECTION = {
     ]},
     { label: "Guides", items: [
       { file: "branching.html",     title: "Branching" },
+      { file: "read-only.html",     title: "Read-only snapshots" },
       { file: "scale-to-zero.html", title: "Scale-to-zero & lifecycle" },
       { file: "hot-row.html",       title: "Hot-row contention" },
     ]},

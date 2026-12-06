@@ -432,6 +432,15 @@ pub fn open_storage(url: &amp;str) -&gt; Result&lt;Box&lt;dyn Storage&gt;, Stora
 <p class="callout-title">The Bun open call is one string</p>
 <p><code>engine_open("file://./local.db")</code> versus <code>engine_open("s3://bucket/mydb")</code> is the entire difference between pure-embedded and disaggregated (source §5). The trait makes "storage choice is config, not a rebuild" literally true. See <a href="08-bun-integration.html">08</a>.</p>
 </div>
+
+<h3>Read-only open (#142)</h3>
+<p>Operators need ad-hoc SQL, exports, and backups against a database whose writer is live. <code>open_storage_read_only(url)</code> (<code>crates/storage/src/readonly.rs</code>) is a <strong>constructor beside the seam, not a trait change</strong> — the trait and <code>STORAGE_TRAIT_VERSION</code> (3) are unchanged. It opens the same durable state a writer would replay, then wraps it in <code>ReadOnlyStorage</code>, which forwards the read surface (<code>get_page(s)</code>, <code>scan_wal</code>, <code>durable_lsn</code>, <code>get_commit_lsn</code>, <code>resolve/list_branches</code>, <code>pitr_floor</code>, <code>stats</code>) and rejects every mutating method with <code>Invalid</code>.</p>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> make no mutating storage call: no <code>acquire_fence</code>/<code>renew_fence</code>/<code>release_fence</code>, <code>append_wal</code>, <code>put_page</code>, <code>flush</code>, compaction, branch create/delete, or retention change — the live writer's epoch, lease, and log are untouched.</li>
+<li><span class="req-tag must">MUST</span> for <code>file://</code>, use <code>LocalFileStorage::open_read_only</code>: a read-only OS handle that never creates the file, never writes the header, and never truncates a torn trailing frame (it may be the writer's in-flight append); recovery stops at the last good frame as usual.</li>
+<li><span class="req-tag must">MUST</span> for object stores, rely on <code>ObjectStorage</code> recovery being pure reads (LIST + GET of log, layers, lease, retention, branch pointers); a prefix nothing was ever written under is <code>NotFound</code>, not an empty database.</li>
+</ul>
+<p>The engine selects it with a <code>?mode=ro</code> connection-string parameter (stripped before backend dispatch), so the frozen C ABI is unchanged. <code>Database::open_read_only</code> replays into a private, unregistered snapshot holding no fence; see <a href="02-engine-core.html">02</a> and the user guide <a href="../docs/read-only.html">Read-only snapshots</a>.</p>
 </section>
 
 <section>
