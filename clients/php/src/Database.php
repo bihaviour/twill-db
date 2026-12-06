@@ -43,9 +43,11 @@ final class Database
         $ffi = Engine::ffi();
         $handle = $ffi->engine_open($target);
         if (FFI::isNull($handle)) {
+            $status = (int) $ffi->engine_open_status();
+            $why = self::readCString($ffi->engine_open_error()) ?? '';
             throw new EngineError(
-                EngineError::ERR_STORAGE,
-                "engine_open failed for \"{$target}\" (unknown scheme, missing database, or storage init error)"
+                $status === EngineError::OK ? EngineError::ERR_STORAGE : $status,
+                "engine_open failed for \"{$target}\"" . ($why !== '' ? ": {$why}" : '')
             );
         }
         $db = new self($handle);
@@ -170,6 +172,31 @@ final class Database
     }
 
     /** Commit LSN of the last commit on this connection. */
+    /** Graceful step-down for SIGTERM / a rollout (#141): reject new writes, finish in-flight commits, release the lease. */
+    public function drain(): void
+    {
+        $st = $this->ffi->engine_drain($this->h());
+        if ($st !== EngineError::OK) {
+            throw $this->errorFrom($st);
+        }
+    }
+
+    /** Durably re-stamp the writer lease now (#141). */
+    public function renewLease(): void
+    {
+        $st = $this->ffi->engine_renew_lease($this->h());
+        if ($st !== EngineError::OK) {
+            throw $this->errorFrom($st);
+        }
+    }
+
+    /** The lease role (#141): 'writer', 'draining', 'fenced' or 'readonly'. */
+    public function writerState(): string
+    {
+        $s = (int) $this->ffi->engine_writer_state($this->h());
+        return ['writer', 'draining', 'fenced', 'readonly'][$s] ?? 'fenced';
+    }
+
     public function lastLsn(): int
     {
         return (int) $this->ffi->engine_last_lsn($this->h());

@@ -10,7 +10,7 @@
 
 import { lib, cstr, readCString, ptr, STATUS, type Pointer } from "./ffi";
 
-export type Param = number | bigint | string | Uint8Array | null | number[] | boolean;
+export type Param = number | bigint | string | Uint8Array | null | number[] | boolean | Date;
 export type Row = Record<string, string | null>;
 
 /** Error carrying the numeric EngineStatus and whether a retry may help. */
@@ -21,7 +21,21 @@ export class EngineError extends Error {
     super(message || `engine status ${status}`);
     this.name = "EngineError";
     this.status = status;
-    this.retryable = status === STATUS.ERR_CONFLICT || status === STATUS.ERR_STORAGE;
+    this.retryable =
+      status === STATUS.ERR_CONFLICT ||
+      status === STATUS.ERR_STORAGE ||
+      status === STATUS.ERR_FENCED;
+  }
+
+  /**
+   * `true` when this instance is not (or no longer) the writer (#141): a newer
+   * instance took over the lease, this one is draining, or — from `open` —
+   * another instance holds a live lease. Nothing was committed. Retry on a
+   * fresh handle (in Cloud Run: return 503 so the request is retried against
+   * the new revision), don't re-run on this one.
+   */
+  get fenced(): boolean {
+    return this.status === STATUS.ERR_FENCED;
   }
 }
 
@@ -32,6 +46,8 @@ function encodeParam(p: Param): Buffer {
   if (typeof p === "bigint") return cstr("i" + p.toString());
   if (typeof p === "number") return cstr((Number.isInteger(p) ? "i" : "f") + p.toString());
   if (typeof p === "string") return cstr("s" + p);
+  // A Date binds as ISO-8601 text; a date/time column parses it (#137).
+  if (p instanceof Date) return cstr("s" + p.toISOString());
   if (p instanceof Uint8Array) return cstr("b" + Buffer.from(p).toString("base64"));
   if (Array.isArray(p)) return cstr("v" + p.join(","));
   throw new EngineError(STATUS.ERR_MISUSE, `unsupported parameter type: ${typeof p}`);
@@ -53,6 +69,28 @@ export interface OpenOptions {
    * adding `?mode=ro` to the URL.
    */
   readonly?: boolean;
+  /**
+   * Writer-lease policy when another instance holds a live lease (#141), same
+   * as the `lease=` URL parameter: `"wait"` (default — wait up to `leaseWaitMs`
+   * for it to drain/expire, then take over), `"takeover"` (fence it now), or
+   * `"fail"` (throw a retryable `ERR_FENCED` error immediately).
+   */
+  lease?: "wait" | "takeover" | "fail";
+  /** Upper bound for `lease: "wait"` in ms (default 10000). `lease_wait_ms`. */
+  leaseWaitMs?: number;
+  /** Lease liveness TTL in ms (default 10000). `lease_ttl_ms`. */
+  leaseTtlMs?: number;
+}
+
+/** Append `key=value` query parameters to a connection string (before any `#`). */
+function withParams(url: string, params: Record<string, string | number | undefined>): string {
+  const pairs = Object.entries(params).filter(([, v]) => v !== undefined);
+  if (pairs.length === 0) return url;
+  const hash = url.indexOf("#");
+  let base = hash < 0 ? url : url.slice(0, hash);
+  const frag = hash < 0 ? "" : url.slice(hash);
+  for (const [k, v] of pairs) base += `${base.includes("?") ? "&" : "?"}${k}=${v}`;
+  return base + frag;
 }
 
 /** Append the read-only open mode (`mode=ro`) to a connection string. */
@@ -65,12 +103,18 @@ export function readOnlyUrl(url: string): string {
 
 /** Open a database. The storage backend is selected by the URL scheme. */
 export function open(url: string, options: OpenOptions = {}): Database {
-  const target = options.readonly ? readOnlyUrl(url) : url;
+  const target = withParams(options.readonly ? readOnlyUrl(url) : url, {
+    lease: options.lease,
+    lease_wait_ms: options.leaseWaitMs,
+    lease_ttl_ms: options.leaseTtlMs,
+  });
   const handle = lib.engine_open(cstr(target));
   if (handle === null || (handle as unknown as number) === 0) {
+    const status = lib.engine_open_status();
+    const why = readCString(lib.engine_open_error()) ?? "";
     throw new EngineError(
-      STATUS.ERR_STORAGE,
-      `engine_open failed for "${target}" (unknown scheme, missing database, or storage init error)`,
+      status === STATUS.OK ? STATUS.ERR_STORAGE : status,
+      `engine_open failed for "${target}"${why ? `: ${why}` : ""}`,
     );
   }
   const db = new Database(handle);
@@ -157,6 +201,54 @@ export class Database {
   get readonly(): boolean {
     const rows = this.query<Record<string, string | null>>("SHOW transaction_read_only");
     return rows[0]?.transaction_read_only === "on";
+  }
+
+  /**
+   * Graceful step-down for SIGTERM / a revision rollout (#141): stop accepting
+   * writes on this database (every handle sharing it), wait for in-flight
+   * commits to become durable, and release the writer lease so the new
+   * instance acquires at once. Later writes throw a retryable `ERR_FENCED`
+   * error; reads keep working. Idempotent. Call it, then `close()`.
+   */
+  drain(): void {
+    const h = this.#h;
+    const st = lib.engine_drain(h);
+    if (st !== STATUS.OK) throw errorFrom(h, st);
+  }
+
+  /**
+   * Durably re-stamp the writer lease now. Writes already renew it lazily;
+   * call this (or {@link keepLeaseAlive}) to keep a read-mostly instance's
+   * lease live. Throws `ERR_FENCED` if a newer instance took over.
+   */
+  renewLease(): void {
+    const h = this.#h;
+    const st = lib.engine_renew_lease(h);
+    if (st !== STATUS.OK) throw errorFrom(h, st);
+  }
+
+  /**
+   * Renew the lease every `intervalMs` (default 3000 — under half the default
+   * 10 s TTL) on an unref'd timer. Stops by itself once fenced or closed.
+   * Returns a function that stops it.
+   */
+  keepLeaseAlive(intervalMs = 3000): () => void {
+    const timer = setInterval(() => {
+      try {
+        if (this.#handle === null) return clearInterval(timer);
+        this.renewLease();
+      } catch {
+        clearInterval(timer); // fenced or read-only: nothing to keep alive
+      }
+    }, intervalMs);
+    (timer as { unref?: () => void }).unref?.();
+    return () => clearInterval(timer);
+  }
+
+  /** This instance's lease role (#141). `"fenced"` means close and reopen. */
+  get writerState(): "writer" | "draining" | "fenced" | "readonly" {
+    const s = lib.engine_writer_state(this.#h);
+    return (["writer", "draining", "fenced", "readonly"] as const)[s] ?? "fenced";
   }
 
   /** Commit LSN of the last commit on this connection. */
@@ -288,5 +380,60 @@ export class Statement<T = Row> {
 
   [Symbol.dispose](): void {
     this.finalize();
+  }
+}
+
+// ---- writer-lease handoff helpers (#141) ------------------------------------
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Open without blocking the event loop while another instance still holds the
+ * writer lease (#141): polls with `lease: "fail"` (each attempt returns at
+ * once) and backs off asynchronously until the holder drains/expires; after
+ * `timeoutMs` (default 10000) it takes over (`lease: "takeover"`) — safe, the
+ * old holder is fenced. Use this in a Cloud Run startup path instead of the
+ * blocking default `open()` wait.
+ */
+export async function openWhenWritable(
+  url: string,
+  options: OpenOptions & { timeoutMs?: number; pollMs?: number } = {},
+): Promise<Database> {
+  const { timeoutMs = 10_000, pollMs = 100, ...rest } = options;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      return open(url, { ...rest, lease: "fail" });
+    } catch (e) {
+      if (!(e instanceof EngineError) || !e.fenced) throw e;
+      if (Date.now() >= deadline) return open(url, { ...rest, lease: "takeover" });
+      await sleep(pollMs);
+    }
+  }
+}
+
+/**
+ * Run `fn`, retrying while it throws a retryable {@link EngineError}
+ * (`ERR_CONFLICT`, `ERR_STORAGE`, `ERR_FENCED`) with exponential backoff.
+ * On `ERR_FENCED` the handle can no longer write, so pass `reopen` to get a
+ * fresh one (it receives the failed error); without it a fenced error is
+ * re-thrown immediately for the caller (e.g. answer HTTP 503 + Retry-After).
+ */
+export async function withRetry<R>(
+  fn: () => R | Promise<R>,
+  options: { retries?: number; baseMs?: number; reopen?: (e: EngineError) => void | Promise<void> } = {},
+): Promise<R> {
+  const { retries = 5, baseMs = 25, reopen } = options;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (!(e instanceof EngineError) || !e.retryable || attempt >= retries) throw e;
+      if (e.fenced) {
+        if (!reopen) throw e;
+        await reopen(e);
+      }
+      await sleep(baseMs * 2 ** attempt);
+    }
   }
 }

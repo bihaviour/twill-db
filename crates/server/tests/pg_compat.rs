@@ -501,4 +501,33 @@ fn window_functions_and_ilike_over_the_wire() {
     // A misplaced window is a windowing_error.
     let r = c.simple("SELECT id FROM tx WHERE row_number() OVER () = 1");
     assert_eq!(error_codes(&r), vec!["42P20".to_string()], "{r:?}");
+
+    // RANGE offset frames and nth_value over the wire, plus their SQLSTATEs.
+    let r = c.simple(
+        "SELECT id, sum(amount) OVER (ORDER BY ts RANGE BETWEEN 1 PRECEDING AND CURRENT ROW), \
+         nth_value(id, 2) OVER (ORDER BY id) FROM tx ORDER BY id",
+    );
+    ok(&r);
+    let rows = data_rows(&r);
+    let sums: Vec<_> = rows.iter().map(|r| r[1].clone().unwrap()).collect();
+    assert_eq!(sums, vec!["150", "150", "170", "170"]);
+    let nth: Vec<_> = rows.iter().map(|r| r[2].clone()).collect();
+    assert_eq!(
+        nth,
+        vec![None, Some("2".into()), Some("2".into()), Some("2".into())]
+    );
+    for (sql, want) in [
+        (
+            "SELECT sum(amount) OVER (ORDER BY ts, id RANGE 1 PRECEDING) FROM tx",
+            "42P20",
+        ),
+        (
+            "SELECT sum(amount) OVER (ORDER BY ts RANGE -1 PRECEDING) FROM tx",
+            "22013",
+        ),
+        ("SELECT nth_value(id, 0) OVER () FROM tx", "22016"),
+    ] {
+        let r = c.simple(sql);
+        assert_eq!(error_codes(&r), vec![want.to_string()], "{sql}: {r:?}");
+    }
 }

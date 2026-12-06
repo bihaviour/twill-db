@@ -32,10 +32,14 @@
 //! `file://` database without spawning a process or capturing stdout.
 
 mod branch;
+mod checksum;
+mod dump;
 mod erasure;
 mod gentypes;
 mod migrate;
+mod objio;
 mod render;
+mod restore;
 mod schema;
 mod wire;
 
@@ -140,6 +144,8 @@ fn run_core(cmd: &str, rest: &[String]) -> CmdResult {
         "branch" => branch::cmd_branch(rest),
         "schema" => schema::cmd_schema(rest),
         "db" => cmd_db(rest),
+        "dump" => dump::cmd_dump(rest),
+        "restore" => restore::cmd_restore(rest),
         "shell" => Err(Usage(
             "`shell` is interactive; run it from a terminal".into(),
         )),
@@ -446,15 +452,21 @@ fn apply_seed_file(conn: &mut Conn, file: &str) -> CmdResult {
 /// database's shape and fixtures. Destructive, so a non-empty database requires
 /// `--force` (spec 19 safe-by-default).
 fn cmd_db(args: &[String]) -> CmdResult {
-    let sub = positional(args, 0, "a `db` subcommand (reset|purge|verify-erased)")?;
+    let sub = positional(
+        args,
+        0,
+        "a `db` subcommand (reset|purge|verify-erased|checksum)",
+    )?;
     // #139: physical erasure & history retention.
     match sub {
         "purge" => return erasure::purge(&args[1..]),
         "verify-erased" => return erasure::verify(&args[1..]),
+        // #140: deterministic data checksum (backup / restore verification).
+        "checksum" => return checksum::cmd_checksum(&args[1..]),
         "reset" => {}
         _ => {
             return Err(Usage(format!(
-                "unknown `db` subcommand '{sub}' (reset|purge|verify-erased)"
+                "unknown `db` subcommand '{sub}' (reset|purge|verify-erased|checksum)"
             )))
         }
     }
@@ -712,6 +724,11 @@ pub fn print_manage_help() {
          \x20     (or --all-history / --lsn n; [--drop-expired-branches])\n\
          \x20 twilldb db verify-erased <url> --text s    prove a value is stored nowhere\n\
          \x20 twilldb schema dump <url>               print reconstructed CREATE TABLE DDL\n\
+         \x20 twilldb dump <url> [--out f|gs://b/k] [--target twill|postgres] [--verify]\n\
+         \x20     logical backup: schema + data as SQL, from a read-only snapshot (no lease)\n\
+         \x20 twilldb restore <url> <dump>           load a dump into a fresh db (one txn) + verify\n\
+         \x20 twilldb db checksum <url>              per-table row counts + data checksums\n\
+         \x20     (embedded, engine-server, or stock PostgreSQL over postgres://)\n\
          \x20 twilldb serve <url> [--listen H:P]      run the engine behind pgwire\n\
          \n\
          --read-only (sql, shell, tables, describe, stats, gen types, schema dump)\n\

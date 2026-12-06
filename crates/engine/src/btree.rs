@@ -44,15 +44,23 @@
 //! Every encoding is self-delimiting, which lets the planner bound composite
 //! prefixes (`WHERE a = ? AND b > ?`) with plain byte ranges.
 //!
-//! **Extending the encoding** (e.g. date/time types, #137): add a case to
+//! Date/time values (#137) get one fixed-width class per kind (sign-flipped
+//! big-endian µs / days; an interval its comparison span). Kinds only
+//! inter-compare through the session zone, and text compares with them by
+//! parsing, so a text constant probing a single-kind part is parsed as that kind
+//! first ([`fit_temporal`]) and any cross-kind / text-vs-temporal probe is left
+//! to the scan.
+//!
+//! **Extending the encoding**: add a case to
 //! [`encode_value`] (and [`seen_bit`]) that sorts consistently with
 //! `Value::sql_cmp` against every value it compares with, and teach
 //! [`part_len`] its length.
 
 use crate::catalog::TableSchema;
-use crate::error::{EngineError, Result};
+use crate::error::{EngineError, EngineStatus, Result};
 use crate::sql::{BinOp, CastTarget, Expr, OrderKey, UnOp};
-use crate::store::{RowVersion, Store, Table};
+use crate::store::{RowVersion, Store, Table, PENDING};
+use crate::temporal::{Temporal, TemporalKind};
 use crate::value::{ColumnType, Value};
 use crate::wal::WalOp;
 use std::collections::{BTreeSet, HashSet};
@@ -71,6 +79,16 @@ const CLASS_NUMERIC: u8 = 0x10;
 const CLASS_TEXT: u8 = 0x20;
 const CLASS_BLOB: u8 = 0x30;
 const CLASS_VECTOR: u8 = 0x40;
+/// Date/time (#137): one class per kind, each a fixed-width big-endian payload
+/// with the sign bit flipped (so byte order is value order). Kinds never share
+/// a class — `date`/`timestamp`/`timestamptz` inter-compare only through the
+/// session zone, so the planner never mixes them (see [`probe_use`]).
+const CLASS_DATE: u8 = 0x50;
+const CLASS_TIME: u8 = 0x51;
+const CLASS_TIMESTAMP: u8 = 0x52;
+const CLASS_TIMESTAMPTZ: u8 = 0x53;
+/// An interval encodes its comparison span (`'1 mon' = '30 days'`), 16 bytes.
+const CLASS_INTERVAL: u8 = 0x54;
 
 /// Numeric sub-tags (after `CLASS_NUMERIC`), in value order.
 const NUM_NEG_INF: u8 = 0x20;
@@ -98,6 +116,86 @@ const SEEN_REAL: u16 = 128;
 /// such values can compare equal while differing exactly.
 const SEEN_BIGINT: u16 = 256;
 const NUMERIC_FAMILY: u16 = SEEN_INT | SEEN_DECIMAL | SEEN_REAL | SEEN_BIGINT | SEEN_NAN;
+/// Date/time kinds (#137), one bit each.
+const SEEN_DATE: u16 = 512;
+const SEEN_TIME: u16 = 1024;
+const SEEN_TIMESTAMP: u16 = 2048;
+const SEEN_TIMESTAMPTZ: u16 = 4096;
+const SEEN_INTERVAL: u16 = 8192;
+const TEMPORAL_FAMILY: u16 =
+    SEEN_DATE | SEEN_TIME | SEEN_TIMESTAMP | SEEN_TIMESTAMPTZ | SEEN_INTERVAL;
+
+fn temporal_seen(k: TemporalKind) -> u16 {
+    match k {
+        TemporalKind::Date => SEEN_DATE,
+        TemporalKind::Time => SEEN_TIME,
+        TemporalKind::Timestamp => SEEN_TIMESTAMP,
+        TemporalKind::TimestampTz => SEEN_TIMESTAMPTZ,
+        TemporalKind::Interval => SEEN_INTERVAL,
+    }
+}
+
+/// The single temporal kind a key part holds (NULLs aside), if that is all it
+/// holds.
+fn sole_temporal(seen: u16) -> Option<TemporalKind> {
+    let v = seen & !SEEN_NULL;
+    [
+        TemporalKind::Date,
+        TemporalKind::Time,
+        TemporalKind::Timestamp,
+        TemporalKind::TimestampTz,
+        TemporalKind::Interval,
+    ]
+    .into_iter()
+    .find(|k| temporal_seen(*k) == v)
+}
+
+/// A text constant probing a part that holds one temporal kind is read as that
+/// kind — exactly what `Value::sql_cmp` does with it — so it can use the index.
+fn fit_temporal(v: Value, seen: u16) -> Value {
+    match (&v, sole_temporal(seen)) {
+        (Value::Text(s), Some(k)) => match crate::temporal::parse_as(k, s) {
+            Ok(t) => Value::Temporal(t),
+            Err(_) => v,
+        },
+        _ => v,
+    }
+}
+
+/// Append a date/time payload (class + fixed-width, sign-flipped big-endian).
+fn encode_temporal(out: &mut Vec<u8>, t: &Temporal) {
+    let (class, bytes): (u8, Vec<u8>) = match *t {
+        Temporal::Date(d) => (
+            CLASS_DATE,
+            ((d as u32) ^ 0x8000_0000).to_be_bytes().to_vec(),
+        ),
+        Temporal::Time(us) => (CLASS_TIME, flip64(us)),
+        Temporal::Timestamp(us) => (CLASS_TIMESTAMP, flip64(us)),
+        Temporal::TimestampTz(us, _) => (CLASS_TIMESTAMPTZ, flip64(us)),
+        Temporal::Interval(ivl) => (
+            CLASS_INTERVAL,
+            ((ivl.span() as u128) ^ (1u128 << 127))
+                .to_be_bytes()
+                .to_vec(),
+        ),
+    };
+    out.push(class);
+    out.extend_from_slice(&bytes);
+}
+
+fn flip64(v: i64) -> Vec<u8> {
+    ((v as u64) ^ (1u64 << 63)).to_be_bytes().to_vec()
+}
+
+/// Encoded length (class byte + payload) of a fixed-width temporal class.
+fn temporal_len(class: u8) -> Option<usize> {
+    match class {
+        CLASS_DATE => Some(1 + 4),
+        CLASS_TIME | CLASS_TIMESTAMP | CLASS_TIMESTAMPTZ => Some(1 + 8),
+        CLASS_INTERVAL => Some(1 + 16),
+        _ => None,
+    }
+}
 
 /// The "seen" bit of a value.
 fn seen_bit(v: &Value) -> u16 {
@@ -111,6 +209,7 @@ fn seen_bit(v: &Value) -> u16 {
         Value::Text(_) => SEEN_TEXT,
         Value::Blob(_) => SEEN_BLOB,
         Value::Vector(_) => SEEN_VECTOR,
+        Value::Temporal(t) => temporal_seen(t.kind()),
     }
 }
 
@@ -142,6 +241,18 @@ fn encode_value(out: &mut Vec<u8>, v: &Value) -> u16 {
                 NUM_NEG_INF
             });
         }
+        // The special values share the REAL sub-tags, so `'NaN'::numeric` and
+        // `'NaN'::real` key alike and sort above every number (#155).
+        Value::Numeric(d) if !d.is_finite() => {
+            out.push(CLASS_NUMERIC);
+            out.push(if d.is_nan() {
+                NUM_NAN
+            } else if d.is_negative() {
+                NUM_NEG_INF
+            } else {
+                NUM_POS_INF
+            });
+        }
         Value::Numeric(d) => {
             let s = d.to_string();
             match s.strip_prefix('-') {
@@ -162,6 +273,7 @@ fn encode_value(out: &mut Vec<u8>, v: &Value) -> u16 {
             let bytes: Vec<u8> = x.iter().flat_map(|f| f.to_be_bytes()).collect();
             escape(out, &bytes);
         }
+        Value::Temporal(t) => encode_temporal(out, t),
         Value::Null => {}
     }
     seen_bit(v)
@@ -264,6 +376,10 @@ fn part_len(bytes: &[u8], desc: bool) -> Option<usize> {
                 i += 1;
             }
             Some(i + 1)
+        }
+        VALUE if temporal_len(at(1)?).is_some() => {
+            let n = 1 + temporal_len(at(1)?)?;
+            (bytes.len() >= n).then_some(n)
         }
         VALUE => {
             // Escaped payload: find the terminator `0x00 0x01`.
@@ -489,6 +605,11 @@ impl BtreeIndex {
         off
     }
 
+    /// Column positions of the key parts when every part is a plain column.
+    pub(crate) fn plain_cols(&self) -> Option<Vec<usize>> {
+        self.cols.iter().copied().collect()
+    }
+
     /// `CREATE INDEX` text reconstructed from the (possibly renamed) definition,
     /// falling back to the original text if an expression cannot be rendered.
     pub fn ddl(&self) -> String {
@@ -540,6 +661,11 @@ fn is_volatile(name: &str) -> bool {
         )
 }
 
+/// A `'now'` string argument (the SQLite date functions' "current time").
+fn is_now_literal(e: &Expr) -> bool {
+    matches!(e, Expr::Str(s) if s.trim().eq_ignore_ascii_case("now"))
+}
+
 /// Validate an index key / predicate expression against the table schema.
 fn validate_expr(e: &Expr, schema: &TableSchema, what: &str) -> Result<()> {
     let mut err: Option<EngineError> = None;
@@ -554,6 +680,10 @@ fn validate_expr(e: &Expr, schema: &TableSchema, what: &str) -> Result<()> {
                 .then(|| format!("no such column: {}.{c}", schema.name)),
             Expr::Func { name, .. } if is_volatile(name) => Some(format!(
                 "functions in an index {what} must be immutable; {name}() is not"
+            )),
+            // SQLite-style `date('now')` / `datetime('now', …)` read the clock.
+            Expr::Func { name, args } if args.iter().any(is_now_literal) => Some(format!(
+                "functions in an index {what} must be immutable; {name}('now') reads the clock"
             )),
             Expr::Param(_) => Some(format!("an index {what} cannot contain a parameter")),
             Expr::Aggregate { .. }
@@ -1006,6 +1136,101 @@ pub(crate) fn key_candidates_for(
     Some(vids)
 }
 
+/// Who already holds the unique key `bytes` in `ix` (versions in `exclude`
+/// skipped): `live` — a version this writer sees in the latest committed state
+/// or as its own pending insert (a violation); `pending` — another in-flight
+/// writer's live pending insert (under group commit its append may still be in
+/// flight), a retryable conflict rather than a missed duplicate.
+fn key_holders(
+    store: &Store,
+    t: &Table,
+    ix: &BtreeIndex,
+    bytes: &[u8],
+    exclude: &HashSet<u64>,
+    owner: u64,
+) -> (bool, bool) {
+    let (mut live, mut pending) = (false, false);
+    for vid in ix.exact(bytes) {
+        let Some(v) = t.version(vid).filter(|_| !exclude.contains(&vid)) else {
+            continue;
+        };
+        if !matches!(ix.row_key(&t.schema, &v.values), RowKey::Key { bytes: b, .. } if b == bytes) {
+            continue;
+        }
+        if v.visible_to_writer(store.committed_lsn, owner) {
+            live = true;
+        } else if v.create_lsn == PENDING && v.owner != owner && v.delete_lsn == 0 {
+            pending = true;
+        }
+    }
+    (live, pending)
+}
+
+/// Every live version (visible to `owner`, not in `exclude`) holding one of
+/// `row`'s keys in a user `CREATE UNIQUE INDEX` on `table`, as `(index name,
+/// vid)` — the upsert arbiter lookup (#134). Another in-flight writer's pending
+/// insert of such a key is a retryable conflict.
+pub(crate) fn unique_index_holders(
+    store: &Store,
+    table: &str,
+    row: &[Value],
+    exclude: &HashSet<u64>,
+    owner: u64,
+) -> Result<Vec<(String, u64)>> {
+    let mut out = Vec::new();
+    let Some(t) = store.table(table) else {
+        return Ok(out);
+    };
+    for ix in store.btrees_on(table) {
+        if !ix.def.unique || ix.def.origin != BtreeOrigin::User {
+            continue;
+        }
+        let bytes = match ix.row_key(&t.schema, row) {
+            RowKey::Key {
+                bytes,
+                has_null: false,
+                ..
+            } => bytes,
+            RowKey::Unkeyed => return Err(unkeyable(ix)),
+            _ => continue,
+        };
+        for vid in ix.exact(&bytes) {
+            let Some(v) = t.version(vid).filter(|_| !exclude.contains(&vid)) else {
+                continue;
+            };
+            if !matches!(ix.row_key(&t.schema, &v.values), RowKey::Key { bytes: b, .. } if b == bytes)
+            {
+                continue;
+            }
+            if v.visible_to_writer(store.committed_lsn, owner) {
+                out.push((ix.def.name.clone(), vid));
+            } else if v.create_lsn == PENDING && v.owner != owner && v.delete_lsn == 0 {
+                return Err(unique_race(table, &ix.def.name));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A row whose unique-index key (or partial predicate) fails to evaluate cannot
+/// be checked for uniqueness, so the write is refused (as Postgres errors).
+fn unkeyable(ix: &BtreeIndex) -> EngineError {
+    EngineError::sql(format!(
+        "cannot evaluate the key of unique index {} on {} for this row",
+        ix.def.name, ix.def.table
+    ))
+}
+
+/// The retryable conflict for a unique key a concurrent writer is inserting.
+pub(crate) fn unique_race(table: &str, what: &str) -> EngineError {
+    EngineError::new(
+        EngineStatus::ErrConflict,
+        format!(
+            "write conflict: {table} ({what}) key is being inserted by a concurrent transaction; retry the transaction"
+        ),
+    )
+}
+
 /// Enforce every user `CREATE UNIQUE INDEX` on `table` for rows being written:
 /// a new row's key (NULL-containing keys are exempt, as in Postgres) must not
 /// equal a live row's (other than the `exclude`d versions it replaces) or an
@@ -1027,23 +1252,20 @@ pub(crate) fn check_unique_indexes(
         }
         let mut batch: HashSet<Vec<u8>> = HashSet::new();
         for row in new_rows {
-            let RowKey::Key {
-                bytes,
-                has_null: false,
-                ..
-            } = ix.row_key(&t.schema, row)
-            else {
-                continue;
+            let bytes = match ix.row_key(&t.schema, row) {
+                RowKey::Key {
+                    bytes,
+                    has_null: false,
+                    ..
+                } => bytes,
+                RowKey::Unkeyed => return Err(unkeyable(ix)),
+                _ => continue,
             };
-            let clash = !batch.insert(bytes.clone())
-                || ix.exact(&bytes).into_iter().any(|vid| {
-                    !exclude.contains(&vid)
-                        && t.version(vid).is_some_and(|v| {
-                            v.visible_to_writer(store.committed_lsn, owner)
-                                && matches!(ix.row_key(&t.schema, &v.values), RowKey::Key { bytes: b, .. } if b == bytes)
-                        })
-                });
-            if clash {
+            let (live, pending) = key_holders(store, t, ix, &bytes, exclude, owner);
+            if pending {
+                return Err(unique_race(table, &ix.def.name));
+            }
+            if live || !batch.insert(bytes) {
                 return Err(EngineError::constraint(format!(
                     "UNIQUE constraint failed: {table} (index {})",
                     ix.def.name
@@ -1116,8 +1338,18 @@ fn probe_use(seen: u16, v: &Value) -> ProbeUse {
         Value::Real(_) => numeric(SEEN_BIGINT | SEEN_DECIMAL),
         Value::Numeric(_) if seen & SEEN_TEXT != 0 => ProbeUse::No,
         Value::Numeric(_) => numeric(SEEN_REAL),
-        Value::Text(_) if seen & SEEN_DECIMAL != 0 => ProbeUse::No,
+        Value::Text(_) if seen & (SEEN_DECIMAL | TEMPORAL_FAMILY) != 0 => ProbeUse::No,
         Value::Text(_) => ProbeUse::Point,
+        // A date/time equals keys of another class only across kinds (via the
+        // session zone) or against text: then leave it to the scan.
+        Value::Temporal(t) => {
+            let own = temporal_seen(t.kind());
+            if seen & (TEMPORAL_FAMILY | SEEN_TEXT) & !own != 0 {
+                ProbeUse::No
+            } else {
+                ProbeUse::Point
+            }
+        }
     }
 }
 
@@ -1168,7 +1400,10 @@ pub(crate) fn value_bits(v: &Value) -> u16 {
 /// integers with large integers or REAL), or REAL meets NUMERIC.
 pub(crate) fn join_key_safe(a: u16, b: u16) -> bool {
     let cross = |x: u16, y: u16| (a & x != 0 && b & y != 0) || (a & y != 0 && b & x != 0);
-    !(cross(SEEN_TEXT, SEEN_DECIMAL)
+    let temporal = (a | b) & TEMPORAL_FAMILY;
+    let temporal_mix = temporal != 0 && ((a | b) & SEEN_TEXT != 0 || temporal.count_ones() > 1);
+    !(temporal_mix
+        || cross(SEEN_TEXT, SEEN_DECIMAL)
         || cross(SEEN_BIGINT, SEEN_BIGINT | SEEN_REAL)
         || cross(SEEN_REAL, SEEN_DECIMAL))
 }
@@ -1280,6 +1515,13 @@ fn constraint_on(
 /// equality that is not an exact point becomes a (widened) one-value range; an
 /// `IN` list with such a value, or any unusable value, drops the constraint.
 fn usable(k: Constraint, seen: u16) -> Option<Constraint> {
+    let fit = |v: Option<Value>| v.map(|v| fit_temporal(v, seen));
+    let k = match k {
+        Constraint::Eq(vs) => {
+            Constraint::Eq(vs.into_iter().map(|v| fit_temporal(v, seen)).collect())
+        }
+        Constraint::Range(lo, hi) => Constraint::Range(fit(lo), fit(hi)),
+    };
     match k {
         Constraint::Eq(vs) => {
             let uses: Vec<ProbeUse> = vs.iter().map(|v| probe_use(seen, v)).collect();
@@ -1383,7 +1625,7 @@ fn plan_index(
     };
     let full_eq_unique = ix.def.unique && n_eq == keys.len() && combos == 1;
     let filter_driven = n_eq > 0 || range.is_some();
-    if !filter_driven && !(ordered.is_some() && has_limit) {
+    if !(filter_driven || ordered.is_some() && has_limit) {
         return None;
     }
     let score = if full_eq_unique {
@@ -1850,6 +2092,79 @@ fn references_column(e: &Expr, col: &str) -> bool {
     hit
 }
 
+/// Words the parser treats as keywords somewhere an identifier can appear; a
+/// rendered name equal to one is quoted. Over-quoting is harmless.
+fn is_keyword(s: &str) -> bool {
+    const KW: &[&str] = &[
+        "all",
+        "and",
+        "as",
+        "asc",
+        "between",
+        "by",
+        "case",
+        "check",
+        "constraint",
+        "create",
+        "cross",
+        "default",
+        "delete",
+        "desc",
+        "distinct",
+        "do",
+        "else",
+        "end",
+        "except",
+        "exists",
+        "false",
+        "foreign",
+        "from",
+        "full",
+        "group",
+        "having",
+        "ilike",
+        "in",
+        "index",
+        "inner",
+        "insert",
+        "intersect",
+        "into",
+        "is",
+        "join",
+        "key",
+        "left",
+        "like",
+        "limit",
+        "not",
+        "null",
+        "nulls",
+        "offset",
+        "on",
+        "or",
+        "order",
+        "outer",
+        "primary",
+        "references",
+        "returning",
+        "right",
+        "select",
+        "set",
+        "table",
+        "then",
+        "true",
+        "union",
+        "unique",
+        "update",
+        "using",
+        "values",
+        "when",
+        "where",
+        "window",
+        "with",
+    ];
+    KW.contains(&s)
+}
+
 /// Quote an identifier when it would not survive the lexer unquoted.
 fn ident(s: &str) -> String {
     let plain = s
@@ -1858,7 +2173,7 @@ fn ident(s: &str) -> String {
         .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
         && s.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if plain {
+    if plain && !is_keyword(s) {
         s.to_string()
     } else {
         format!("\"{}\"", s.replace('"', "\"\""))
@@ -1921,6 +2236,8 @@ pub(crate) fn render(e: &Expr) -> Option<String> {
                 CastTarget::Bool => "boolean".to_string(),
                 CastTarget::Numeric(None) => "numeric".to_string(),
                 CastTarget::Numeric(Some((p, s))) => format!("numeric({p},{s})"),
+                CastTarget::Temporal(k) => k.sql_name().to_string(),
+                CastTarget::Bytea => "bytea".to_string(),
                 CastTarget::Passthrough => return None,
             };
             format!("({})::{t}", render(e)?)

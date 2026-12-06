@@ -188,30 +188,8 @@ fn explain_result(stmt: &Stmt, access: Option<String>) -> ResultSet {
 
 /// The single-table access path line for `EXPLAIN` (`None` for other shapes).
 fn explain_access(store: &crate::store::Store, stmt: &Stmt, params: &[Value]) -> Option<String> {
-    use crate::sql::FromClause;
     let (table, filter, order, has_limit) = match stmt {
-        Stmt::Select(sel) => match &sel.from {
-            Some(FromClause::Table { name, .. })
-                if store.table(name).is_some()
-                    && sel.set_ops.is_empty()
-                    && sel.with.is_empty()
-                    && !sel.distinct =>
-            {
-                let aggregated = !sel.group_by.is_empty() || sel.having.is_some();
-                let order = if aggregated {
-                    Vec::new()
-                } else {
-                    sel.order_by.clone()
-                };
-                (
-                    name.as_str(),
-                    sel.filter.as_ref(),
-                    order,
-                    sel.limit.is_some(),
-                )
-            }
-            _ => return None,
-        },
+        Stmt::Select(sel) => crate::exec::select_access_inputs(store, sel)?,
         Stmt::Update {
             table,
             filter,
@@ -240,6 +218,7 @@ fn pg_type_name(ty: ColumnType) -> &'static str {
         ColumnType::Blob => "bytea",
         ColumnType::Vector(_) => "text",
         ColumnType::Numeric(_) => "numeric",
+        ColumnType::Temporal(k) => k.pg_name(),
     }
 }
 
@@ -261,6 +240,24 @@ impl Connection {
             vector_ef_search: None,
             session: SessionContext::default(),
         })
+    }
+
+    /// Wrap an already-open database (used by [`crate::lease`]'s entry points).
+    pub(crate) fn from_database(db: Arc<Database>) -> Connection {
+        Connection {
+            db,
+            txn: None,
+            last_error: CString::default(),
+            last_changes: 0,
+            last_lsn: 0,
+            vector_ef_search: None,
+            session: SessionContext::default(),
+        }
+    }
+
+    /// The shared database behind this connection.
+    pub(crate) fn database(&self) -> &Arc<Database> {
+        &self.db
     }
 
     /// Open `url` as a **read-only snapshot** (#142) — the reusable entry point
@@ -320,6 +317,7 @@ impl Connection {
             SessionSet::Role(r) => self.session.set_role(r.clone()),
             SessionSet::Claims(c) => self.session.set_claims(c.clone()),
             SessionSet::Bypass(on) => self.session.set_bypass(*on),
+            SessionSet::TimeZone(tz) => self.session.set_time_zone(tz.clone()),
         }
     }
 
@@ -332,7 +330,7 @@ impl Connection {
 
     /// Every table schema this connection can see: its own uncommitted DDL
     /// overlay inside a DDL transaction (#136), else the shared catalog.
-    fn schemas(&self) -> Vec<crate::catalog::TableSchema> {
+    pub(crate) fn schemas(&self) -> Vec<crate::catalog::TableSchema> {
         match self.txn.as_ref().and_then(|t| t.ddl.as_ref()) {
             Some(ov) => ov.store.table_schemas(),
             None => self.db.catalog(),
@@ -448,7 +446,7 @@ impl Connection {
 
     /// Run `f` over the store this connection reads: its own DDL overlay inside
     /// a DDL transaction (#136), else the shared store.
-    fn with_store<R>(&self, f: impl FnOnce(&crate::store::Store) -> R) -> R {
+    pub(crate) fn with_store<R>(&self, f: impl FnOnce(&crate::store::Store) -> R) -> R {
         match self.txn.as_ref().and_then(|t| t.ddl.as_ref()) {
             Some(ov) => f(&ov.store),
             None => f(&self.db.store.read().unwrap()),
@@ -624,6 +622,14 @@ impl Connection {
 
     /// Execute a (possibly parameterized) statement, returning rows for SELECT.
     pub fn run(&mut self, stmt: &Stmt, params: &[Value]) -> Result<ResultSet> {
+        let mut rs = self.run_stmt(stmt, params)?;
+        // Render `timestamptz` cells in this session's zone and report the
+        // temporal type of computed columns (#137).
+        crate::temporal::stamp_result(&mut rs.types, &mut rs.rows);
+        Ok(rs)
+    }
+
+    fn run_stmt(&mut self, stmt: &Stmt, params: &[Value]) -> Result<ResultSet> {
         // Install this connection's principal into the executor for the duration
         // of the statement (Phase 7 RLS). Per-connection isolation: one handle's
         // SETs never reach another's statements (the executor reads only what is
@@ -721,6 +727,16 @@ impl Connection {
                     columns: vec![name.to_string()],
                     types: vec![ColumnType::Text],
                     rows: vec![vec![Value::Text(on.to_string())]],
+                })
+            }
+            Stmt::Show(name)
+                if name.eq_ignore_ascii_case("timezone")
+                    || name.eq_ignore_ascii_case("time zone") =>
+            {
+                Ok(ResultSet {
+                    columns: vec!["TimeZone".to_string()],
+                    types: vec![ColumnType::Text],
+                    rows: vec![vec![Value::Text(self.session.time_zone_name().to_string())]],
                 })
             }
             Stmt::Show(name) => Ok(show_result(name)),
@@ -1147,6 +1163,18 @@ impl Statement {
     /// pgwire server to answer `Describe` (ParameterDescription).
     pub fn param_count(&self) -> usize {
         self.nparams
+    }
+
+    /// The type each parameter (`$1` first) resolves to from its context in
+    /// the statement — an `INSERT`/`UPDATE` target column, the other side of a
+    /// comparison / `IN` / `BETWEEN`, a `::type` cast, `LIMIT`/`OFFSET` — the
+    /// way Postgres types an `unknown` parameter (#132). `None` where nothing
+    /// in the statement determines it. Read-only: binding and execution are
+    /// unchanged. Used by the pgwire server for undeclared (OID 0) parameters.
+    pub fn param_types(&self) -> Vec<Option<crate::value::ColumnType>> {
+        // Safety: the owning handle outlives the statement (caller contract).
+        let conn = unsafe { &*self.conn };
+        crate::params_infer::infer(&self.stmt, self.nparams, &conn.db.catalog())
     }
 
     /// Force execution (idempotent), so column metadata is available before the

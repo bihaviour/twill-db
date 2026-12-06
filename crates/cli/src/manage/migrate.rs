@@ -273,15 +273,19 @@ fn load_migrations(dir: &str) -> Result<Vec<MigrationFile>, String> {
 /// dropped from the emitted statements (they are not needed for execution).
 pub fn split_statements(sql: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cur = String::new();
+    // Bytes, not chars: every split point (quote, `;`, comment delimiter) is
+    // ASCII, so each emitted statement is a whole UTF-8 slice of the input and
+    // multi-byte text (`'café'`, emoji) survives intact.
+    let mut cur: Vec<u8> = Vec::new();
     let bytes = sql.as_bytes();
     let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
     while i < bytes.len() {
-        let c = bytes[i] as char;
+        let b = bytes[i];
+        let c = b as char;
         if in_single {
-            cur.push(c);
+            cur.push(b);
             if c == '\'' {
                 in_single = false;
             }
@@ -289,7 +293,7 @@ pub fn split_statements(sql: &str) -> Vec<String> {
             continue;
         }
         if in_double {
-            cur.push(c);
+            cur.push(b);
             if c == '"' {
                 in_double = false;
             }
@@ -313,28 +317,31 @@ pub fn split_statements(sql: &str) -> Vec<String> {
         match c {
             '\'' => {
                 in_single = true;
-                cur.push(c);
+                cur.push(b);
             }
             '"' => {
                 in_double = true;
-                cur.push(c);
+                cur.push(b);
             }
             ';' => {
-                let t = cur.trim().to_string();
-                if !t.is_empty() {
-                    out.push(t);
-                }
+                push_stmt(&mut out, &cur);
                 cur.clear();
             }
-            _ => cur.push(c),
+            _ => cur.push(b),
         }
         i += 1;
     }
-    let t = cur.trim().to_string();
+    push_stmt(&mut out, &cur);
+    out
+}
+
+/// Emit one accumulated statement (trimmed, skipped when empty). The bytes are
+/// a slice of a `&str` cut at ASCII boundaries, so they are valid UTF-8.
+fn push_stmt(out: &mut Vec<String>, cur: &[u8]) {
+    let t = String::from_utf8_lossy(cur).trim().to_string();
     if !t.is_empty() {
         out.push(t);
     }
-    out
 }
 
 /// Whether a statement is transaction control, which a migration file must not

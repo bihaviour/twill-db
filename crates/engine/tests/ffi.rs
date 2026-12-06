@@ -175,8 +175,8 @@ fn returning_flows_through_query_abi() {
     assert_eq!(rd(engine_result_value(out, 1, 1)).as_deref(), Some("20"));
     engine_result_free(out);
 
-    // The ABI version is unchanged by the new statement shapes.
-    assert_eq!(engine_abi_version(), 3);
+    // The ABI version reported matches the crate constant (v4 since #141).
+    assert_eq!(engine_abi_version(), engine::ENGINE_ABI_VERSION as i32);
 
     engine_close(h);
     let _ = std::fs::remove_file(&p);
@@ -288,6 +288,66 @@ fn ddl_inside_transaction_via_c_abi() {
     assert_eq!(engine_commit(h), 0);
     assert!(engine_last_lsn(h) > 0);
     assert_eq!(count_tables(h).as_deref(), Some("1"));
+    engine_close(h);
+    let _ = std::fs::remove_file(&p);
+}
+
+#[test]
+fn temporal_values_cross_the_c_abi_as_postgres_text() {
+    // #137: native date/time needs no new ABI symbol or type code — cells
+    // render to Postgres text (timestamptz in the session zone), and an `s…`
+    // text bind into a date/time column parses as that type.
+    let p = db_path();
+    let url = cs(&format!("file://{}", p.display()));
+    let h = engine_open(url.as_ptr());
+    assert!(!h.is_null());
+    assert_eq!(
+        engine_exec(
+            h,
+            cs("CREATE TABLE ev (id INTEGER PRIMARY KEY, at TIMESTAMPTZ, d DATE)").as_ptr()
+        ),
+        0
+    );
+    let mut st: *mut EngineStmt = ptr::null_mut();
+    assert_eq!(
+        engine_prepare(h, cs("INSERT INTO ev VALUES (1, ?, ?)").as_ptr(), &mut st),
+        0
+    );
+    assert_eq!(
+        engine_bind(st, 1, cs("s2024-01-31T10:00:00+07:00").as_ptr()),
+        0
+    );
+    assert_eq!(engine_bind(st, 2, cs("s2024-01-31").as_ptr()), 0);
+    let mut done = -1;
+    assert_eq!(engine_step(st, &mut done), 0);
+    assert_eq!(engine_finalize(st), 0);
+    assert_eq!(
+        engine_exec(h, cs("SET TIME ZONE 'Asia/Jakarta'").as_ptr()),
+        0
+    );
+
+    let mut out: *mut EngineResult = ptr::null_mut();
+    assert_eq!(
+        engine_query(
+            h,
+            cs("SELECT at, d + INTERVAL '1 month', at - INTERVAL '30 days' FROM ev").as_ptr(),
+            &mut out
+        ),
+        0
+    );
+    assert_eq!(
+        rd(engine_result_value(out, 0, 0)).as_deref(),
+        Some("2024-01-31 10:00:00+07")
+    );
+    assert_eq!(
+        rd(engine_result_value(out, 0, 1)).as_deref(),
+        Some("2024-02-29 00:00:00")
+    );
+    assert_eq!(
+        rd(engine_result_value(out, 0, 2)).as_deref(),
+        Some("2024-01-01 10:00:00+07")
+    );
+    engine_result_free(out);
     engine_close(h);
     let _ = std::fs::remove_file(&p);
 }

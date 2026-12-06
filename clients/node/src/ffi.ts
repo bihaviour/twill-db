@@ -8,6 +8,7 @@
 import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { pickLibraryPath } from "./resolve.ts";
 
 // koffi is CommonJS; load it through createRequire so this file stays ESM.
 const require = createRequire(import.meta.url);
@@ -45,38 +46,26 @@ function platformPackage(): string | undefined {
   return `@twilldb/engine-${os}-${arch}`;
 }
 
-/** Locate libengine.{so,dylib,dll}. Override with TWILLDB_ENGINE_PATH. */
+/** Locate libengine.{so,dylib,dll}; search order in ./resolve.ts. */
 function resolveLibraryPath(): string {
-  const override = process.env.TWILLDB_ENGINE_PATH;
-  if (override) return override;
-
   const file = `libengine.${libSuffix()}`;
-
-  // 1) Installed from npm: resolve the matching per-platform binary package.
+  let platformBinary: string | undefined;
   const pkg = platformPackage();
   if (pkg) {
     try {
-      const binary = join(dirname(require.resolve(`${pkg}/package.json`)), file);
-      if (existsSync(binary)) return binary;
+      platformBinary = join(dirname(require.resolve(`${pkg}/package.json`)), file);
     } catch {
-      // package not installed (e.g. running from a source checkout) — fall through.
+      // package not installed (e.g. running from a source checkout).
     }
   }
-
-  // 2) Source checkout: pick up a locally built libengine from the cargo target.
-  const here = dirname(new URL(import.meta.url).pathname); // clients/node/src
-  const candidates = [
-    join(here, "..", "..", "..", "target", "release", file),
-    join(here, "..", "..", "..", "target", "debug", file),
-    join(process.cwd(), "target", "release", file),
-    join(process.cwd(), "target", "debug", file),
-    join(process.cwd(), file),
-  ];
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
-  }
-  // Last resort: let the dynamic loader search its default paths.
-  return file;
+  return pickLibraryPath({
+    override: process.env.TWILLDB_ENGINE_PATH,
+    file,
+    srcDir: dirname(new URL(import.meta.url).pathname), // clients/node/src
+    cwd: process.cwd(),
+    platformBinary,
+    exists: existsSync,
+  });
 }
 
 const LIB_PATH = resolveLibraryPath();
@@ -130,6 +119,12 @@ export const lib = {
   engine_changes: nativeLib.func("int64_t engine_changes(void *h)"),
   engine_last_lsn: nativeLib.func("int64_t engine_last_lsn(void *h)"),
   engine_abi_version: nativeLib.func("int engine_abi_version()"),
+  // writer-lease handoff (ABI v4, #141)
+  engine_open_status: nativeLib.func("int engine_open_status()"),
+  engine_open_error: nativeLib.func("const char *engine_open_error()"),
+  engine_drain: nativeLib.func("int engine_drain(void *h)"),
+  engine_renew_lease: nativeLib.func("int engine_renew_lease(void *h)"),
+  engine_writer_state: nativeLib.func("int engine_writer_state(void *h)"),
   // freeing
   engine_result_free: nativeLib.func("void engine_result_free(void *r)"),
 };
@@ -137,7 +132,7 @@ export const lib = {
 export const libPath = LIB_PATH;
 
 /** The ABI version the wrapper was written against (mirrors engine.h). */
-export const EXPECTED_ABI_VERSION = 3;
+export const EXPECTED_ABI_VERSION = 4;
 
 // Verify the loaded library matches the wrapper's expected ABI, failing fast
 // rather than calling a stale symbol (undefined behaviour).
@@ -166,4 +161,7 @@ export const STATUS = {
   ERR_TXN: 5,
   ERR_MISUSE: 6,
   ERR_INTERNAL: 7,
+  /** Not (or no longer) the writer: fenced, draining, or lease busy at open.
+   *  Nothing was committed; retryable against the current writer (ABI v4). */
+  ERR_FENCED: 8,
 } as const;

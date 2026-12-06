@@ -251,11 +251,7 @@ fn unique_indexes_enforce_including_expressions() {
         .exec("CREATE UNIQUE INDEX tags_org_lname ON tags (org, (lower(name)))")
         .unwrap_err();
     assert_eq!(err.status, EngineStatus::ErrConstraint);
-    assert!(
-        err.message.starts_with("UNIQUE constraint failed"),
-        "{}",
-        err.message
-    );
+    assert!(err.message.starts_with("UNIQUE constraint failed"));
     db.exec("DELETE FROM tags WHERE id = 2").unwrap();
     db.exec("CREATE UNIQUE INDEX tags_org_lname ON tags (org, (lower(name))) WHERE archived = 0")
         .unwrap();
@@ -264,11 +260,7 @@ fn unique_indexes_enforce_including_expressions() {
         .exec("INSERT INTO tags VALUES (3, 1, 'RED', 0)")
         .unwrap_err();
     assert_eq!(err.status, EngineStatus::ErrConstraint);
-    assert!(
-        err.message.starts_with("UNIQUE constraint failed"),
-        "{}",
-        err.message
-    );
+    assert!(err.message.starts_with("UNIQUE constraint failed"));
     // Another org, an archived row (outside the partial index), and NULLs are fine.
     db.exec("INSERT INTO tags VALUES (3, 2, 'RED', 0)").unwrap();
     db.exec("INSERT INTO tags VALUES (4, 1, 'RED', 1)").unwrap();
@@ -305,11 +297,7 @@ fn unique_indexes_enforce_including_expressions() {
     ] {
         let e = db.exec(bad).unwrap_err();
         assert_eq!(e.status, EngineStatus::ErrConstraint, "{bad}");
-        assert!(
-            e.message.starts_with("UNIQUE constraint failed"),
-            "{}",
-            e.message
-        );
+        assert!(e.message.starts_with("UNIQUE constraint failed"));
     }
     db.exec("INSERT INTO u VALUES (2, 'z@y', 1, NULL), (3, 'w@y', 1, NULL)")
         .unwrap();
@@ -560,6 +548,24 @@ fn rand_num(r: &mut Rng) -> String {
     NUMS[r.below(NUMS.len() as u64) as usize].to_string()
 }
 
+/// `timestamptz` literals (#137), incl. one instant spelled three ways (zone
+/// offsets, a bare date read in the session zone) and the infinities.
+const TSS: [&str; 9] = [
+    "'2024-01-01 00:00:00+00'",
+    "'2024-01-01 07:00:00+07'",
+    "'2024-01-01'",
+    "'2024-03-10 07:00Z'",
+    "'2023-12-31 23:59:59.5Z'",
+    "'2024-07-01 12:00 Asia/Jakarta'",
+    "'infinity'",
+    "'-infinity'",
+    "NULL",
+];
+
+fn rand_ts(r: &mut Rng) -> String {
+    TSS[r.below(TSS.len() as u64) as usize].to_string()
+}
+
 fn rand_c(r: &mut Rng) -> String {
     if r.below(12) == 0 {
         "NULL".into()
@@ -575,7 +581,7 @@ fn query_pairs(r: &mut Rng) -> Vec<(String, String)> {
     let b = ["ann", "bob", "cy", "dee"][r.below(4) as usize];
     let c = r.below(100);
     let k = 1 + r.below(8);
-    let cols = "id, a, b, c, d, e";
+    let cols = "id, a, b, c, d, e, ts";
     let mut v = Vec::new();
     let mut filt = |p: String| {
         v.push((
@@ -602,6 +608,12 @@ fn query_pairs(r: &mut Rng) -> Vec<(String, String)> {
     filt(format!("e <= {n2}"));
     filt(format!("e = {n1} AND d = {n2}"));
     filt(format!("e IN ({n1}, {n2})"));
+    let (t1, t2) = (rand_ts(r), rand_ts(r));
+    filt(format!("ts = {t1}"));
+    filt(format!("ts > {t1}"));
+    filt(format!("ts <= {t2}"));
+    filt(format!("ts BETWEEN {t1} AND {t2}"));
+    filt(format!("ts IN ({t1}, {t2})"));
     v.push((
         format!("SELECT count(*), sum(c) FROM t WHERE a >= {a}"),
         format!("SELECT count(*), sum(c) FROM t WHERE NOT NOT (a >= {a})"),
@@ -614,6 +626,8 @@ fn query_pairs(r: &mut Rng) -> Vec<(String, String)> {
         ("id DESC", "id + 0 DESC"),
         ("d", "d + 0"),
         ("d DESC", "d + 0 DESC"),
+        ("ts DESC", "ts + INTERVAL '0' DESC"),
+        ("ts", "ts + INTERVAL '0'"),
     ] {
         v.push((
             format!("SELECT {cols} FROM t ORDER BY {ord} LIMIT {k}"),
@@ -632,8 +646,9 @@ fn query_pairs(r: &mut Rng) -> Vec<(String, String)> {
 }
 
 const SCHEMA: &str =
-    "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c INTEGER, d NUMERIC, e)";
-const INDEXES: [&str; 7] = [
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c INTEGER, d NUMERIC, e, ts TIMESTAMPTZ)";
+const INDEXES: [&str; 8] = [
+    "CREATE INDEX t_ts ON t (ts DESC)",
     "CREATE INDEX t_d ON t (d)",
     "CREATE INDEX t_ed ON t (e, d DESC)",
     "CREATE INDEX t_a ON t (a)",
@@ -683,13 +698,14 @@ fn index_scan_equals_full_scan_under_random_dml_and_snapshots() {
         for step in 0..400 {
             let stmt = match r.below(20) {
                 0..=7 => format!(
-                    "INSERT INTO t VALUES ({}, {}, {}, {}, {}, {})",
+                    "INSERT INTO t VALUES ({}, {}, {}, {}, {}, {}, {})",
                     1 + r.below(60),
                     rand_a(&mut r),
                     rand_b(&mut r),
                     rand_c(&mut r),
                     rand_num(&mut r),
-                    rand_num(&mut r)
+                    rand_num(&mut r),
+                    rand_ts(&mut r)
                 ),
                 8..=9 => format!(
                     "UPDATE t SET a = {} WHERE id = {}",
@@ -968,5 +984,338 @@ fn index_survives_purge_and_reopen() {
         drop(db);
         db = open(&p);
     }
+    let _ = fs::remove_file(&p);
+}
+
+/// #137: date/time keys order and probe like `Value::sql_cmp` — the headline
+/// `ORDER BY ts DESC LIMIT n` on an indexed timestamptz, text constants read as
+/// the column's type, instants equal across offsets, and a date index.
+#[test]
+fn temporal_indexes_order_and_probe_like_a_scan() {
+    let p = db_path("temporal");
+    let mut db = open(&p);
+    db.exec("CREATE TABLE ev (id INTEGER PRIMARY KEY, at TIMESTAMPTZ, day DATE, dur INTERVAL)")
+        .unwrap();
+    db.exec("CREATE INDEX ev_at ON ev (at)").unwrap();
+    db.exec("CREATE INDEX ev_day ON ev (day DESC)").unwrap();
+    db.exec("CREATE INDEX ev_dur ON ev (dur)").unwrap();
+    for i in 0..40 {
+        db.exec(&format!(
+            "INSERT INTO ev VALUES ({i}, TIMESTAMPTZ '2024-01-01 00:00Z' + INTERVAL '{h} hours', \
+             DATE '2024-01-01' + {d}, INTERVAL '{m} minutes')",
+            h = (i * 7) % 40,
+            d = i % 9,
+            m = (i * 13) % 50
+        ))
+        .unwrap();
+    }
+    let headline = "SELECT id, at FROM ev ORDER BY at DESC LIMIT 5";
+    assert!(
+        plan(&mut db, headline).contains("Index Scan"),
+        "{}",
+        plan(&mut db, headline)
+    );
+    assert_eq!(
+        q(&mut db, headline),
+        q(
+            &mut db,
+            "SELECT id, at FROM ev ORDER BY at + INTERVAL '0' DESC LIMIT 5"
+        )
+    );
+    for (ix, reference) in [
+        (
+            "SELECT id FROM ev WHERE at > '2024-01-02 06:00+07' ORDER BY id",
+            "SELECT id FROM ev WHERE NOT NOT (at > '2024-01-02 06:00+07') ORDER BY id",
+        ),
+        (
+            "SELECT id FROM ev WHERE at = '2024-01-01 14:00+07' ORDER BY id",
+            "SELECT id FROM ev WHERE NOT NOT (at = '2024-01-01 07:00Z') ORDER BY id",
+        ),
+        (
+            "SELECT id FROM ev WHERE day BETWEEN '2024-01-03' AND DATE '2024-01-05' ORDER BY id",
+            "SELECT id FROM ev WHERE NOT NOT (day BETWEEN '2024-01-03' AND '2024-01-05') ORDER BY id",
+        ),
+        (
+            "SELECT id FROM ev WHERE dur = INTERVAL '0.5 hours' ORDER BY id",
+            "SELECT id FROM ev WHERE NOT NOT (dur = '30 minutes') ORDER BY id",
+        ),
+    ] {
+        assert!(plan(&mut db, ix).contains("Index Scan"), "{ix}: {}", plan(&mut db, ix));
+        let got = q(&mut db, ix);
+        assert!(!got.is_empty(), "{ix}");
+        assert_eq!(got, q(&mut db, reference), "{ix}");
+    }
+    // A cross-kind probe (timestamp vs a date column) is left to the scan.
+    let x = "SELECT id FROM ev WHERE day = TIMESTAMP '2024-01-03 00:00' ORDER BY id";
+    assert!(
+        plan(&mut db, x).contains("Seq Scan"),
+        "{}",
+        plan(&mut db, x)
+    );
+    assert_eq!(
+        q(&mut db, x),
+        q(
+            &mut db,
+            "SELECT id FROM ev WHERE day = DATE '2024-01-03' ORDER BY id"
+        )
+    );
+    // Replay rebuilds the index from the temporal rows.
+    drop(db);
+    let mut db = open(&p);
+    assert_eq!(
+        q(&mut db, headline),
+        q(
+            &mut db,
+            "SELECT id, at FROM ev ORDER BY at + INTERVAL '0' DESC LIMIT 5"
+        )
+    );
+    let _ = fs::remove_file(&p);
+}
+
+/// Upserts honour every unique key — column `UNIQUE`, composite `UNIQUE` and a
+/// `CREATE UNIQUE INDEX` — with Postgres / SQLite semantics: a targeted `ON
+/// CONFLICT` arbitrates only its target (another unique clash is 23505), an
+/// untargeted `DO NOTHING` / `OR IGNORE` skips any unique clash, `OR REPLACE`
+/// deletes every conflicting row. Enforcement survives a reopen (replay).
+#[test]
+fn upserts_resolve_every_unique_key() {
+    // (unique DDL, arbiter clause for it, the clashing `a` value)
+    let kinds = [
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT UNIQUE, b INTEGER, note TEXT)",
+            vec!["(a)", "ON CONSTRAINT t_a_key"],
+            "'k'",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b INTEGER, note TEXT, UNIQUE (a, b))",
+            vec!["(b, a)", "ON CONSTRAINT t_a_b_key"],
+            "'k'",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b INTEGER, note TEXT)",
+            vec!["ON CONSTRAINT t_la"],
+            "'K'",
+        ),
+    ];
+    for (ddl, arbiters, clash) in kinds {
+        let p = db_path("upsert");
+        let mut db = open(&p);
+        db.exec(ddl).unwrap();
+        if !ddl.contains("UNIQUE") {
+            db.exec("CREATE UNIQUE INDEX t_la ON t ((lower(a)))")
+                .unwrap();
+        }
+        db.exec("INSERT INTO t VALUES (1, 'k', 1, 'n1'), (2, 'm', 2, 'n2')")
+            .unwrap();
+        let rows = |db: &mut Connection| q(db, "SELECT id, a, note FROM t ORDER BY id");
+        let start = rows(&mut db);
+
+        // Clashes on the unique key that the statement does not arbitrate.
+        for bad in [
+            format!("INSERT INTO t VALUES (3, {clash}, 1, 'x')"),
+            format!("INSERT INTO t VALUES (3, {clash}, 1, 'x') ON CONFLICT (id) DO NOTHING"),
+            format!("INSERT INTO t VALUES (3, {clash}, 1, 'x') ON CONFLICT (id) DO UPDATE SET note = 'u'"),
+            format!("INSERT INTO t VALUES (2, 'z', 2, 'x') ON CONFLICT (id) DO UPDATE SET a = {clash}, b = 1"),
+            "INSERT INTO t VALUES (3, 'q', 9, 'x'), (4, 'q', 9, 'y') ON CONFLICT (id) DO UPDATE SET note = 'u'".to_string(),
+        ] {
+            let e = db.exec(&bad).unwrap_err();
+            assert_eq!(e.status, EngineStatus::ErrConstraint, "{ddl}: {bad}");
+            assert!(e.message.starts_with("UNIQUE constraint failed"), "{ddl}: {bad}");
+            assert_eq!(rows(&mut db), start, "{ddl}: {bad} must not write");
+        }
+        // Untargeted DO NOTHING / OR IGNORE skip any unique clash, keep the rest.
+        db.exec(&format!(
+            "INSERT INTO t VALUES (3, {clash}, 1, 'x'), (5, 'p', 5, 'n5') ON CONFLICT DO NOTHING"
+        ))
+        .unwrap();
+        db.exec(&format!(
+            "INSERT OR IGNORE INTO t VALUES (6, {clash}, 1, 'x')"
+        ))
+        .unwrap();
+        // Arbitrating the unique key itself: skip, or update its holder.
+        for arb in &arbiters {
+            db.exec(&format!(
+                "INSERT INTO t VALUES (7, {clash}, 1, 'x') ON CONFLICT {arb} DO NOTHING"
+            ))
+            .unwrap();
+            db.exec(&format!(
+                "INSERT INTO t VALUES (7, {clash}, 1, 'x') ON CONFLICT {arb} DO UPDATE SET note = 'upd'"
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            rows(&mut db),
+            [["1", "k", "upd"], ["2", "m", "n2"], ["5", "p", "n5"]],
+            "{ddl}"
+        );
+        // A target that names no unique key is rejected.
+        assert_eq!(
+            db.exec("INSERT INTO t VALUES (8, 'w', 8, 'x') ON CONFLICT (note) DO NOTHING")
+                .unwrap_err()
+                .status,
+            EngineStatus::ErrSql
+        );
+        // OR REPLACE deletes every conflicting row (row 2 by id, row 1 by key).
+        db.exec(&format!(
+            "INSERT OR REPLACE INTO t VALUES (2, {clash}, 1, 'r')"
+        ))
+        .unwrap();
+        let after = rows(&mut db);
+        assert_eq!(
+            after.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(),
+            ["2", "5"],
+            "{ddl}"
+        );
+
+        // Replay keeps both the data and the enforcement.
+        drop(db);
+        let mut db = open(&p);
+        assert_eq!(rows(&mut db), after, "{ddl}");
+        let e = db
+            .exec(&format!(
+                "INSERT INTO t VALUES (9, {clash}, 1, 'x') ON CONFLICT (id) DO NOTHING"
+            ))
+            .unwrap_err();
+        assert_eq!(e.status, EngineStatus::ErrConstraint, "{ddl} after reopen");
+        let _ = fs::remove_file(&p);
+    }
+}
+
+/// Two writers race to insert rows with *distinct* primary keys but the same
+/// unique key, through real group commit (the write lane is released before the
+/// durable append, so the other writer's insert can still be pending). For each
+/// unique kind — column `UNIQUE`, composite `UNIQUE`, `CREATE UNIQUE INDEX` —
+/// and for plain and upsert inserts, at most one of each pair may commit; the
+/// loser gets 23505 or a retryable conflict. Also checked after a reopen.
+#[test]
+fn concurrent_writers_never_commit_a_duplicate_unique_key() {
+    use std::sync::Barrier;
+    const KEYS: usize = 150;
+    let kinds = [
+        (
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER UNIQUE, j INTEGER)",
+            "",
+        ),
+        (
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, j INTEGER, UNIQUE (k, j))",
+            "",
+        ),
+        (
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, j INTEGER)",
+            "CREATE UNIQUE INDEX u_kj ON u ((k + j))",
+        ),
+    ];
+    for (ddl, ix) in kinds {
+        for upsert in ["", " ON CONFLICT (id) DO NOTHING"] {
+            let p = db_path("race");
+            {
+                let mut setup = open(&p);
+                setup.exec(ddl).unwrap();
+                if !ix.is_empty() {
+                    setup.exec(ix).unwrap();
+                }
+            }
+            let barrier = Barrier::new(2);
+            std::thread::scope(|s| {
+                for who in 0..2usize {
+                    let (p, barrier) = (&p, &barrier);
+                    s.spawn(move || {
+                        let mut c = open(p);
+                        barrier.wait();
+                        for k in 0..KEYS {
+                            let id = who * 100_000 + k;
+                            let sql = format!("INSERT INTO u VALUES ({id}, {k}, 0){upsert}");
+                            match c.exec(&sql) {
+                                Ok(()) => {}
+                                Err(e)
+                                    if matches!(
+                                        e.status,
+                                        EngineStatus::ErrConstraint | EngineStatus::ErrConflict
+                                    ) => {}
+                                Err(e) => panic!("{ddl}: unexpected {e:?}"),
+                            }
+                        }
+                    });
+                }
+            });
+            for round in ["live", "reopened"] {
+                let mut db = open(&p);
+                let total = q(&mut db, "SELECT count(*) FROM u");
+                let distinct = q(&mut db, "SELECT count(DISTINCT k) FROM u");
+                assert_eq!(
+                    total, distinct,
+                    "{ddl}{upsert} ({round}): duplicate key committed"
+                );
+                assert_eq!(total, [[KEYS.to_string()]], "{ddl}{upsert} ({round})");
+                drop(db);
+            }
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+/// Review follow-ups: clock-reading keys are rejected, a unique key that cannot
+/// be evaluated refuses the write, EXPLAIN mirrors the executor's plan, and
+/// rendered DDL quotes reserved words so it re-parses.
+#[test]
+fn index_edge_cases_from_review() {
+    let p = db_path("edges");
+    let mut db = open(&p);
+    db.exec("CREATE TABLE ev (id INTEGER PRIMARY KEY, \"order\" INTEGER, code TEXT, at TEXT)")
+        .unwrap();
+    for bad in [
+        "CREATE INDEX ev_d ON ev ((date('now')))",
+        "CREATE INDEX ev_d ON ev (id) WHERE at > datetime('NOW', '-1 day')",
+    ] {
+        assert_eq!(
+            db.exec(bad).unwrap_err().status,
+            EngineStatus::ErrSql,
+            "{bad}"
+        );
+    }
+
+    db.exec("CREATE UNIQUE INDEX ev_code ON ev ((code::int))")
+        .unwrap();
+    db.exec("INSERT INTO ev VALUES (1, 1, '7', 'x')").unwrap();
+    let e = db
+        .exec("INSERT INTO ev VALUES (2, 2, 'abc', 'x')")
+        .unwrap_err();
+    assert_eq!(e.status, EngineStatus::ErrSql);
+    assert!(e.message.contains("ev_code"));
+    assert_eq!(
+        db.exec("INSERT INTO ev VALUES (3, 3, '07', 'x')")
+            .unwrap_err()
+            .status,
+        EngineStatus::ErrConstraint
+    );
+
+    // Aggregates and relational shapes do not use index order / index scans.
+    db.exec("CREATE INDEX ev_order ON ev (\"order\")").unwrap();
+    assert_eq!(
+        plan(
+            &mut db,
+            "SELECT count(*) FROM ev ORDER BY \"order\" LIMIT 1"
+        ),
+        "Seq Scan on ev"
+    );
+    assert!(!plan(
+        &mut db,
+        "SELECT id FROM ev WHERE id = 1 AND id IN (SELECT id FROM ev)"
+    )
+    .contains("Index Scan"));
+    assert!(
+        plan(&mut db, "SELECT id FROM ev ORDER BY \"order\" DESC LIMIT 1").contains("ev_order")
+    );
+
+    // A reserved-word column renders quoted and the definition re-parses.
+    let def = db
+        .indexes()
+        .into_iter()
+        .find(|i| i.name == "ev_order")
+        .unwrap()
+        .definition;
+    assert_eq!(def, "CREATE INDEX ev_order ON ev USING btree (\"order\")");
+    db.exec("DROP INDEX ev_order").unwrap();
+    db.exec(&def).unwrap();
     let _ = fs::remove_file(&p);
 }

@@ -282,9 +282,17 @@ fn handle_http(
     db_url: &str,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    // The request line is all we route on; one read is plenty for `GET /path`.
+    // The request line is all we route on. A client may send it in several
+    // TCP segments (`GET `, then the path), so read until its line end (or
+    // EOF / a full buffer) rather than trusting one read.
     let mut buf = [0u8; 1024];
-    let n = stream.read(&mut buf)?;
+    let mut n = 0;
+    while n < buf.len() && !buf[..n].contains(&b'\n') {
+        match stream.read(&mut buf[n..])? {
+            0 => break,
+            k => n += k,
+        }
+    }
     let head = String::from_utf8_lossy(&buf[..n]);
     let path = head.split_whitespace().nth(1).unwrap_or("/");
 

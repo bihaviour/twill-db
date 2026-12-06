@@ -77,9 +77,11 @@ dependencies = [
 name = "twill-bench"
 version = "0.5.1"
 dependencies = [
+ "async-trait",
  "twill-controller",
  "twill-engine",
  "twill-server",
+ "twill-storage",
 ]
 
 [[package]]
@@ -120,6 +122,7 @@ dependencies = [
  "twill-bench",
  "twill-engine",
  "twill-server",
+ "twill-storage",
 ]
 
 [[package]]

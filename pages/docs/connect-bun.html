@@ -33,8 +33,9 @@
 <p>At load time the wrapper resolves the native library in this order:</p>
 <ul class="reqs">
 <li><span class="req-tag may">MAY</span> <code>TWILLDB_ENGINE_PATH</code> — an absolute library path, if set, overrides everything (handy for a custom build or a CI path).</li>
-<li><span class="req-tag should">SHOULD</span> the installed per-platform package for your host (the npm path above).</li>
-<li><span class="req-tag may">MAY</span> a locally built <code>libengine</code> under <code>target/release</code> then <code>target/debug</code> (the source-checkout path below).</li>
+<li><span class="req-tag may">MAY</span> in a twill-db <strong>source checkout</strong> (the wrapper sits in the repo, next to its <code>Cargo.toml</code>): the locally built <code>libengine</code> under <code>target/release</code>, then <code>target/debug</code>. This comes <em>before</em> the npm package so that, after <code>bun install</code> pulls a published engine into <code>node_modules</code>, tests still run the engine you just built — not a stale release.</li>
+<li><span class="req-tag should">SHOULD</span> the installed per-platform package for your host (the npm path above — the normal application path; an installed wrapper is never inside a checkout).</li>
+<li><span class="req-tag may">MAY</span> a <code>target/</code> build or library file under the working directory.</li>
 </ul>
 <pre data-lang="bash"><code>TWILLDB_ENGINE_PATH=/abs/path/libengine.so bun test</code></pre>
 <h3>From a source checkout</h3>
@@ -93,6 +94,7 @@ const some = db.query(
 <tr><td><code>bigint</code></td><td>integer</td><td>For values beyond the safe integer range.</td></tr>
 <tr><td><code>boolean</code></td><td>integer (<code>0</code>/<code>1</code>)</td><td><code>true</code> → <code>1</code>, <code>false</code> → <code>0</code>.</td></tr>
 <tr><td><code>string</code></td><td>string</td><td>Bound verbatim. Bind exact decimals for a <code>NUMERIC(p,s)</code> column as strings (<code>"19.99"</code>) — they are parsed exactly; results come back as exact strings, never floats.</td></tr>
+<tr><td><code>Date</code></td><td>string (ISO-8601)</td><td>Bound as <code>toISOString()</code> text; a <code>DATE</code>/<code>TIMESTAMP[TZ]</code> column parses it. Date/time results come back as PostgreSQL text (<code>2024-01-31 03:00:00+00</code>) — pass it to <code>new Date(…)</code>.</td></tr>
 <tr><td><code>Uint8Array</code></td><td>blob</td><td>Carried base64-encoded across the ABI.</td></tr>
 <tr><td><code>number[]</code></td><td>vector</td><td>A numeric vector (joined as a comma list).</td></tr>
 <tr><td><code>null</code></td><td>null</td><td>Binds SQL <code>NULL</code>.</td></tr>

@@ -33,11 +33,16 @@ mod exec;
 mod fk;
 mod group_commit;
 mod json;
+mod lease;
 mod lex;
+mod params_infer;
 mod readonly;
+mod reflect;
 mod session;
 mod sql;
 mod store;
+mod temporal;
+mod tz;
 mod value;
 mod vector;
 mod wal;
@@ -55,6 +60,9 @@ pub use decimal::Decimal;
 pub use erasure::{ExpiredBranches, PurgeHorizon, PurgeOptions, PurgeReport};
 pub use error::{EngineError, EngineStatus, Result};
 pub use exec::ResultSet;
+pub use lease::{LeaseMode, LeaseOptions, WriterState};
+pub use reflect::{CatalogConstraints, CatalogVectorIndex, CatalogView};
+pub use temporal::{Interval, Temporal, TemporalKind};
 pub use value::{ColumnType, Value};
 pub use vector::{IndexParams, Metric};
 
@@ -74,6 +82,14 @@ pub use twill_storage::{BranchId, BranchRef};
 
 /// ABI version embedded in `engine.h`; bindings verify it at load time.
 ///
+/// v4 (#141, writer-lease handoff): adds the retryable `ENGINE_ERR_FENCED`
+/// status (8) — returned instead of `ENGINE_ERR_CONFLICT` when a newer writer
+/// fenced this one, when it is draining, or (from `engine_open_status`) when
+/// an open could not get the lease — and the exports `engine_drain`,
+/// `engine_renew_lease`, `engine_writer_state`, `engine_open_status`,
+/// `engine_open_error`. Opens now honour the `lease=` / `lease_wait_ms` /
+/// `lease_ttl_ms` URL parameters (default: wait for a live holder, bounded).
+///
 /// v3 (Phase 5): adds the in-core vector capability — the `vector(N)` type, the
 /// HNSW access method (`CREATE INDEX … USING hnsw`), the distance operators
 /// (`<->` / `<=>` / `<#>`), and the `'v…'` bind-parameter encoding for vectors.
@@ -82,4 +98,4 @@ pub use twill_storage::{BranchId, BranchRef};
 ///
 /// v2 (Phase 4): `engine_branch` went from a reserved stub to a working
 /// copy-on-write branch — same signature, returning a live branch handle.
-pub const ENGINE_ABI_VERSION: u32 = 3;
+pub const ENGINE_ABI_VERSION: u32 = 4;

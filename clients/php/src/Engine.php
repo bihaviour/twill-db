@@ -18,7 +18,7 @@ use FFI;
 final class Engine
 {
     /** The ABI version this binding was written against (mirrors engine.h). */
-    public const ABI_VERSION = 3;
+    public const ABI_VERSION = 4;
 
     /**
      * Declarations for FFI::cdef — a hand-maintained subset of engine.h. Opaque
@@ -60,6 +60,11 @@ final class Engine
         long long    engine_changes(EngineHandle* h);
         long long    engine_last_lsn(EngineHandle* h);
         int          engine_abi_version(void);
+        int          engine_open_status(void);
+        const char*  engine_open_error(void);
+        int          engine_drain(EngineHandle* h);
+        int          engine_renew_lease(EngineHandle* h);
+        int          engine_writer_state(EngineHandle* h);
 
         void         engine_result_free(EngineResult* r);
         C;

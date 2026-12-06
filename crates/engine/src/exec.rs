@@ -37,6 +37,8 @@ thread_local! {
 /// (Phase 7 RLS). Called by [`crate::conn::Connection::run`] before execution.
 pub fn install_session(s: &SessionContext) {
     SESSION.with(|c| *c.borrow_mut() = s.clone());
+    // The session `TimeZone` + statement clock for the date/time types (#137).
+    crate::temporal::install(s.zone());
 }
 
 /// Read the installed principal.
@@ -446,6 +448,7 @@ fn eval_unary(op: &UnOp, e: &Expr, ctx: &EvalCtx) -> Result<Value> {
             Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
             Value::Real(r) => Ok(Value::Real(-r)),
             Value::Numeric(d) => Ok(Value::Numeric(d.neg())),
+            Value::Temporal(t) => crate::temporal::negate(t),
             other => Err(EngineError::sql(format!(
                 "cannot negate {}",
                 other.type_name()
@@ -514,6 +517,12 @@ fn cast_value(v: Value, target: CastTarget) -> Result<Value> {
             Value::Int(i) => Ok(Value::Int(i)),
             Value::Real(r) => Ok(Value::Int(r.round() as i64)),
             // numeric → int rounds half away from zero, as in Postgres.
+            Value::Numeric(d) if d.is_nan() => {
+                Err(EngineError::sql("cannot convert NaN to bigint"))
+            }
+            Value::Numeric(d) if d.is_infinite() => {
+                Err(EngineError::sql("cannot convert infinity to bigint"))
+            }
             Value::Numeric(d) => d
                 .to_i64()
                 .map(Value::Int)
@@ -539,6 +548,13 @@ fn cast_value(v: Value, target: CastTarget) -> Result<Value> {
             None => Ok(Value::Null),
         },
         CastTarget::Numeric(typmod) => to_numeric(v, typmod),
+        CastTarget::Bytea => Ok(match v {
+            Value::Text(s) => crate::value::decode_bytea_hex(&s)
+                .map(Value::Blob)
+                .unwrap_or(Value::Text(s)),
+            other => other,
+        }),
+        CastTarget::Temporal(kind) => crate::temporal::coerce(kind, v),
         CastTarget::Passthrough => Ok(v),
     }
 }
@@ -562,7 +578,7 @@ fn cast_err(v: &Value, ty: &str) -> EngineError {
     EngineError::sql(format!("cannot cast {} to {ty}", v.type_name()))
 }
 
-fn eval_binary(op: BinOp, l: Value, r: Value) -> Result<Value> {
+pub(crate) fn eval_binary(op: BinOp, l: Value, r: Value) -> Result<Value> {
     use BinOp::*;
     match op {
         Eq | Ne | Lt | Le | Gt | Ge => {
@@ -724,6 +740,10 @@ fn three_valued_or(a: Option<bool>, b: Option<bool>) -> Value {
 fn arith(op: BinOp, l: Value, r: Value) -> Result<Value> {
     if l.is_null() || r.is_null() {
         return Ok(Value::Null);
+    }
+    // Date/time arithmetic (#137): timestamp ± interval, date ± days, …
+    if let Some(res) = crate::temporal::arith(op, &l, &r) {
+        return res;
     }
     // A NUMERIC operand (with an int/numeric/text partner) stays exact (#135).
     let aop = match op {
@@ -1080,6 +1100,32 @@ fn index_select<'t>(
     project(sel, schema, &matched, params).map(Some)
 }
 
+/// What `EXPLAIN` needs to name a single-table SELECT's access path, computed
+/// exactly as [`single_table_select`] plans it: `(table, filter, ORDER BY keys,
+/// has LIMIT)`; `None` when the query takes the relational path (no index use).
+pub(crate) fn select_access_inputs<'s>(
+    store: &Store,
+    sel: &'s SelectStmt,
+) -> Option<(&'s str, Option<&'s Expr>, Vec<OrderKey>, bool)> {
+    let Some(FromClause::Table { name, .. }) = &sel.from else {
+        return None;
+    };
+    if needs_relational(sel) || store.table(name).is_none() {
+        return None;
+    }
+    let order = if is_aggregated(sel) {
+        Vec::new()
+    } else {
+        resolved_order_keys(sel)
+    };
+    Some((
+        name.as_str(),
+        sel.filter.as_ref(),
+        order,
+        sel.limit.is_some(),
+    ))
+}
+
 /// The rows a single-table UPDATE/DELETE examines: the B-tree candidates for its
 /// `WHERE` when an index applies (#134), else every version. Vid order either
 /// way, so the statement visits matching rows in the same order.
@@ -1144,6 +1190,7 @@ fn lit_type(v: &Value) -> ColumnType {
         Value::Blob(_) => ColumnType::Blob,
         Value::Vector(x) => ColumnType::Vector(x.len() as u32),
         Value::Numeric(_) => ColumnType::Numeric(None),
+        Value::Temporal(t) => ColumnType::Temporal(t.kind()),
         _ => ColumnType::Text,
     }
 }
@@ -1574,6 +1621,9 @@ fn numeric_func_type(name: &str, first: Option<ColumnType>) -> Option<ColumnType
 
 /// Best-effort result type of a scalar function (for column-OID reporting).
 fn func_type(name: &str) -> ColumnType {
+    if let Some(k) = crate::temporal::func_kind(&name.to_ascii_lowercase()) {
+        return ColumnType::Temporal(k);
+    }
     match name.to_ascii_lowercase().as_str() {
         "length" | "char_length" | "character_length" | "abs" | "instr" | "strpos" | "sign"
         | "extract" | "unixepoch" => ColumnType::Integer,
@@ -1589,33 +1639,37 @@ fn cast_column_type(t: CastTarget) -> ColumnType {
         CastTarget::Int | CastTarget::Bool => ColumnType::Integer,
         CastTarget::Real => ColumnType::Real,
         CastTarget::Numeric(typmod) => ColumnType::Numeric(typmod),
+        CastTarget::Bytea => ColumnType::Blob,
+        CastTarget::Temporal(kind) => ColumnType::Temporal(kind),
         CastTarget::Text | CastTarget::Passthrough => ColumnType::Text,
     }
 }
 
 /// Best-effort static type of an aggregate result.
 fn agg_type(func: AggFunc, arg: &AggArg, schema: &TableSchema) -> ColumnType {
+    let arg_type = match arg {
+        AggArg::Expr(e) => Some(expr_type(e, Some(schema))),
+        AggArg::Star => None,
+    };
     match func {
         AggFunc::Count => ColumnType::Integer,
-        AggFunc::Avg | AggFunc::Sum if agg_is_numeric(arg, schema) => ColumnType::Numeric(None),
-        AggFunc::Avg => ColumnType::Real,
+        AggFunc::Sum | AggFunc::Avg => sum_avg_type(arg_type),
         AggFunc::JsonAgg | AggFunc::GroupConcat => ColumnType::Text,
-        AggFunc::Sum => match arg {
-            AggArg::Expr(e) if matches!(expr_type(e, Some(schema)), ColumnType::Real) => {
-                ColumnType::Real
-            }
-            _ => ColumnType::Integer,
-        },
-        AggFunc::Min | AggFunc::Max => match arg {
-            AggArg::Expr(e) => expr_type(e, Some(schema)),
-            AggArg::Star => ColumnType::Text,
-        },
+        AggFunc::Min | AggFunc::Max => arg_type.unwrap_or(ColumnType::Text),
     }
 }
 
-/// Whether an aggregate's argument is statically NUMERIC (sum/avg stay exact).
-fn agg_is_numeric(arg: &AggArg, schema: &TableSchema) -> bool {
-    matches!(arg, AggArg::Expr(e) if matches!(expr_type(e, Some(schema)), ColumnType::Numeric(_)))
+/// The static type of `sum`/`avg` (#156): Postgres returns `numeric` for both
+/// over integers (`sum(bigint)` cannot overflow, `avg(integer)` is exact) and
+/// over numeric, and `double precision` over floats. An argument of unknown
+/// static type is assumed integral — the common case (`sum(CASE …)`,
+/// `sum(coalesce(x, 0))`); pgwire converts a REAL that turns up at runtime to
+/// the advertised `numeric` exactly (#158).
+pub(crate) fn sum_avg_type(arg: Option<ColumnType>) -> ColumnType {
+    match arg {
+        Some(ColumnType::Real) => ColumnType::Real,
+        _ => ColumnType::Numeric(None),
+    }
 }
 
 fn constant_select(sel: &SelectStmt, params: &[Value]) -> Result<ResultSet> {
@@ -1901,18 +1955,11 @@ fn compute_aggregate(
                 }
             })
             .unwrap_or(Value::Null),
+        AggFunc::Sum | AggFunc::Avg if vals.is_empty() => Value::Null,
         AggFunc::Sum | AggFunc::Avg if exact_numeric_fold(&vals) => {
             return numeric_sum_avg(func, &vals);
         }
-        AggFunc::Sum => {
-            if vals.is_empty() {
-                Value::Null
-            } else if vals.iter().all(|v| matches!(v, Value::Int(_))) {
-                Value::Int(vals.iter().map(li).sum())
-            } else {
-                Value::Real(vals.iter().map(|v| num(v).unwrap_or(0.0)).sum())
-            }
-        }
+        AggFunc::Sum => Value::Real(vals.iter().map(|v| num(v).unwrap_or(0.0)).sum()),
         AggFunc::Avg => {
             if vals.is_empty() {
                 Value::Null
@@ -1924,13 +1971,13 @@ fn compute_aggregate(
     })
 }
 
-/// `sum`/`avg` fold exactly when the group holds a NUMERIC and nothing REAL
-/// or non-numeric (Postgres: sum/avg over numeric are numeric).
+/// `sum`/`avg` fold exactly when every value is an integer or NUMERIC — the
+/// group holds nothing REAL or non-numeric. Postgres: sum/avg over integers
+/// and numeric are `numeric` (#156), so `sum` never overflows `bigint` and
+/// `avg(1, 2)` is `1.5000000000000000`.
 fn exact_numeric_fold(vals: &[Value]) -> bool {
-    vals.iter().any(|v| matches!(v, Value::Numeric(_)))
-        && vals
-            .iter()
-            .all(|v| matches!(v, Value::Numeric(_) | Value::Int(_)))
+    vals.iter()
+        .all(|v| matches!(v, Value::Numeric(_) | Value::Int(_)))
 }
 
 /// Exact `sum` (scale = the widest input scale) and `avg` (`sum / count` under
@@ -1994,6 +2041,11 @@ pub(crate) fn column_name(expr: &Expr, alias: &Option<String>, idx: usize) -> St
 fn call_func(name: &str, args: Vec<Value>) -> Result<Value> {
     let lname = name.to_ascii_lowercase();
     if let Some(res) = numeric_func(&lname, &args) {
+        return res;
+    }
+    // Native date/time functions (#137); text/epoch arguments fall through to
+    // the stage-6C library below.
+    if let Some(res) = crate::temporal::call(&lname, &args) {
         return res;
     }
     match lname.as_str() {
@@ -2181,6 +2233,7 @@ fn numeric_func(name: &str, args: &[Value]) -> Option<Result<Value>> {
         "ceil" | "ceiling" => n(x.ceil()),
         "floor" => n(x.floor()),
         "abs" => n(x.abs()),
+        "sign" if x.is_nan() => n(Decimal::nan()),
         "sign" => n(Decimal::from_i64(x.signum())),
         "mod" => match args.get(1) {
             Some(Value::Null) | None => Some(Ok(Value::Null)),
@@ -2348,6 +2401,8 @@ pub(crate) fn eval_const_expr(e: &Expr, params: &[Value]) -> Result<Value> {
     eval(e, &EvalCtx::root(params))
 }
 
+mod upsert;
+
 /// A composite key string for a tuple of columns (NULL-distinct uniqueness
 /// keying), reusing the per-value [`value_key`] encoding.
 fn composite_key(vals: &[Value], cols: &[usize]) -> String {
@@ -2385,13 +2440,20 @@ fn check_secondary_uniques(
                 continue;
             }
             let key = composite_key(row, &set);
-            let clash = !batch.insert(key.clone())
-                || key_rows(store, table, &set, row).into_iter().any(|v| {
-                    !exclude.contains(&v.vid)
-                        && v.visible_to_writer(store.committed_lsn, owner)
-                        && composite_key(&v.values, &set) == key
-                });
-            if clash {
+            let mut live = false;
+            for v in key_rows(store, table, &set, row) {
+                if exclude.contains(&v.vid) || composite_key(&v.values, &set) != key {
+                    continue;
+                }
+                if v.visible_to_writer(store.committed_lsn, owner) {
+                    live = true;
+                } else if v.create_lsn == PENDING && v.owner != owner && v.delete_lsn == 0 {
+                    // A concurrent in-flight writer is inserting this key (its
+                    // group-commit append may not be durable yet): retryable.
+                    return Err(crate::btree::unique_race(table, "UNIQUE"));
+                }
+            }
+            if live || !batch.insert(key) {
                 let names: Vec<&str> = set
                     .iter()
                     .map(|&i| schema.columns[i].name.as_str())
@@ -2459,6 +2521,7 @@ fn pk_probe(
 /// A timestamp value (Int epoch, or ISO-8601 / `'now'` text) as epoch seconds.
 fn value_to_epoch(v: Option<&Value>) -> Option<i64> {
     match v {
+        Some(Value::Temporal(t)) => t.unix_secs(),
         Some(Value::Int(i)) => Some(*i),
         Some(Value::Real(r)) => Some(*r as i64),
         Some(Value::Text(s)) => {
@@ -2716,6 +2779,8 @@ fn value_to_json(v: &Value) -> String {
         }
         // An exact decimal is already valid JSON number text.
         Value::Numeric(d) => d.to_string(),
+        // Date/time as Postgres' JSON form (ISO-8601 `T`, `+HH:MM`).
+        Value::Temporal(t) => json_quote(&t.json_text()),
     }
 }
 
@@ -3090,7 +3155,23 @@ fn apply_insert(
     let pk_cols = schema.primary_key_indices();
     let actx = ApplyCtx { schema, table, wc };
 
-    if pk_cols.is_empty() {
+    if !matches!(on_conflict, OnConflict::Error) {
+        // Upserts (#134): each row is resolved against every unique key.
+        for vals in staged {
+            let Some(produced) = upsert::upsert_row(store, &actx, vals, on_conflict, &mut wal)?
+            else {
+                continue; // skipped (DO NOTHING / OR IGNORE / DO UPDATE … WHERE)
+            };
+            let vid = store
+                .table(table)
+                .and_then(|t| t.rows.last())
+                .map_or(0, |r| r.vid);
+            if maintain {
+                new_index_rows.push((vid, produced.clone()));
+            }
+            affected.push(produced);
+        }
+    } else if pk_cols.is_empty() {
         // No primary key → no conflict is possible; straight inserts.
         for vals in staged {
             let vid = append_version(store, table, &vals, wc.owner, &mut wal);
@@ -3110,8 +3191,7 @@ fn apply_insert(
                     format!("write conflict: {table}.{pk_name} is being inserted by a concurrent transaction"),
                 ));
             }
-            let Some(produced) =
-                apply_insert_row(store, &actx, vals, clash, on_conflict, &pk_name, &mut wal)?
+            let Some(produced) = apply_insert_row(store, &actx, vals, clash, &pk_name, &mut wal)?
             else {
                 continue; // DO NOTHING skipped this row
             };
@@ -3144,37 +3224,25 @@ fn apply_insert(
     })
 }
 
-/// Apply one staged row given its primary-key clash (if any) and the conflict
-/// action, appending the inserted/updated version. Returns the produced row, or
-/// `None` when the row was skipped (`DO NOTHING`).
+/// Apply one staged row of a plain `INSERT` given its primary-key clash (if
+/// any): a clash is a `UNIQUE` violation, otherwise the row is appended.
+/// Upserts resolve their conflicts in [`upsert::upsert_row`] instead (#134).
 fn apply_insert_row(
     store: &mut Store,
     actx: &ApplyCtx,
     vals: Vec<Value>,
     clash: Option<u64>,
-    on_conflict: &OnConflict,
     pk_name: &str,
     wal: &mut Vec<WalOp>,
 ) -> Result<Option<Vec<Value>>> {
     let table = actx.table;
-    let Some(old_vid) = clash else {
-        append_version(store, table, &vals, actx.wc.owner, wal);
-        return Ok(Some(vals));
-    };
-    match on_conflict {
-        OnConflict::Error => Err(EngineError::constraint(format!(
+    if clash.is_some() {
+        return Err(EngineError::constraint(format!(
             "UNIQUE constraint failed: {table}.{pk_name}"
-        ))),
-        OnConflict::Nothing => Ok(None),
-        OnConflict::Replace => {
-            supersede(store, table, old_vid, actx.wc.owner, wal);
-            append_version(store, table, &vals, actx.wc.owner, wal);
-            Ok(Some(vals))
-        }
-        OnConflict::Update { sets, filter } => {
-            upsert_update(store, actx, old_vid, &vals, sets, filter, wal)
-        }
+        )));
     }
+    append_version(store, table, &vals, actx.wc.owner, wal);
+    Ok(Some(vals))
 }
 
 /// The `ON CONFLICT DO UPDATE` branch: compute the new row from the existing one
@@ -3216,6 +3284,11 @@ fn upsert_update(
     }
     check_not_null(schema, &nv, table)?;
     check_vector_dims(schema, &nv, table)?;
+    // The rewritten row must not take another row's unique key (#134).
+    let others = upsert::unique_holders(store, actx, &nv, &HashSet::from([old_vid]))?;
+    if let Some(h) = others.first() {
+        return Err(h.violation());
+    }
     supersede(store, table, old_vid, actx.wc.owner, wal);
     append_version(store, table, &nv, actx.wc.owner, wal);
     Ok(Some(nv))
@@ -3682,6 +3755,7 @@ fn value_key(v: &Value) -> String {
         Value::Vector(_) => format!("v{}", crate::value::format_vector(v.as_vector().unwrap())),
         // Normalized so `1.5` and `1.50` group / dedupe together.
         Value::Numeric(d) => format!("n{}", d.normalized()),
+        Value::Temporal(t) => t.key(),
     }
 }
 
@@ -4620,22 +4694,18 @@ mod relational {
                 numeric_func_type(name, Some(expr_type_rel(&args[0], cols)))
                     .unwrap_or_else(|| expr_type(expr, None))
             }
-            Expr::Aggregate {
-                func: AggFunc::Sum | AggFunc::Avg,
-                arg: AggArg::Expr(e),
-                ..
-            } if matches!(expr_type_rel(e, cols), ColumnType::Numeric(_)) => {
-                ColumnType::Numeric(None)
+            Expr::Aggregate { func, arg, .. } => {
+                let arg_type = match arg {
+                    AggArg::Expr(e) => Some(expr_type_rel(e, cols)),
+                    AggArg::Star => None,
+                };
+                match func {
+                    AggFunc::Count => ColumnType::Integer,
+                    AggFunc::Sum | AggFunc::Avg => sum_avg_type(arg_type),
+                    AggFunc::JsonAgg | AggFunc::GroupConcat => ColumnType::Text,
+                    AggFunc::Min | AggFunc::Max => arg_type.unwrap_or(ColumnType::Integer),
+                }
             }
-            Expr::Aggregate { func, arg, .. } => match func {
-                AggFunc::Count => ColumnType::Integer,
-                AggFunc::Avg => ColumnType::Real,
-                AggFunc::JsonAgg | AggFunc::GroupConcat => ColumnType::Text,
-                AggFunc::Sum | AggFunc::Min | AggFunc::Max => match arg {
-                    AggArg::Expr(e) => expr_type_rel(e, cols),
-                    AggArg::Star => ColumnType::Integer,
-                },
-            },
             other => expr_type(other, None),
         }
     }
@@ -5479,5 +5549,102 @@ mod relational {
             Some(e) => Ok(Some(Box::new(f(e)?))),
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod unique_race_tests {
+    //! #134: UNIQUE checks against another in-flight writer's pending insert.
+    //! Such a version only exists inside a group-commit window (the lane is
+    //! released before the durable append), so it is staged here directly.
+    use super::*;
+    use crate::error::EngineStatus;
+    use crate::sql::Stmt;
+
+    const ME: u64 = 9;
+    const OTHER: u64 = 7;
+
+    fn store_with(ddl: &[&str]) -> Store {
+        let mut ov = crate::ddl::DdlOverlay::new(&Store::default());
+        for d in ddl {
+            let (stmt, _) = crate::sql::parse(d).unwrap();
+            crate::ddl::execute(&mut ov, &stmt, 0).unwrap();
+        }
+        let mut s = ov.store;
+        s.committed_lsn = 1;
+        s
+    }
+
+    fn insert(s: &mut Store, sql: &str, owner: u64) -> Result<Mutation> {
+        let Ok((
+            Stmt::Insert {
+                table,
+                columns,
+                source,
+                on_conflict,
+                returning,
+            },
+            _,
+        )) = crate::sql::parse(sql)
+        else {
+            panic!("not an INSERT: {sql}");
+        };
+        let wc = WriteCtx {
+            snapshot: s.committed_lsn,
+            owner,
+            params: &[],
+        };
+        run_insert(
+            s,
+            &table,
+            &columns,
+            &source,
+            &on_conflict,
+            returning.as_deref(),
+            &wc,
+        )
+    }
+
+    /// A key another writer is inserting is a retryable conflict (not a silent
+    /// duplicate); once it commits it is a violation, once it rolls back it is free.
+    fn race(ddl: &[&str], first: &str, second: &str) {
+        let mut s = store_with(ddl);
+        assert!(insert(&mut s, first, OTHER).is_ok()); // stays PENDING, owned by OTHER
+        let e = insert(&mut s, second, ME)
+            .err()
+            .expect("pending clash must fail");
+        assert_eq!(e.status, EngineStatus::ErrConflict, "{second}");
+
+        let mut committed = s.clone();
+        committed.finalize_owner(OTHER, 2);
+        committed.committed_lsn = 2;
+        let e = insert(&mut committed, second, ME)
+            .err()
+            .expect("committed clash must fail");
+        assert_eq!(e.status, EngineStatus::ErrConstraint, "{second}");
+
+        s.rollback_owner(OTHER);
+        assert!(insert(&mut s, second, ME).is_ok());
+    }
+
+    #[test]
+    fn constraint_unique_sees_concurrent_pending_insert() {
+        race(
+            &["CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT UNIQUE)"],
+            "INSERT INTO u VALUES (1, 'a@x')",
+            "INSERT INTO u VALUES (2, 'a@x')",
+        );
+    }
+
+    #[test]
+    fn unique_index_sees_concurrent_pending_insert() {
+        race(
+            &[
+                "CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT)",
+                "CREATE UNIQUE INDEX u_lemail ON u ((lower(email)))",
+            ],
+            "INSERT INTO u VALUES (1, 'A@x')",
+            "INSERT INTO u VALUES (2, 'a@X')",
+        );
     }
 }

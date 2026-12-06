@@ -27,3 +27,6 @@ custom-profile = []
 engine = { package = "twill-engine", path = "../engine" }
 twill-server = { path = "../server" }
 controller = { package = "twill-controller", path = "../controller" }
+# The object-client seam for the `coldstart` latency model (#141).
+twill-storage = { path = "../storage" }
+async-trait.workspace = true

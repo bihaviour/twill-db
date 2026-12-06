@@ -9,9 +9,12 @@
 //!
 //! Each key maps to a file under the root; one ETag is the content's CRC32 + a
 //! length tag, recomputed on read so `put_if_match` can compare without a
-//! sidecar. A single mutex serializes conditional ops, making each CAS atomic
-//! (this backend is single-writer-per-DB by design — the lock is belt-and-
-//! suspenders, not the concurrency model).
+//! sidecar. A mutex plus an OS-level exclusive lock on `<root>/.cas-lock`
+//! serialize every mutating op, making each CAS atomic not only within a
+//! process but across processes sharing the root (#141: an old and a new
+//! instance overlapping during a rollout must not both win a log slot or the
+//! lease). The OS lock is advisory `flock`; it holds on a local or shared POSIX
+//! filesystem, not across machines on a FUSE-mounted bucket.
 
 use super::codec::crc32;
 use super::store::{ETag, GetResult, ObjectError, ObjectStore};
@@ -29,7 +32,12 @@ pub struct FsObjectStore {
     cas_lock: Mutex<()>,
     /// Disambiguates concurrent temp-file names within a process.
     tmp_seq: AtomicU64,
+    /// `<root>/.cas-lock`: the cross-process half of the CAS lock (#141).
+    os_lock: File,
 }
+
+/// The cross-process CAS lock file under the root (never listed as an object).
+const CAS_LOCK: &str = ".cas-lock";
 
 impl FsObjectStore {
     /// Open (creating if absent) a store rooted at `root`.
@@ -37,11 +45,31 @@ impl FsObjectStore {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root)
             .map_err(|e| ObjectError::Transient(format!("create root {root:?}: {e}")))?;
+        let lock_path = root.join(CAS_LOCK);
+        let os_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| ObjectError::Transient(format!("open {lock_path:?}: {e}")))?;
         Ok(FsObjectStore {
             root,
             cas_lock: Mutex::new(()),
             tmp_seq: AtomicU64::new(0),
+            os_lock,
         })
+    }
+
+    /// Run a mutating op exclusively: in-process mutex + cross-process lock.
+    fn exclusive<T>(&self, op: impl FnOnce() -> Result<T, ObjectError>) -> Result<T, ObjectError> {
+        let _guard = self.cas_lock.lock().unwrap();
+        self.os_lock
+            .lock()
+            .map_err(|e| ObjectError::Transient(format!("cas lock: {e}")))?;
+        let r = op();
+        let _ = self.os_lock.unlock();
+        r
     }
 
     /// Resolve a key to a path under the root, rejecting traversal attempts.
@@ -120,12 +148,13 @@ impl ObjectStore for FsObjectStore {
 
     async fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<ETag, ObjectError> {
         let path = self.path_for(key)?;
-        let _guard = self.cas_lock.lock().unwrap();
-        if path.exists() {
-            return Err(ObjectError::Precondition(key.to_string()));
-        }
-        self.write_atomic(&path, bytes)?;
-        Ok(etag_of(bytes))
+        self.exclusive(|| {
+            if path.exists() {
+                return Err(ObjectError::Precondition(key.to_string()));
+            }
+            self.write_atomic(&path, bytes)?;
+            Ok(etag_of(bytes))
+        })
     }
 
     async fn put_if_match(
@@ -135,27 +164,26 @@ impl ObjectStore for FsObjectStore {
         etag: &ETag,
     ) -> Result<ETag, ObjectError> {
         let path = self.path_for(key)?;
-        let _guard = self.cas_lock.lock().unwrap();
-        match self.read_raw(&path)? {
+        self.exclusive(|| match self.read_raw(&path)? {
             Some(cur) if &etag_of(&cur) == etag => {
                 self.write_atomic(&path, bytes)?;
                 Ok(etag_of(bytes))
             }
             _ => Err(ObjectError::Precondition(key.to_string())),
-        }
+        })
     }
 
     async fn put(&self, key: &str, bytes: &[u8]) -> Result<ETag, ObjectError> {
         let path = self.path_for(key)?;
-        let _guard = self.cas_lock.lock().unwrap();
-        self.write_atomic(&path, bytes)?;
-        Ok(etag_of(bytes))
+        self.exclusive(|| {
+            self.write_atomic(&path, bytes)?;
+            Ok(etag_of(bytes))
+        })
     }
 
     async fn delete(&self, key: &str) -> Result<(), ObjectError> {
         let path = self.path_for(key)?;
-        let _guard = self.cas_lock.lock().unwrap();
-        match fs::remove_file(&path) {
+        self.exclusive(|| match fs::remove_file(&path) {
             Ok(()) => {
                 if let Some(parent) = path.parent() {
                     sync_dir(parent);
@@ -164,7 +192,7 @@ impl ObjectStore for FsObjectStore {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(ObjectError::Transient(format!("delete {path:?}: {e}"))),
-        }
+        })
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>, ObjectError> {
@@ -188,7 +216,8 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), ObjectErro
         let entry = entry.map_err(|e| ObjectError::Transient(e.to_string()))?;
         let path = entry.path();
         let name = entry.file_name();
-        if name.to_string_lossy().starts_with(".tmp-") {
+        let name = name.to_string_lossy();
+        if name.starts_with(".tmp-") || name == CAS_LOCK {
             continue;
         }
         if path.is_dir() {
