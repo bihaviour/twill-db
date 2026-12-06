@@ -200,11 +200,11 @@ fn temporal_binary(t: &Temporal) -> Vec<u8> {
         Temporal::Time(us) | Temporal::Timestamp(us) | Temporal::TimestampTz(us, _) => {
             us.to_be_bytes().to_vec()
         }
-        Temporal::Interval(iv) => {
+        Temporal::Interval(ivl) => {
             let mut b = Vec::with_capacity(16);
-            b.extend_from_slice(&iv.micros.to_be_bytes());
-            b.extend_from_slice(&iv.days.to_be_bytes());
-            b.extend_from_slice(&iv.months.to_be_bytes());
+            b.extend_from_slice(&ivl.micros.to_be_bytes());
+            b.extend_from_slice(&ivl.days.to_be_bytes());
+            b.extend_from_slice(&ivl.months.to_be_bytes());
             b
         }
     }

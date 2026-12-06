@@ -372,13 +372,13 @@ fn temporal_binary_results_and_typed_params() {
     let cells = first_row_bytes(&r);
     assert_eq!(i32::from_be_bytes(cells[0][..].try_into().unwrap()), 8962); // days since 2000-01-01
     assert_eq!(i64::from_be_bytes(cells[1][..].try_into().unwrap()), ts_us);
-    let iv = &cells[2];
+    let ivl = &cells[2];
     assert_eq!(
-        i64::from_be_bytes(iv[0..8].try_into().unwrap()),
+        i64::from_be_bytes(ivl[0..8].try_into().unwrap()),
         2 * 3_600_000_000
     );
-    assert_eq!(i32::from_be_bytes(iv[8..12].try_into().unwrap()), 1);
-    assert_eq!(i32::from_be_bytes(iv[12..16].try_into().unwrap()), 0);
+    assert_eq!(i32::from_be_bytes(ivl[8..12].try_into().unwrap()), 1);
+    assert_eq!(i32::from_be_bytes(ivl[12..16].try_into().unwrap()), 0);
 }
 
 #[test]
