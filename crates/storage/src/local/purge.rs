@@ -116,6 +116,38 @@ pub(super) fn purge(
     let (frames, _end, _next, _fmt) = read_log(&mut g.file)?;
 
     // ---- 1. the new image ------------------------------------------------
+    let mut out = encode_prelude(g, horizon, base);
+    encode_retained(frames, horizon, &mut out, &mut outcome);
+
+    // ---- 2. stage + self-check ------------------------------------------
+    let mut fresh = match stage(&tmp, &out, g, horizon) {
+        Ok(f) => f,
+        Err(e) => {
+            scrub_and_remove(&tmp);
+            return Err(e);
+        }
+    };
+
+    // ---- 3. the atomic commit point -------------------------------------
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        scrub_and_remove(&tmp);
+        return Err(StorageError::Transient(format!("rename purge image: {e}")));
+    }
+    sync_dir(path);
+
+    // ---- 4. adopt + scrub the old inode ---------------------------------
+    fresh.stats = g.stats;
+    fresh.stats.fsyncs += 2;
+    let mut old = std::mem::replace(g, fresh);
+    scrub(&mut old.file);
+    outcome.artifacts_rewritten += 1;
+    Ok(outcome)
+}
+
+/// The rewritten file up to the retained frames: a format-2 header, the current
+/// fence epoch (it must never regress), the checkpoint frame (the base image),
+/// the new floor, surviving branch pointers and retention marks.
+fn encode_prelude(g: &Inner, horizon: u64, base: &[WalRecord]) -> Vec<u8> {
     let mut out = header_bytes(FORMAT_ERASURE).to_vec();
     encode_frame(&mut out, T_FENCE, &g.epoch.to_le_bytes());
 
@@ -145,8 +177,18 @@ pub(super) fn purge(
         p.extend_from_slice(&m.unix_ms.to_le_bytes());
         encode_frame(&mut out, T_MARK, &p);
     }
+    out
+}
 
-    // Everything that consumes an LSN above the horizon, in order.
+/// Append everything that consumes an LSN above the horizon, in order: WAL
+/// records verbatim, page images (and earlier skips) as skip frames. Counts
+/// what is erased into `outcome`.
+fn encode_retained(
+    frames: Vec<Frame>,
+    horizon: u64,
+    out: &mut Vec<u8>,
+    outcome: &mut PurgeOutcome,
+) {
     let mut skip = SkipRun(0);
     for f in frames {
         match f {
@@ -155,14 +197,8 @@ pub(super) fn purge(
                     records.into_iter().partition(|(l, _)| l.0 <= horizon);
                 outcome.wal_records_erased += erased.len() as u64;
                 if !kept.is_empty() {
-                    skip.flush(&mut out);
-                    let mut p = Vec::new();
-                    p.extend_from_slice(&(kept.len() as u32).to_le_bytes());
-                    for (_, r) in &kept {
-                        p.extend_from_slice(&(r.bytes.len() as u32).to_le_bytes());
-                        p.extend_from_slice(&r.bytes);
-                    }
-                    encode_frame(&mut out, T_WAL, &p);
+                    skip.flush(out);
+                    encode_wal_frame(out, &kept);
                 }
             }
             // A previous checkpoint lies wholly below the (non-decreasing) floor.
@@ -171,17 +207,13 @@ pub(super) fn purge(
             }
             Frame::Page { lsn, .. } => {
                 outcome.pages_erased += 1;
-                if lsn.0 > horizon {
-                    skip.0 += 1;
-                }
+                skip.0 += u64::from(lsn.0 > horizon);
             }
             Frame::Skip { first, last } => {
                 let lo = first.max(horizon + 1);
-                if last >= lo {
-                    skip.0 += last - lo + 1;
-                }
+                skip.0 += (last + 1).saturating_sub(lo);
             }
-            // Metadata is already folded into the frames written above.
+            // Metadata is already folded into the prelude.
             Frame::Fence { .. }
             | Frame::Retention { .. }
             | Frame::Branch { .. }
@@ -189,58 +221,49 @@ pub(super) fn purge(
             | Frame::Mark(_) => {}
         }
     }
-    skip.flush(&mut out);
+    skip.flush(out);
+}
 
-    // ---- 2. stage + self-check ------------------------------------------
-    let staged = (|| -> Result<Inner, StorageError> {
-        let mut f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .map_err(|e| StorageError::Transient(format!("create {tmp:?}: {e}")))?;
-        f.write_all(&out)
-            .map_err(|e| StorageError::DurabilityUnconfirmed(e.to_string()))?;
-        f.sync_all()
-            .map_err(|e| StorageError::DurabilityUnconfirmed(e.to_string()))?;
-        let fresh = recover(f)?;
-        let same = fresh.next_lsn == g.next_lsn
-            && fresh.commit_lsn == g.commit_lsn
-            && fresh.durable_lsn == g.durable_lsn
-            && fresh.epoch == g.epoch
-            && fresh.retention_floor == horizon;
-        if !same {
-            return Err(StorageError::Corruption(format!(
-                "purge self-check failed: rewritten log head {}/{} (commit {}) != live {}/{} (commit {})",
-                fresh.durable_lsn, fresh.next_lsn, fresh.commit_lsn,
-                g.durable_lsn, g.next_lsn, g.commit_lsn
-            )));
-        }
-        Ok(fresh)
-    })();
-    let mut fresh = match staged {
-        Ok(f) => f,
-        Err(e) => {
-            scrub_and_remove(&tmp);
-            return Err(e);
-        }
-    };
-
-    // ---- 3. the atomic commit point -------------------------------------
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        scrub_and_remove(&tmp);
-        return Err(StorageError::Transient(format!("rename purge image: {e}")));
+/// One `T_WAL` frame holding `records`.
+fn encode_wal_frame(out: &mut Vec<u8>, records: &[(Lsn, WalRecord)]) {
+    let mut p = Vec::new();
+    p.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    for (_, r) in records {
+        p.extend_from_slice(&(r.bytes.len() as u32).to_le_bytes());
+        p.extend_from_slice(&r.bytes);
     }
-    sync_dir(path);
+    encode_frame(out, T_WAL, &p);
+}
 
-    // ---- 4. adopt + scrub the old inode ---------------------------------
-    fresh.stats = g.stats;
-    fresh.stats.fsyncs += 2;
-    let mut old = std::mem::replace(g, fresh);
-    scrub(&mut old.file);
-    outcome.artifacts_rewritten += 1;
-    Ok(outcome)
+/// Write the new image to `tmp`, fsync it, and re-recover it from disk as a
+/// self-check: its head, commit LSN and epoch must equal the live file's and
+/// its floor must be the horizon. Returns the recovered state to adopt.
+fn stage(tmp: &Path, out: &[u8], g: &Inner, horizon: u64) -> Result<Inner, StorageError> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(tmp)
+        .map_err(|e| StorageError::Transient(format!("create {tmp:?}: {e}")))?;
+    f.write_all(out)
+        .map_err(|e| StorageError::DurabilityUnconfirmed(e.to_string()))?;
+    f.sync_all()
+        .map_err(|e| StorageError::DurabilityUnconfirmed(e.to_string()))?;
+    let fresh = recover(f)?;
+    let same = fresh.next_lsn == g.next_lsn
+        && fresh.commit_lsn == g.commit_lsn
+        && fresh.durable_lsn == g.durable_lsn
+        && fresh.epoch == g.epoch
+        && fresh.retention_floor == horizon;
+    if !same {
+        return Err(StorageError::Corruption(format!(
+            "purge self-check failed: rewritten log head {}/{} (commit {}) != live {}/{} (commit {})",
+            fresh.durable_lsn, fresh.next_lsn, fresh.commit_lsn, g.durable_lsn, g.next_lsn,
+            g.commit_lsn
+        )));
+    }
+    Ok(fresh)
 }
 
 /// Raw byte scan of the database file and every sibling it owns: branch overlay
