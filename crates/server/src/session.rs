@@ -25,6 +25,11 @@ struct Prepared {
     /// Highest `$n` seen — the parameter count reported by `Describe`.
     nparams: usize,
     param_oids: Vec<i32>,
+    /// Per `$n`, the type OID the engine inferred from the statement for an
+    /// undeclared parameter (#132), or `0` where nothing determines it. Used to
+    /// decode a parameter the client left at OID 0 and reported in
+    /// ParameterDescription; a declared OID always wins.
+    inferred_oids: Vec<i32>,
     /// How to shape the engine result before sending it (e.g. wrap a PostgREST
     /// read into its `body`/`page_total` response).
     postprocess: Postprocess,
@@ -353,6 +358,7 @@ impl Session {
                     order: vec![],
                     nparams,
                     param_oids,
+                    inferred_oids: vec![],
                     postprocess,
                 },
             );
@@ -370,6 +376,7 @@ impl Session {
                     order: vec![],
                     nparams,
                     param_oids,
+                    inferred_oids: vec![],
                     postprocess: Postprocess::PgrstEmbed(embed),
                 },
             );
@@ -400,16 +407,23 @@ impl Session {
         }
         let prepared = if to_engine {
             let (rewritten, order) = rewrite_placeholders(&engine_sql);
-            if let Err(e) = self.conn.prepare(&rewritten) {
-                let (code, msg) = describe_error(&e);
-                return self.fail(out, code, &msg);
-            }
+            let engine_types = match self.conn.prepare(&rewritten) {
+                // PostgREST templates keep their own (declared) typing.
+                Ok(st) if matches!(postprocess, Postprocess::None) => st.param_types(),
+                Ok(_) => vec![],
+                Err(e) => {
+                    let (code, msg) = describe_error(&e);
+                    return self.fail(out, code, &msg);
+                }
+            };
             let nparams = order.iter().copied().max().unwrap_or(0);
+            let inferred_oids = crate::params::inferred_oids(&engine_types, &order, nparams);
             Prepared {
                 sql: rewritten,
                 order,
                 nparams,
                 param_oids,
+                inferred_oids,
                 postprocess,
             }
         } else {
@@ -424,6 +438,7 @@ impl Session {
                 order: vec![],
                 nparams,
                 param_oids,
+                inferred_oids: vec![],
                 postprocess: Postprocess::None,
             }
         };
@@ -451,12 +466,13 @@ impl Session {
             );
         };
         // Decode each parameter as the type the client declared in Parse
-        // (#157); an undeclared one (OID 0) keeps the untyped inference.
+        // (#157); an undeclared one (OID 0) takes the type the engine inferred
+        // from the statement (#132), else keeps the untyped inference.
         let decoded: Result<Vec<Value>, _> = params
             .iter()
             .enumerate()
             .map(|(i, raw)| {
-                let oid = prep.param_oids.get(i).copied().unwrap_or(0);
+                let oid = crate::params::effective_oid(&prep.param_oids, &prep.inferred_oids, i);
                 crate::params::decode_typed(raw, fmt_at(&param_formats, i), oid, i + 1)
             })
             .collect();
@@ -1254,11 +1270,21 @@ fn fmt_at(formats: &[i16], i: usize) -> i16 {
 }
 
 fn param_oids_for(p: &Prepared) -> Vec<i32> {
-    if p.param_oids.len() == p.nparams {
+    let base = if p.param_oids.len() == p.nparams {
         p.param_oids.clone()
     } else {
         vec![crate::types::OID_TEXT; p.nparams]
-    }
+    };
+    // Report what an undeclared parameter resolved to (#132), as Postgres does.
+    base.into_iter()
+        .enumerate()
+        .map(
+            |(i, oid)| match crate::params::effective_oid(&p.param_oids, &p.inferred_oids, i) {
+                0 => oid,
+                resolved => resolved,
+            },
+        )
+        .collect()
 }
 
 /// Whether a statement returns rows (so a statement-`Describe` should emit a
