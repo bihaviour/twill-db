@@ -50,7 +50,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
 
 /// Median and p95 of per-query latencies, in microseconds.
 fn stats(mut us: Vec<f64>) -> (f64, f64) {
-    us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    us.sort_by(f64::total_cmp);
     let p = |q: f64| us[((us.len() - 1) as f64 * q).round() as usize];
     (p(0.5), p(0.95))
 }
