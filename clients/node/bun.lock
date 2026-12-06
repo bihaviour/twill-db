@@ -6,6 +6,17 @@
       "dependencies": {
         "koffi": "^3.0.2",
       },
+      "devDependencies": {
+        "@types/node": "^22.0.0",
+        "typescript": "^6.0.3",
+      },
+      "optionalDependencies": {
+        "@twilldb/engine-darwin-arm64": "0.4.0",
+        "@twilldb/engine-darwin-x64": "0.4.0",
+        "@twilldb/engine-linux-arm64": "0.4.0",
+        "@twilldb/engine-linux-x64": "0.4.0",
+        "@twilldb/engine-win32-x64": "0.4.0",
+      },
     },
   },
   "packages": {
@@ -37,6 +48,22 @@
 
     "@koromix/koffi-win32-x64": ["@koromix/koffi-win32-x64@3.0.2", "", { "os": "win32", "cpu": "x64" }, "sha512-zozoHzvSi61jch4sKqFi3ATsDC7lviFthoivzPKVk4VeJvFeSdqueKoYGHNXEzfhIXn9Y5K85l9a59nwfutkUA=="],
 
+    "@twilldb/engine-darwin-arm64": ["@twilldb/engine-darwin-arm64@0.4.0", "", { "os": "darwin", "cpu": "arm64" }, "sha512-zCKdVeXKGQcp6GN2sp4/y09TlAB+NZi7RZCVxqAcGKLN9Ql8lfG8rGWxqVHelNJrrhaouOYFGL8iKjahDsAp4A=="],
+
+    "@twilldb/engine-darwin-x64": ["@twilldb/engine-darwin-x64@0.4.0", "", { "os": "darwin", "cpu": "x64" }, "sha512-VeC0FIdekCXpd3JC+lKsA5jtOSFjGMaope4gYl2nEdViE5n4i88G6FAgrUe33HXVtJLZPbYUYYMZQUUNGn0Ugg=="],
+
+    "@twilldb/engine-linux-arm64": ["@twilldb/engine-linux-arm64@0.4.0", "", { "os": "linux", "cpu": "arm64" }, "sha512-0hFoNgpZlHu0Lxtg8zz6U+GS9MGe4RYLABhiLFWnW1exlHXlE7H5dzmriEhvU1ySdqCLktM/F1yQ/gfYeI8jdg=="],
+
+    "@twilldb/engine-linux-x64": ["@twilldb/engine-linux-x64@0.4.0", "", { "os": "linux", "cpu": "x64" }, "sha512-g6rDkzJeBKcMSOjhF925tKhmM9VRrziXWrSlPyZjOIS1JbvM7LP9OjPcHThA/8UtrCg7fAieYhRzg9CKfZFnJg=="],
+
+    "@twilldb/engine-win32-x64": ["@twilldb/engine-win32-x64@0.4.0", "", { "os": "win32", "cpu": "x64" }, "sha512-gyY0IcUmYMwi6OZQjjiDll4Ipuxqr/+LWDQhWRNlSugjOXnNjGTd8C0DXdhUUXBaG750yoYDqsZ5aVY3s38X8w=="],
+
+    "@types/node": ["@types/node@22.20.7", "", { "dependencies": { "undici-types": "~6.21.0" } }, "sha512-F/Mcc4pD3YwXQCG50hb8BjB5RmrOere6hge7n2XHf0V8tpkZOVEjwYv9Ql7n0MpMn8Bv7+q12P9w6UHsBm0Sfw=="],
+
     "koffi": ["koffi@3.0.2", "", { "optionalDependencies": { "@koromix/koffi-darwin-arm64": "3.0.2", "@koromix/koffi-darwin-x64": "3.0.2", "@koromix/koffi-freebsd-arm64": "3.0.2", "@koromix/koffi-freebsd-ia32": "3.0.2", "@koromix/koffi-freebsd-x64": "3.0.2", "@koromix/koffi-linux-arm64": "3.0.2", "@koromix/koffi-linux-ia32": "3.0.2", "@koromix/koffi-linux-loong64": "3.0.2", "@koromix/koffi-linux-riscv64": "3.0.2", "@koromix/koffi-linux-x64": "3.0.2", "@koromix/koffi-openbsd-ia32": "3.0.2", "@koromix/koffi-openbsd-x64": "3.0.2", "@koromix/koffi-win32-ia32": "3.0.2", "@koromix/koffi-win32-x64": "3.0.2" } }, "sha512-YS4sGzlVMhFNNkKbkB3tcLKJxH9WGP3jHTxi4Eyx+ieMRKVz4K2i+6rebYr9ngHN36jhIW6YXnxkzBeOQ51lsw=="],
+
+    "typescript": ["typescript@6.0.3", "", { "bin": { "tsc": "bin/tsc", "tsserver": "bin/tsserver" } }, "sha512-y2TvuxSZPDyQakkFRPZHKFm+KKVqIisdg9/CZwm9ftvKXLP8NRWj38/ODjNbr43SsoXqNuAisEf1GdCxqWcdBw=="],
+
+    "undici-types": ["undici-types@6.21.0", "", {}, "sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ=="],
   }
 }
