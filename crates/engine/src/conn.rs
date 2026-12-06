@@ -81,6 +81,22 @@ pub struct CatalogPolicy {
     pub check: Option<String>,
 }
 
+/// A reflected index ([`Connection::indexes`], #134): user B-tree and HNSW
+/// indexes plus the B-tree indexes backing `PRIMARY KEY` / `UNIQUE`.
+pub struct CatalogIndex {
+    pub table: String,
+    pub name: String,
+    /// Access method: `btree` or `hnsw`.
+    pub method: &'static str,
+    pub unique: bool,
+    pub primary: bool,
+    /// Derived from a `PRIMARY KEY` / `UNIQUE` constraint (already implied by the
+    /// table DDL; `schema dump` does not re-emit these).
+    pub constraint: bool,
+    /// A re-runnable `CREATE INDEX` statement (Postgres `pg_indexes.indexdef`).
+    pub definition: String,
+}
+
 /// A reflected table, for wire-protocol catalog introspection ([`Connection::catalog`]).
 pub struct CatalogTable {
     pub name: String,
@@ -147,21 +163,72 @@ fn show_result(name: &str) -> ResultSet {
     }
 }
 
-/// Build the one-row plan text an `EXPLAIN` returns (stage 6E). The engine has a
-/// single strategy per statement shape, so this is a terse description.
-fn explain_result(stmt: &Stmt) -> ResultSet {
-    let plan = match stmt {
-        Stmt::Select(_) => "Query plan: scan / nested-loop join over the MVCC snapshot",
-        Stmt::Insert { .. } => "Insert",
-        Stmt::Update { .. } => "Update (scan + supersede)",
-        Stmt::Delete { .. } => "Delete (scan + supersede)",
-        _ => "Utility statement",
+/// Build the one-row plan text an `EXPLAIN` returns (stage 6E). For a
+/// single-table `SELECT`/`UPDATE`/`DELETE` it names the access path — an
+/// `Index Scan using <index>` when a B-tree applies (#134), else `Seq Scan`.
+fn explain_result(stmt: &Stmt, access: Option<String>) -> ResultSet {
+    let plan = match (stmt, access) {
+        (Stmt::Select(_), Some(a)) => a,
+        (Stmt::Update { .. }, Some(a)) => format!("Update (supersede) on {a}"),
+        (Stmt::Delete { .. }, Some(a)) => format!("Delete (supersede) on {a}"),
+        (Stmt::Select(_), None) => {
+            "Query plan: scan / nested-loop join over the MVCC snapshot".to_string()
+        }
+        (Stmt::Insert { .. }, _) => "Insert".to_string(),
+        (Stmt::Update { .. }, None) => "Update (scan + supersede)".to_string(),
+        (Stmt::Delete { .. }, None) => "Delete (scan + supersede)".to_string(),
+        _ => "Utility statement".to_string(),
     };
     ResultSet {
         columns: vec!["QUERY PLAN".to_string()],
         types: vec![ColumnType::Text],
-        rows: vec![vec![Value::Text(plan.to_string())]],
+        rows: vec![vec![Value::Text(plan)]],
     }
+}
+
+/// The single-table access path line for `EXPLAIN` (`None` for other shapes).
+fn explain_access(store: &crate::store::Store, stmt: &Stmt, params: &[Value]) -> Option<String> {
+    use crate::sql::FromClause;
+    let (table, filter, order, has_limit) = match stmt {
+        Stmt::Select(sel) => match &sel.from {
+            Some(FromClause::Table { name, .. })
+                if store.table(name).is_some()
+                    && sel.set_ops.is_empty()
+                    && sel.with.is_empty()
+                    && !sel.distinct =>
+            {
+                let aggregated = !sel.group_by.is_empty() || sel.having.is_some();
+                let order = if aggregated {
+                    Vec::new()
+                } else {
+                    sel.order_by.clone()
+                };
+                (
+                    name.as_str(),
+                    sel.filter.as_ref(),
+                    order,
+                    sel.limit.is_some(),
+                )
+            }
+            _ => return None,
+        },
+        Stmt::Update {
+            table,
+            filter,
+            from: None,
+            ..
+        }
+        | Stmt::Delete {
+            table,
+            filter,
+            using: None,
+            ..
+        } if store.table(table).is_some() => (table.as_str(), filter.as_ref(), Vec::new(), false),
+        _ => return None,
+    };
+    Some(crate::btree::explain_access(
+        store, table, filter, &order, has_limit, params,
+    ))
 }
 
 /// Map an engine storage class to the Postgres type name clients introspect.
@@ -333,6 +400,59 @@ impl Connection {
         }
         out.sort_by(|a, b| a.table.cmp(&b.table).then(a.name.cmp(&b.name)));
         out
+    }
+
+    /// Every index, sorted by (table, name) — `pg_indexes`-style reflection
+    /// (#134). Sees this connection's own uncommitted DDL inside a transaction.
+    pub fn indexes(&self) -> Vec<CatalogIndex> {
+        self.with_store(|store| {
+            let mut out: Vec<CatalogIndex> = store
+                .all_btrees()
+                .into_iter()
+                .map(|b| CatalogIndex {
+                    table: b.def.table.clone(),
+                    name: b.def.name.clone(),
+                    method: "btree",
+                    unique: b.def.unique,
+                    primary: b.def.origin == crate::btree::BtreeOrigin::PrimaryKey,
+                    constraint: b.def.origin != crate::btree::BtreeOrigin::User,
+                    definition: b.ddl(),
+                })
+                .collect();
+            for n in store.index_names() {
+                if let Some(d) = store.index_def(&n) {
+                    out.push(CatalogIndex {
+                        definition: format!(
+                            "CREATE INDEX {} ON {} USING hnsw ({}) WITH (m = {}, ef_construction = {}, ef_search = {}, metric = '{}')",
+                            d.name,
+                            d.table,
+                            d.column,
+                            d.params.m,
+                            d.params.ef_construction,
+                            d.params.ef_search,
+                            d.params.metric.as_name()
+                        ),
+                        table: d.table,
+                        name: d.name,
+                        method: "hnsw",
+                        unique: false,
+                        primary: false,
+                        constraint: false,
+                    });
+                }
+            }
+            out.sort_by(|a, b| (&a.table, &a.name).cmp(&(&b.table, &b.name)));
+            out
+        })
+    }
+
+    /// Run `f` over the store this connection reads: its own DDL overlay inside
+    /// a DDL transaction (#136), else the shared store.
+    fn with_store<R>(&self, f: impl FnOnce(&crate::store::Store) -> R) -> R {
+        match self.txn.as_ref().and_then(|t| t.ddl.as_ref()) {
+            Some(ov) => f(&ov.store),
+            None => f(&self.db.store.read().unwrap()),
+        }
     }
 
     /// Whether row-level security is enabled on `table` (Phase 7 reflection).
@@ -561,6 +681,7 @@ impl Connection {
             Stmt::CreateTable { .. }
             | Stmt::DropTable { .. }
             | Stmt::CreateIndex { .. }
+            | Stmt::CreateBtreeIndex { .. }
             | Stmt::DropIndex { .. }
             | Stmt::AlterTable { .. }
             | Stmt::CreateView { .. }
@@ -603,7 +724,10 @@ impl Connection {
                 })
             }
             Stmt::Show(name) => Ok(show_result(name)),
-            Stmt::Explain(inner) => Ok(explain_result(inner)),
+            Stmt::Explain(inner) => {
+                let access = self.with_store(|s| explain_access(s, inner, params));
+                Ok(explain_result(inner, access))
+            }
         }
     }
 

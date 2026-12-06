@@ -88,6 +88,15 @@ impl Conn {
         }
     }
 
+    /// Every index (#134) — read directly when embedded, reflected over the
+    /// `twill.indexes` surface when on the wire.
+    pub fn indexes(&mut self) -> Result<Vec<engine::CatalogIndex>, String> {
+        match self {
+            Conn::Embedded(c) => Ok(c.indexes()),
+            Conn::Wire(c) => c.indexes(),
+        }
+    }
+
     /// The engine + storage observability snapshot.
     pub fn stats(&mut self) -> Result<engine::EngineStats, String> {
         match self {

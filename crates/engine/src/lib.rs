@@ -21,6 +21,7 @@
 //! implemented and conformance-tested there, and becomes the cold-read path when
 //! `ObjectStorage` arrives in Phase 2.
 
+mod btree;
 mod catalog;
 mod datetime;
 mod db;
@@ -46,7 +47,8 @@ pub mod conn;
 pub mod ffi;
 
 pub use conn::{
-    CatalogColumn, CatalogForeignKey, CatalogPolicy, CatalogTable, Connection, Statement,
+    CatalogColumn, CatalogForeignKey, CatalogIndex, CatalogPolicy, CatalogTable, Connection,
+    Statement,
 };
 pub use db::{Database, EngineStats};
 pub use decimal::Decimal;

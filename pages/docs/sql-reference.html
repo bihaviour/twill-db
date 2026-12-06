@@ -34,8 +34,9 @@
 <tr><td><code>CREATE TABLE</code></td><td>Define a table</td><td>Transactional — rolls back with the transaction (<a href="#transactional-ddl">details</a>)</td></tr>
 <tr><td><code>ALTER TABLE</code></td><td>Add/drop/rename a column, rename a table</td><td>Transactional — rolls back with the transaction (<a href="#transactional-ddl">details</a>)</td></tr>
 <tr><td><code>DROP TABLE</code></td><td>Remove a table</td><td>Transactional — rolls back with the transaction (<a href="#transactional-ddl">details</a>)</td></tr>
+<tr><td><code>CREATE [UNIQUE] INDEX</code></td><td>Build a B-tree index (composite, expression, partial)</td><td>Transactional — see <a href="#create-index">CREATE INDEX</a></td></tr>
 <tr><td><code>CREATE INDEX … USING hnsw</code></td><td>Build a vector index</td><td>Transactional — see <a href="#vector-search">Vector search</a></td></tr>
-<tr><td><code>DROP INDEX</code></td><td>Remove a vector index</td><td>Transactional</td></tr>
+<tr><td><code>DROP INDEX</code></td><td>Remove a B-tree or vector index</td><td>Transactional</td></tr>
 <tr><td><code>INSERT</code></td><td>Add rows</td><td>Fully transactional</td></tr>
 <tr><td><code>UPDATE</code></td><td>Modify rows</td><td>Fully transactional</td></tr>
 <tr><td><code>DELETE</code></td><td>Remove rows</td><td>Fully transactional</td></tr>
@@ -147,6 +148,21 @@ ALTER TABLE payment DROP CONSTRAINT payment_invoice_fk;</code></pre>
 <pre data-lang="sql"><code>DROP TABLE notes;
 DROP TABLE IF EXISTS notes;
 DROP TABLE invoice CASCADE;</code></pre>
+
+<h3 id="create-index">CREATE INDEX (B-tree)</h3>
+<p>Secondary B-tree indexes keep <code>WHERE project_id = ?</code>, range filters, <code>ORDER BY … LIMIT</code> and case-insensitive uniqueness fast as tables grow. <code>USING btree</code> is the default; keys are columns or parenthesized expressions, each optionally <code>ASC</code>/<code>DESC</code> and <code>NULLS FIRST</code>/<code>LAST</code>; a trailing <code>WHERE</code> makes a partial index. The name may be omitted (<code>&lt;table&gt;_&lt;cols&gt;_idx</code> is generated).</p>
+<pre data-lang="sql"><code>CREATE INDEX tasks_project ON tasks (project_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS tags_org_name ON tags (org_id, (lower(name)));
+CREATE INDEX ON tasks (due_at) WHERE done = 0;          -- partial, auto-named tasks_due_at_idx
+DROP INDEX tasks_project;
+DROP INDEX IF EXISTS tasks_project;</code></pre>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> use only immutable expressions in keys and predicates (no <code>now()</code>, <code>random()</code>, <code>auth.*()</code>, parameters, aggregates or subqueries) — the index is rebuilt from the rows on replay and must come out identical.</li>
+<li><span class="req-tag may">MAY</span> rely on <code>UNIQUE</code> indexes for enforcement: a duplicate key fails with <code>ENGINE_ERR_CONSTRAINT</code> (<code>UNIQUE constraint failed: …</code>, SQLSTATE <code>23505</code> over pgwire). NULL-containing keys never collide, and a partial unique index only constrains rows matching its predicate. Building a unique index over existing duplicates fails the same way. (Uniqueness of a user <code>UNIQUE INDEX</code> is not re-checked by an <code>ON CONFLICT</code> upsert — the upsert resolves on the primary key, as before.)</li>
+<li><span class="req-tag may">MAY</span> expect the planner to use an index for <code>=</code>, <code>IN (…)</code>, <code>&lt;</code>/<code>&lt;=</code>/<code>&gt;</code>/<code>&gt;=</code>, <code>BETWEEN</code> and <code>IS NULL</code> on a key or a leading prefix of a composite key (equality on the leading parts, then one range), and for <code>ORDER BY &lt;key&gt; [DESC] LIMIT n</code> (scanned forwards or backwards, stopping after <code>n</code> rows). The same lookup finds the target rows of a single-table <code>UPDATE</code>/<code>DELETE</code>. An expression key matches when the query repeats the expression (<code>WHERE lower(name) = 'ada'</code>); a partial index is used only when the query repeats its predicate. <code>EXPLAIN</code> shows <code>Index Scan using &lt;index&gt; on &lt;table&gt; (…)</code> or <code>Seq Scan on &lt;table&gt;</code>.</li>
+<li><span class="req-tag may">MAY</span> assume every <code>PRIMARY KEY</code> and <code>UNIQUE</code> constraint is already index-backed (<code>&lt;table&gt;_pkey</code>, <code>&lt;table&gt;_&lt;cols&gt;_key</code>): those indexes appear in the index list, serve lookups, and cannot be dropped with <code>DROP INDEX</code>.</li>
+</ul>
+<p>Indexes are never a source of truth: an index lookup yields candidate rows that pass the same MVCC visibility, row-level-security and <code>WHERE</code> checks as a full scan, so results are identical — only faster. Index definitions are WAL-logged and the entries are rebuilt from the rows on open, so indexes roll back with their transaction, branch copy-on-write and survive scale-to-zero. Renaming a column or table carries the index along; dropping a column drops the indexes that use it. NULLs sort first in an <code>ASC</code> key by default (the engine's <code>ORDER BY</code> default), so a plain <code>ORDER BY col</code> can use the index. On a 100&nbsp;000-row table an indexed lookup is 2–4 orders of magnitude faster than a scan — see <a href="../specs/02-engine-core.html#btree-indexes">spec 02</a> for the benchmark.</p>
 </section>
 
 <section>
@@ -498,7 +514,7 @@ COMMIT;   -- returns only once the records are durable on the backend</code></pr
 <ul class="reqs">
 <li><span class="req-tag may">MAY</span> quote identifiers with double quotes <code>"x"</code> or backticks <code>`x`</code>. (Square brackets denote vector literals here, so <code>[x]</code> is not an identifier quote.)</li>
 <li><span class="req-tag may">MAY</span> issue <code>SET</code>, <code>SET TRANSACTION ISOLATION LEVEL …</code>, <code>PRAGMA</code>, <code>VACUUM</code>, <code>ANALYZE</code>, <code>RESET</code>, <code>DISCARD</code> — accepted as no-ops (the engine runs one snapshot-isolation mode).</li>
-<li><span class="req-tag may">MAY</span> issue <code>SHOW name</code> (returns a one-row result) and <code>EXPLAIN [ANALYZE] …</code> (returns a one-line plan; the engine has one strategy per shape).</li>
+<li><span class="req-tag may">MAY</span> issue <code>SHOW name</code> (returns a one-row result) and <code>EXPLAIN [ANALYZE] …</code> (returns a one-line plan naming the access path — <code>Index Scan using …</code> or <code>Seq Scan on …</code> for single-table statements).</li>
 <li><span class="req-tag may">MAY</span> issue <code>SHOW transaction_read_only</code> — <code>on</code> for a connection opened read-only (<code>?mode=ro</code>), <code>off</code> otherwise. On a read-only connection every DML/DDL statement fails with <code>ENGINE_ERR_TXN</code> (<code>cannot execute INSERT in a read-only connection …</code>); see <a href="read-only.html">Read-only snapshots</a>.</li>
 </ul>
 </section>
@@ -509,7 +525,7 @@ COMMIT;   -- returns only once the records are durable on the backend</code></pr
 <ul class="reqs">
 <li><span class="req-tag must-not">MUST NOT</span> use <strong>correlated</strong> subqueries (an expression subquery referencing the outer query's columns); only non-correlated scalar/<code>IN</code>/<code>EXISTS</code> subqueries are supported.</li>
 <li><span class="req-tag must-not">MUST NOT</span> use OLAP-shaped features — <code>GROUPING SETS</code>/<code>ROLLUP</code>/<code>CUBE</code>, <code>LATERAL</code>, or recursive CTEs (compose DuckDB).</li>
-<li><span class="req-tag must-not">MUST NOT</span> use views or stored secondary/B-tree indexes. The only <code>CREATE INDEX</code> supported is the HNSW vector index (<code>USING hnsw</code>); a scalar <code>UNIQUE</code> is enforced by full scan, not a stored index.</li>
+<li><span class="req-tag must-not">MUST NOT</span> use other index methods or options — <code>USING hash</code>/<code>gin</code>/<code>gist</code>/<code>brin</code>, <code>INCLUDE (…)</code>, <code>NULLS NOT DISTINCT</code>, per-key <code>COLLATE</code>. Supported: B-tree (<a href="#create-index">CREATE INDEX</a>) and HNSW (<a href="#vector-search">Vector search</a>).</li>
 <li><span class="req-tag must-not">MUST NOT</span> rely on procedural/extensibility surface — <code>CREATE FUNCTION</code>/<code>TRIGGER</code>/<code>EXTENSION</code>, roles/<code>GRANT</code>, <code>LISTEN</code>/<code>NOTIFY</code>.</li>
 </ul>
 <div class="callout note">

@@ -21,7 +21,7 @@ use crate::vector::{distance, Metric};
 use crate::wal::WalOp;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 // ---- session principal (Phase 7 RLS) --------------------------------------
 
@@ -978,6 +978,13 @@ fn single_table_select(
         }
     }
 
+    // B-tree access path (#134): an index range/equality scan and/or an
+    // index-ordered scan for `ORDER BY … LIMIT`. Every candidate still passes
+    // the same visibility + RLS + WHERE checks below.
+    if let Some(rs) = index_select(store, sel, table, &rls, snapshot, writer, params)? {
+        return Ok(rs);
+    }
+
     // Visible rows passing RLS and WHERE.
     let mut matched: Vec<&Vec<Value>> = Vec::new();
     for v in &table.rows {
@@ -1002,6 +1009,92 @@ fn single_table_select(
     let offset = eval_count(&sel.offset, params)?;
     apply_offset_limit(&mut matched, limit, offset);
     project(sel, schema, &matched, params)
+}
+
+/// The single-table select over a B-tree access path, or `None` when the planner
+/// finds no useful index (#134). Candidates are filtered exactly like the scan
+/// path, so the result equals a full scan's; an index-ordered scan skips the
+/// sort and stops as soon as `OFFSET + LIMIT` rows qualified.
+fn index_select<'t>(
+    store: &Store,
+    sel: &SelectStmt,
+    table: &'t crate::store::Table,
+    rls: &RlsRead,
+    snapshot: u64,
+    writer: Option<u64>,
+    params: &[Value],
+) -> Result<Option<ResultSet>> {
+    let schema = &table.schema;
+    let aggregated = is_aggregated(sel);
+    let order = if aggregated {
+        Vec::new()
+    } else {
+        resolved_order_keys(sel)
+    };
+    let limit = eval_count(&sel.limit, params)?;
+    let offset = eval_count(&sel.offset, params)?;
+    let Some(scan) = crate::btree::plan(
+        store,
+        &schema.name,
+        sel.filter.as_ref(),
+        &order,
+        limit.is_some(),
+        params,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(ix) = store.btree(&scan.index) else {
+        return Ok(None);
+    };
+    let mut matched: Vec<&'t Vec<Value>> = Vec::new();
+    let accept = |vid: u64, matched: &mut Vec<&'t Vec<Value>>| -> Result<()> {
+        let Some(v) = table.version(vid) else {
+            return Ok(());
+        };
+        if !row_visible(v, snapshot, writer) {
+            return Ok(());
+        }
+        let ctx = EvalCtx::row(&v.values, schema, params);
+        if rls.passes(&ctx)? && predicate(&sel.filter, &ctx)? {
+            matched.push(&v.values);
+        }
+        Ok(())
+    };
+    if scan.is_ordered() && !aggregated {
+        let want = limit.map(|l| l.max(0) as usize + offset.unwrap_or(0).max(0) as usize);
+        crate::btree::for_each_ordered(ix, &scan, |vid| {
+            accept(vid, &mut matched)?;
+            Ok(want.map_or(true, |w| matched.len() < w))
+        })?;
+    } else {
+        for vid in crate::btree::scan_vids(ix, &scan) {
+            accept(vid, &mut matched)?;
+        }
+        if aggregated {
+            return grouped_select(sel, schema, &matched, params).map(Some);
+        }
+        order_matched(sel, schema, &mut matched, params)?;
+    }
+    apply_offset_limit(&mut matched, limit, offset);
+    project(sel, schema, &matched, params).map(Some)
+}
+
+/// The rows a single-table UPDATE/DELETE examines: the B-tree candidates for its
+/// `WHERE` when an index applies (#134), else every version. Vid order either
+/// way, so the statement visits matching rows in the same order.
+fn dml_rows<'t>(
+    store: &'t Store,
+    table: &'t crate::store::Table,
+    filter: &Option<Expr>,
+    params: &[Value],
+) -> Result<Vec<&'t RowVersion>> {
+    Ok(
+        match crate::btree::candidate_rows(store, &table.schema.name, filter.as_ref(), params)? {
+            Some(rows) => rows,
+            None => table.rows.iter().collect(),
+        },
+    )
 }
 
 /// Whether an expression tree contains a subquery node anywhere.
@@ -2244,6 +2337,17 @@ pub(crate) fn eval_const_sql(sql: &str) -> Result<Value> {
     eval(&expr, &EvalCtx::root(&[]))
 }
 
+/// Evaluate `e` against one row of `schema` with no parameters — B-tree key and
+/// partial-index predicate evaluation (#134, `btree.rs`).
+pub(crate) fn eval_row_expr(e: &Expr, row: &[Value], schema: &TableSchema) -> Result<Value> {
+    eval(e, &EvalCtx::row(row, schema, &[]))
+}
+
+/// Evaluate a row-independent expression (an index probe constant, #134).
+pub(crate) fn eval_const_expr(e: &Expr, params: &[Value]) -> Result<Value> {
+    eval(e, &EvalCtx::root(params))
+}
+
 /// A composite key string for a tuple of columns (NULL-distinct uniqueness
 /// keying), reusing the per-value [`value_key`] encoding.
 fn composite_key(vals: &[Value], cols: &[usize]) -> String {
@@ -2268,27 +2372,26 @@ fn check_secondary_uniques(
     owner: u64,
 ) -> Result<()> {
     let pk = schema.primary_key_indices();
+    let exclude: HashSet<u64> = exclude.iter().copied().collect();
     for set in schema.unique_sets() {
         if set == pk {
             continue; // the primary key is enforced on its own path
         }
-        let mut seen: HashSet<String> = HashSet::new();
-        if let Some(t) = store.table(table) {
-            for v in &t.rows {
-                if exclude.contains(&v.vid) || !v.visible_to_writer(store.committed_lsn, owner) {
-                    continue;
-                }
-                if set.iter().any(|&i| v.values[i].is_null()) {
-                    continue;
-                }
-                seen.insert(composite_key(&v.values, &set));
-            }
-        }
+        // Each new row is probed through the set's backing B-tree (#134)
+        // instead of re-keying the whole table.
+        let mut batch: HashSet<String> = HashSet::new();
         for row in new_rows {
             if set.iter().any(|&i| row[i].is_null()) {
                 continue;
             }
-            if !seen.insert(composite_key(row, &set)) {
+            let key = composite_key(row, &set);
+            let clash = !batch.insert(key.clone())
+                || key_rows(store, table, &set, row).into_iter().any(|v| {
+                    !exclude.contains(&v.vid)
+                        && v.visible_to_writer(store.committed_lsn, owner)
+                        && composite_key(&v.values, &set) == key
+                });
+            if clash {
                 let names: Vec<&str> = set
                     .iter()
                     .map(|&i| schema.columns[i].name.as_str())
@@ -2301,7 +2404,56 @@ fn check_secondary_uniques(
             }
         }
     }
-    Ok(())
+    // User `CREATE UNIQUE INDEX` (incl. expression / partial) indexes.
+    crate::btree::check_unique_indexes(store, table, new_rows, &exclude, owner)
+}
+
+/// Versions of `table` that may share the key `vals[cols]`: the candidates of
+/// the B-tree backing that key (#134), else every version. A superset — callers
+/// compare keys and visibility themselves.
+fn key_rows<'t>(
+    store: &'t Store,
+    table: &str,
+    cols: &[usize],
+    vals: &[Value],
+) -> Vec<&'t RowVersion> {
+    let Some(t) = store.table(table) else {
+        return Vec::new();
+    };
+    match crate::btree::key_candidates(store, table, cols, vals) {
+        Some(vids) => vids.into_iter().filter_map(|v| t.version(v)).collect(),
+        None => t.rows.iter().collect(),
+    }
+}
+
+/// Probe the primary key `pk` for the key of `vals`: the vid of the version this
+/// writer sees live in the latest committed state (checked at `committed_lsn`,
+/// not the possibly-stale txn snapshot) or as its own pending insert — a clash —
+/// and whether a *concurrent* in-flight writer is inserting that key (a
+/// retryable conflict). Versions in `exclude` (rows an UPDATE rewrites) are
+/// skipped. Index-backed (#134): O(log n) per row, not a table re-key.
+fn pk_probe(
+    store: &Store,
+    table: &str,
+    pk: &[usize],
+    vals: &[Value],
+    me: u64,
+    exclude: &HashSet<u64>,
+) -> (Option<u64>, bool) {
+    let key = composite_key(vals, pk);
+    let mut clash = None;
+    let mut pending = false;
+    for v in key_rows(store, table, pk, vals) {
+        if exclude.contains(&v.vid) || composite_key(&v.values, pk) != key {
+            continue;
+        }
+        if v.visible_to_writer(store.committed_lsn, me) {
+            clash = Some(v.vid);
+        } else if v.create_lsn == PENDING && v.owner != me && v.delete_lsn == 0 {
+            pending = true;
+        }
+    }
+    (clash, pending)
 }
 
 /// A timestamp value (Int epoch, or ISO-8601 / `'now'` text) as epoch seconds.
@@ -2724,36 +2876,15 @@ fn append_version(
         delete_lsn: 0,
         owner,
     });
+    // B-tree indexes (#134) are maintained eagerly — the PK/UNIQUE probes of
+    // later rows in the same statement must see this one.
+    store.btree_row_inserted(table, vid, vals);
     wal.push(WalOp::Insert {
         table: table.to_string(),
         vid,
         values: vals.to_vec(),
     });
     vid
-}
-
-/// For a table with primary-key columns `pk` (possibly composite): composite
-/// keys live in committed state mapped to their row vid (the rows an upsert may
-/// replace/update), plus the keys a concurrent in-flight writer is inserting (a
-/// clash there is retryable).
-fn pk_index(
-    store: &Store,
-    table: &str,
-    pk: &[usize],
-    me: u64,
-) -> (HashMap<String, u64>, HashSet<String>) {
-    let mut committed = HashMap::new();
-    let mut pending = HashSet::new();
-    if let Some(t) = store.table(table) {
-        for v in &t.rows {
-            if v.visible_to_writer(store.committed_lsn, me) {
-                committed.insert(composite_key(&v.values, pk), v.vid);
-            } else if v.create_lsn == PENDING && v.owner != me && v.delete_lsn == 0 {
-                pending.insert(composite_key(&v.values, pk));
-            }
-        }
-    }
-    (committed, pending)
 }
 
 /// Per-statement write context: the MVCC snapshot, the in-flight writer id, and
@@ -2970,16 +3101,15 @@ fn apply_insert(
         }
     } else {
         let pk_name = pk_names(schema, &pk_cols);
-        let (mut live_vid, pending) = pk_index(store, table, &pk_cols, wc.owner);
+        let none = HashSet::new();
         for vals in staged {
-            let key = composite_key(&vals, &pk_cols);
-            if pending.contains(&key) {
+            let (clash, pending) = pk_probe(store, table, &pk_cols, &vals, wc.owner, &none);
+            if pending {
                 return Err(EngineError::new(
                     crate::error::EngineStatus::ErrConflict,
                     format!("write conflict: {table}.{pk_name} is being inserted by a concurrent transaction"),
                 ));
             }
-            let clash = live_vid.get(&key).copied();
             let Some(produced) =
                 apply_insert_row(store, &actx, vals, clash, on_conflict, &pk_name, &mut wal)?
             else {
@@ -2990,7 +3120,6 @@ fn apply_insert(
                 .and_then(|t| t.rows.last())
                 .map(|r| &r.vid)
                 .unwrap();
-            live_vid.insert(key, vid);
             if maintain {
                 new_index_rows.push((vid, produced.clone()));
             }
@@ -3189,7 +3318,7 @@ fn collect_delete_victims(
     let t = store.table(table).unwrap();
     let mut victims = Vec::new();
     let mut affected: Vec<Vec<Value>> = Vec::new();
-    for v in &t.rows {
+    for v in dml_rows(store, t, filter, wc.params)? {
         if !v.visible_to_writer(wc.snapshot, wc.owner) {
             continue;
         }
@@ -3393,7 +3522,7 @@ fn compute_updates(
 
     let t = store.table(table).unwrap();
     let mut updates: Vec<(u64, Vec<Value>)> = Vec::new();
-    for v in &t.rows {
+    for v in dml_rows(store, t, filter, wc.params)? {
         if !v.visible_to_writer(wc.snapshot, wc.owner) {
             continue;
         }
@@ -3430,11 +3559,12 @@ fn check_update_uniques(
     let updated_vids: Vec<u64> = updates.iter().map(|(vid, _)| *vid).collect();
     let pk_cols = schema.primary_key_indices();
     if !pk_cols.is_empty() {
-        let (mut committed, pending) = pk_keys(store, table, &pk_cols, owner, &updated_vids);
+        let exclude: HashSet<u64> = updated_vids.iter().copied().collect();
+        let mut seen: HashSet<String> = HashSet::new();
         let pk_name = pk_names(schema, &pk_cols);
         for (_, nv) in updates {
-            let key = composite_key(nv, &pk_cols);
-            if pending.contains(&key) {
+            let (clash, pending) = pk_probe(store, table, &pk_cols, nv, owner, &exclude);
+            if pending {
                 return Err(EngineError::new(
                     crate::error::EngineStatus::ErrConflict,
                     format!(
@@ -3442,7 +3572,7 @@ fn check_update_uniques(
                     ),
                 ));
             }
-            if !committed.insert(key) {
+            if clash.is_some() || !seen.insert(composite_key(nv, &pk_cols)) {
                 return Err(EngineError::constraint(format!(
                     "UNIQUE constraint failed: {table}.{pk_name}"
                 )));
@@ -3520,42 +3650,6 @@ pub(crate) fn apply_fk_updates(
     }
     check_update_uniques(store, &schema, table, &updates, wc.owner)?;
     Ok(apply_updates(store, &schema, table, updates, None, wc)?.wal)
-}
-
-/// PK keys that would clash with a new value, split into two buckets:
-///
-/// * `committed` — keys of rows live in the latest committed state (checked at
-///   `committed_lsn`, not the possibly-stale txn snapshot, so a value committed
-///   by another transaction after we began is still seen) plus our own pending
-///   inserts. A clash here is a hard `UNIQUE` violation.
-/// * `pending` — keys another *concurrent* in-flight writer is inserting. A
-///   clash here is a (retryable) conflict, since the key may be free on retry.
-///
-/// Rows whose vid is in `exclude` (e.g. the rows an UPDATE is rewriting) are
-/// skipped.
-fn pk_keys(
-    store: &Store,
-    table: &str,
-    pk: &[usize],
-    me: u64,
-    exclude: &[u64],
-) -> (HashSet<String>, HashSet<String>) {
-    let mut committed = HashSet::new();
-    let mut pending = HashSet::new();
-    if let Some(t) = store.table(table) {
-        for v in &t.rows {
-            if exclude.contains(&v.vid) {
-                continue;
-            }
-            if v.visible_to_writer(store.committed_lsn, me) {
-                committed.insert(composite_key(&v.values, pk));
-            } else if v.create_lsn == PENDING && v.owner != me && v.delete_lsn == 0 {
-                // A live pending insert owned by a concurrent in-flight writer.
-                pending.insert(composite_key(&v.values, pk));
-            }
-        }
-    }
-    (committed, pending)
 }
 
 /// First-committer-wins, extended for concurrent in-flight writers. A row this
@@ -4076,10 +4170,131 @@ mod relational {
         }
     }
 
+    /// The equality conjuncts of a join condition (`USING` pairs and `ON … a = b
+    /// …` between one column of each side), as `(left, right)` positions in the
+    /// combined `[l | r]` row, where `lw` is the left width (#134).
+    fn equi_pairs(jc: &JoinCtx, lw: usize) -> Vec<(usize, usize)> {
+        fn col_pos(e: &Expr, cols: &[RelCol]) -> Option<usize> {
+            match e {
+                Expr::Column(n) => resolve_col(cols, None, n).ok(),
+                Expr::Qualified(t, n) => resolve_col(cols, Some(t), n).ok(),
+                _ => None,
+            }
+        }
+        fn conjuncts<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+            match e {
+                Expr::Binary {
+                    op: BinOp::And,
+                    l,
+                    r,
+                } => {
+                    conjuncts(l, out);
+                    conjuncts(r, out);
+                }
+                other => out.push(other),
+            }
+        }
+        let mut out: Vec<(usize, usize)> = jc.pairs.to_vec();
+        let mut conj = Vec::new();
+        if let Some(on) = jc.on {
+            conjuncts(on, &mut conj);
+        }
+        for c in conj {
+            if let Expr::Binary {
+                op: BinOp::Eq,
+                l,
+                r,
+            } = c
+            {
+                if let (Some(i), Some(j)) = (col_pos(l, jc.cols), col_pos(r, jc.cols)) {
+                    if i < lw && j >= lw {
+                        out.push((i, j));
+                    } else if j < lw && i >= lw {
+                        out.push((j, i));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Bucket `rel`'s rows by the equality key of columns `keys` (rows with a
+    /// NULL key can never satisfy `=`, so they are left out). Buckets keep row
+    /// order, so a probed join emits rows in the same order as the nested loop.
+    fn bucket(rel: &Relation, keys: &[usize]) -> HashMap<Vec<u8>, Vec<usize>> {
+        let mut m: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        for (i, row) in rel.rows.iter().enumerate() {
+            if let Some(k) = crate::btree::equality_key(keys.iter().map(|&c| &row[c])) {
+                m.entry(k).or_default().push(i);
+            }
+        }
+        m
+    }
+
+    /// An equi-join's inner rows bucketed by key, plus the outer key positions.
+    type EquiBuckets = (HashMap<Vec<u8>, Vec<usize>>, Vec<usize>);
+
+    /// The inner-side rows a join probe for `outer_row` must test: the bucket
+    /// matching its equality key (`buckets` present), else every inner row.
+    fn probe<'r>(
+        inner: &'r Relation,
+        buckets: &'r Option<EquiBuckets>,
+        outer_row: &[Value],
+    ) -> Box<dyn Iterator<Item = &'r Vec<Value>> + 'r> {
+        match buckets {
+            None => Box::new(inner.rows.iter()),
+            Some((b, outer_keys)) => {
+                match crate::btree::equality_key(outer_keys.iter().map(|&c| &outer_row[c]))
+                    .and_then(|k| b.get(&k))
+                {
+                    Some(js) => Box::new(js.iter().map(move |&j| &inner.rows[j])),
+                    None => Box::new(std::iter::empty()),
+                }
+            }
+        }
+    }
+
+    /// Hash-probe setup for an equi-join (#134): `(inner buckets, outer key
+    /// positions)`, or `None` when the condition has no usable equality — the
+    /// join then falls back to the full nested loop. Every candidate pair is
+    /// still checked by [`row_matches`], so results are identical, in order.
+    fn equi_buckets(outer: &Relation, inner: &Relation, jc: &JoinCtx) -> Option<EquiBuckets> {
+        let lw = if jc.swapped {
+            inner.cols.len()
+        } else {
+            outer.cols.len()
+        };
+        let eq = equi_pairs(jc, lw);
+        if eq.is_empty() {
+            return None;
+        }
+        let (ok, ik): (Vec<usize>, Vec<usize>) = eq
+            .iter()
+            .map(|&(i, j)| if jc.swapped { (j - lw, i) } else { (i, j - lw) })
+            .unzip();
+        // Byte-equal keys must find every SQL-equal pair; when the columns hold
+        // kinds where that fails (#135 NUMERIC vs TEXT, f64-compared numbers),
+        // fall back to the nested loop.
+        let kinds = |rel: &Relation, c: usize| {
+            rel.rows
+                .iter()
+                .fold(0u16, |m, r| m | crate::btree::value_bits(&r[c]))
+        };
+        if ok
+            .iter()
+            .zip(&ik)
+            .any(|(&o, &i)| !crate::btree::join_key_safe(kinds(outer, o), kinds(inner, i)))
+        {
+            return None;
+        }
+        Some((bucket(inner, &ik), ok))
+    }
+
     fn join_inner(l: &Relation, r: &Relation, jc: &JoinCtx) -> Result<Vec<Vec<Value>>> {
+        let buckets = equi_buckets(l, r, jc);
         let mut out = Vec::new();
         for lr in &l.rows {
-            for rr in &r.rows {
+            for rr in probe(r, &buckets, lr) {
                 let c = concat(lr, rr);
                 if row_matches(&c, jc.cols, jc.on, jc.pairs, jc.params)? {
                     out.push(c);
@@ -4097,10 +4312,11 @@ mod relational {
         jc: &JoinCtx,
         null_inner: &[Value],
     ) -> Result<Vec<Vec<Value>>> {
+        let buckets = equi_buckets(outer, inner, jc);
         let mut out = Vec::new();
         for orow in &outer.rows {
             let mut any = false;
-            for irow in &inner.rows {
+            for irow in probe(inner, &buckets, orow) {
                 let c = jc.combine(orow, irow);
                 if row_matches(&c, jc.cols, jc.on, jc.pairs, jc.params)? {
                     out.push(c);

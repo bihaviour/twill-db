@@ -471,7 +471,32 @@ fn schema_dump_reconstructs_reparseable_ddl() {
     )
     .unwrap();
 
+    // User indexes (#134) follow the tables; constraint-backed ones do not.
+    for ix in [
+        "CREATE INDEX books_author ON books (author_id)",
+        "CREATE UNIQUE INDEX authors_lname ON authors ((lower(name))) WHERE country <> 'XX'",
+        "CREATE INDEX books_emb ON books USING hnsw (embedding)",
+    ] {
+        manage::run("sql", &args(&[&url, ix])).unwrap();
+    }
+
     let dump = manage::run("schema", &args(&["dump", &url])).unwrap();
+    assert!(
+        dump.contains("CREATE INDEX books_author ON books USING btree (author_id);"),
+        "btree index: {dump}"
+    );
+    assert!(
+        dump.contains("CREATE UNIQUE INDEX authors_lname ON authors USING btree ((lower(name))) WHERE (country <> 'XX');"),
+        "expression/partial index: {dump}"
+    );
+    assert!(
+        dump.contains("CREATE INDEX books_emb ON books USING hnsw (embedding)"),
+        "hnsw: {dump}"
+    );
+    assert!(
+        !dump.contains("authors_pkey"),
+        "constraint index re-emitted: {dump}"
+    );
     assert!(dump.contains("CREATE TABLE authors ("), "got: {dump}");
     assert!(dump.contains("id integer PRIMARY KEY"), "pk inline: {dump}");
     assert!(dump.contains("name text NOT NULL"), "not null: {dump}");
@@ -498,6 +523,15 @@ fn schema_dump_reconstructs_reparseable_ddl() {
     let tables = manage::run("tables", &args(&[&url2])).unwrap();
     assert!(tables.contains("authors"), "got: {tables}");
     assert!(tables.contains("books"), "got: {tables}");
+    let plan = manage::run(
+        "sql",
+        &args(&[&url2, "EXPLAIN SELECT id FROM books WHERE author_id = 1"]),
+    )
+    .unwrap();
+    assert!(
+        plan.contains("books_author"),
+        "replayed index unused: {plan}"
+    );
 
     fs::remove_dir_all(&dir).ok();
     fs::remove_dir_all(&dir2).ok();
@@ -695,8 +729,18 @@ fn postgres_transport_runs_sql_and_reflects_catalog() {
         "FK missing: {desc}"
     );
 
+    manage::run(
+        "sql",
+        &args(&[&pg, "CREATE INDEX books_author ON books (author_id)"]),
+    )
+    .unwrap();
+
     // `schema dump` reconstructs reparseable DDL purely from the wire reflection.
     let dump = manage::run("schema", &args(&["dump", &pg])).unwrap();
+    assert!(
+        dump.contains("CREATE INDEX books_author ON books USING btree (author_id);"),
+        "wire index (twill.indexes): {dump}"
+    );
     assert!(dump.contains("CREATE TABLE authors"), "got: {dump}");
     assert!(dump.contains("name text NOT NULL"), "got: {dump}");
     // UNIQUE / DEFAULT round-trip over the wire reflection too (twill.catalog).

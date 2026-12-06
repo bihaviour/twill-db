@@ -70,6 +70,31 @@ impl WireConn {
         Ok(assemble_catalog(&cols, &rels))
     }
 
+    /// Reflect the index list over the wire (`twill.indexes`, #134). A server
+    /// predating the surface errors; that reads as "no indexes" so `schema
+    /// dump` still emits the tables.
+    pub fn indexes(&mut self) -> Result<Vec<engine::CatalogIndex>, String> {
+        let Ok(r) = self.run("SHOW twill.indexes") else {
+            return Ok(Vec::new());
+        };
+        Ok(r.rows
+            .iter()
+            .map(|row| engine::CatalogIndex {
+                table: cell(row, 0),
+                name: cell(row, 1),
+                method: if cell(row, 2) == "hnsw" {
+                    "hnsw"
+                } else {
+                    "btree"
+                },
+                unique: cell(row, 3) == "1",
+                primary: cell(row, 4) == "1",
+                constraint: cell(row, 5) == "1",
+                definition: cell(row, 6),
+            })
+            .collect())
+    }
+
     /// Pull the `twill.stats` observability surface and rebuild an [`EngineStats`]
     /// so the `stats` renderer is shared with the embedded path.
     pub fn stats(&mut self) -> Result<EngineStats, String> {

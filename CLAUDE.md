@@ -183,7 +183,10 @@ state machine + commit durability). Supporting modules: `store.rs` (MVCC row
 versions + visibility, plus the vector-index registry), `wal.rs` (engine-owned WAL
 op encoding), `db.rs` (shared `Database` + cross-handle registry + WAL replay),
 `group_commit.rs` (coalesces concurrent commits into one durable append — the W1
-lever), `catalog.rs`, `value.rs`, `vector.rs` (Phase 5: the HNSW access method).
+lever), `catalog.rs`, `value.rs`, `vector.rs` (Phase 5: the HNSW access method),
+`btree.rs` (#134: secondary B-tree indexes — composite/expression/partial/unique,
+PK/UNIQUE backing, the single-table index planner; derived from the rows like
+HNSW, never a visibility authority — see `pages/specs/02-engine-core.html#btree-indexes`).
 
 - **MVCC / snapshot isolation.** Every row version is stamped `create_lsn` /
   `delete_lsn`; readers capture a snapshot LSN and filter by visibility

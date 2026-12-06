@@ -74,6 +74,14 @@ pub enum WalOp {
         table: String,
         policy: Policy,
     },
+    /// `CREATE [UNIQUE] INDEX … [USING btree]` (#134): an additive catalog fact
+    /// carrying the original statement text, re-parsed on replay (like a view);
+    /// the index entries are rebuilt from the rows. Dropped by [`WalOp::DropIndex`].
+    CreateBtreeIndex {
+        name: String,
+        table: String,
+        sql: String,
+    },
     /// `DROP POLICY <name> ON <table>` (Phase 7 RLS).
     DropPolicy {
         table: String,
@@ -115,6 +123,9 @@ const OP_DROP_VIEW: u8 = 13;
 const OP_CREATE_POLICY: u8 = 14;
 const OP_DROP_POLICY: u8 = 15;
 const OP_SET_RLS: u8 = 16;
+/// #134 B-tree index definition. Tags 17–31 are left free for other additive
+/// catalog facts landing in parallel (e.g. FK enforcement, #133).
+const OP_CREATE_BTREE_INDEX: u8 = 32;
 // #133 foreign-key ops. Deliberately numbered away from the dense 1..=16 run so
 // op tags added concurrently by other work cannot collide with them silently.
 const OP_ADD_FOREIGN_KEY: u8 = 40;
@@ -329,6 +340,12 @@ impl WalOp {
                 put_str(&mut b, table);
                 b.push(*enabled as u8);
             }
+            WalOp::CreateBtreeIndex { name, table, sql } => {
+                b.push(OP_CREATE_BTREE_INDEX);
+                put_str(&mut b, name);
+                put_str(&mut b, table);
+                put_str(&mut b, sql);
+            }
             WalOp::Commit => b.push(OP_COMMIT),
         }
         WalRecord::new(b)
@@ -362,6 +379,11 @@ impl WalOp {
 /// within the cyclomatic-complexity gate. Errors on an unknown tag.
 fn decode_catalog_op(tag: u8, c: &mut Cursor) -> Result<WalOp> {
     Ok(match tag {
+        OP_CREATE_BTREE_INDEX => WalOp::CreateBtreeIndex {
+            name: c.str()?,
+            table: c.str()?,
+            sql: c.str()?,
+        },
         OP_ALTER_DROP => WalOp::AlterDropColumn {
             table: c.str()?,
             column: c.str()?,
