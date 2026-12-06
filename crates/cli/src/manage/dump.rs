@@ -422,13 +422,14 @@ fn table_data(
 /// One value as a SQL literal both Twill and Postgres parse to the same value:
 /// integers bare; floats as quoted shortest round-trip text cast `::float8`
 /// (exact, and spells `NaN`/`Infinity`); `NUMERIC` as its exact decimal text
-/// (never via a float); text single-quoted with `''` (standard conforming
+/// (never via a float; `NaN`/`±Infinity` quoted and cast `::numeric`); text single-quoted with `''` (standard conforming
 /// strings); blobs as `'\x…'::bytea`; vectors as `'[…]'` (pgvector input).
 pub fn sql_literal(v: &Value) -> String {
     match v {
         Value::Null => "NULL".into(),
         Value::Int(i) => i.to_string(),
         Value::Real(f) => format!("{}::float8", quote_str(&real_text(*f))),
+        Value::Numeric(d) if !d.is_finite() => format!("{}::numeric", quote_str(&d.to_string())),
         Value::Numeric(d) => d.to_string(),
         Value::Text(s) => quote_str(s),
         Value::Blob(b) => format!("'\\x{}'::bytea", checksum::hex(b)),
@@ -796,6 +797,11 @@ mod tests {
         assert_eq!(sql_literal(&Value::Vector(vec![1.0, 0.5])), "'[1,0.5]'");
         let d = engine::Decimal::parse("12345678901234567890.10").unwrap();
         assert_eq!(sql_literal(&Value::Numeric(d)), "12345678901234567890.10");
+        // #155: the special values must not render as bare identifiers.
+        let nan = engine::Decimal::nan();
+        assert_eq!(sql_literal(&Value::Numeric(nan)), "'NaN'::numeric");
+        let ninf = engine::Decimal::infinity(true);
+        assert_eq!(sql_literal(&Value::Numeric(ninf)), "'-Infinity'::numeric");
     }
 
     #[test]

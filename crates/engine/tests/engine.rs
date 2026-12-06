@@ -226,7 +226,8 @@ fn aggregates_and_arithmetic() {
     assert_eq!(cell(&rs, 0, 1).as_deref(), Some("60"));
     assert_eq!(cell(&rs, 0, 2).as_deref(), Some("10"));
     assert_eq!(cell(&rs, 0, 3).as_deref(), Some("30"));
-    assert_eq!(cell(&rs, 0, 4).as_deref(), Some("20.0"));
+    // #156: avg over integers is exact NUMERIC under Postgres' division scale.
+    assert_eq!(cell(&rs, 0, 4).as_deref(), Some("20.0000000000000000"));
 
     let rs = db
         .query("SELECT x FROM m WHERE x >= 20 ORDER BY x")

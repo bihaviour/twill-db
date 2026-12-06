@@ -9,7 +9,7 @@ use crate::datapath;
 use crate::introspect::{self, Canned, SERVER_VERSION};
 use crate::protocol::{read_message, read_startup, Frontend, Out, Startup};
 use crate::reflect;
-use crate::types::{column_type_oid, encode_value, infer_column_oid, type_len, OID_TEXT};
+use crate::types::{encode_row, format_at, infer_column_oid, result_oid, type_len, OID_TEXT};
 use engine::{Connection, EngineError, EngineStatus, Value};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -273,7 +273,7 @@ impl Session {
             } => {
                 let oids = resolve_oids(oids, &columns, &rows);
                 crate::metrics::query_ok(rows.len());
-                self.send_rows(out, &columns, &oids, &rows, &[]);
+                self.send_rows(out, &columns, &oids, &rows);
                 out.command_complete(&tag);
                 Ok(())
             }
@@ -288,7 +288,7 @@ impl Session {
             Canned::SetConfig(calls) => match self.apply_set_config(&calls, &[]) {
                 Ok(m) => {
                     crate::metrics::query_ok(m.rows.len());
-                    self.send_rows(out, &m.columns, &m.oids, &m.rows, &[]);
+                    self.send_rows(out, &m.columns, &m.oids, &m.rows);
                     out.command_complete(&m.tag);
                     Ok(())
                 }
@@ -318,7 +318,7 @@ impl Session {
                         if !rs.columns.is_empty() {
                             let oids = engine_oids(&rs);
                             crate::metrics::query_ok(rs.rows.len());
-                            self.send_rows(out, &rs.columns, &oids, &rs.rows, &[]);
+                            self.send_rows(out, &rs.columns, &oids, &rs.rows);
                             out.command_complete(&format!("SELECT {}", rs.rows.len()));
                         } else {
                             crate::metrics::query_ok(0);
@@ -479,7 +479,7 @@ impl Session {
             .enumerate()
             .map(|(i, raw)| {
                 let oid = crate::params::effective_oid(&prep.param_oids, &prep.inferred_oids, i);
-                crate::params::decode_typed(raw, fmt_at(&param_formats, i), oid, i + 1)
+                crate::params::decode_typed(raw, format_at(&param_formats, i), oid, i + 1)
             })
             .collect();
         let values = match decoded {
@@ -598,16 +598,32 @@ impl Session {
         }
         let p = self.portals.get(&portal).unwrap();
         let m = p.materialized.as_ref().unwrap();
-        if m.has_rows {
-            for row in &m.rows {
-                let cols: Vec<Option<Vec<u8>>> = row
-                    .iter()
-                    .enumerate()
-                    .map(|(c, v)| encode_value(v, fmt_at(&p.result_formats, c)))
-                    .collect();
-                out.data_row(&cols);
+        // Encode every row against the advertised OIDs before sending any, so
+        // a value the requested binary type cannot carry is a clean error
+        // rather than a half-sent result with mismatched bytes (#158).
+        let encoded: Result<Vec<_>, String> = if m.has_rows {
+            m.rows
+                .iter()
+                .map(|row| encode_row(row, &m.oids, &p.result_formats))
+                .collect()
+        } else {
+            Ok(Vec::new())
+        };
+        let rows = match encoded {
+            Ok(rows) => rows,
+            Err(msg) => {
+                if let Some(p) = self.portals.get_mut(&portal) {
+                    p.materialized = None;
+                }
+                crate::metrics::query_err();
+                return self.fail(out, "42804", &msg);
             }
+        };
+        for cols in &rows {
+            out.data_row(cols);
         }
+        let p = self.portals.get(&portal).unwrap();
+        let m = p.materialized.as_ref().unwrap();
         crate::metrics::query_ok(if m.has_rows { m.rows.len() } else { 0 });
         out.command_complete(&m.tag);
         if !self.conn.in_transaction() {
@@ -1107,9 +1123,7 @@ impl Session {
             let columns: Vec<String> = (0..ncols)
                 .map(|c| st.column_name(c).unwrap_or("").to_string())
                 .collect();
-            let oids: Vec<i32> = (0..ncols)
-                .map(|c| st.column_type(c).map(column_type_oid).unwrap_or(OID_TEXT))
-                .collect();
+            let oids: Vec<i32> = (0..ncols).map(|c| result_oid(st.column_type(c))).collect();
             let mut rows = Vec::new();
             while st.step().map_err(|e| split_err(&e))? {
                 let row: Vec<Value> = (0..ncols)
@@ -1156,9 +1170,7 @@ impl Session {
             let columns = (0..nc)
                 .map(|c| st.column_name(c).unwrap_or("").to_string())
                 .collect();
-            let oids = (0..nc)
-                .map(|c| st.column_type(c).map(column_type_oid).unwrap_or(OID_TEXT))
-                .collect();
+            let oids = (0..nc).map(|c| result_oid(st.column_type(c))).collect();
             Ok(Some((columns, oids)))
         } else {
             Ok(None)
@@ -1167,21 +1179,12 @@ impl Session {
 
     // ---- shared result encoding -----------------------------------------
 
-    fn send_rows(
-        &self,
-        out: &mut Out,
-        columns: &[String],
-        oids: &[i32],
-        rows: &[Vec<Value>],
-        formats: &[i16],
-    ) {
-        out.row_description(&fields(columns, oids, formats));
+    /// Send a simple-protocol result: RowDescription + DataRows, all text.
+    fn send_rows(&self, out: &mut Out, columns: &[String], oids: &[i32], rows: &[Vec<Value>]) {
+        out.row_description(&fields(columns, oids, &[]));
         for row in rows {
-            let cols: Vec<Option<Vec<u8>>> = row
-                .iter()
-                .enumerate()
-                .map(|(c, v)| encode_value(v, fmt_at(formats, c)))
-                .collect();
+            // Text format cannot fail: only binary conversion refuses a value.
+            let cols = encode_row(row, oids, &[]).expect("text encoding is infallible");
             out.data_row(&cols);
         }
     }
@@ -1267,14 +1270,6 @@ fn param(params: &[(String, String)], key: &str) -> Option<String> {
 
 /// Result/parameter format code at index `i`: empty => all text; len 1 => that
 /// code for all columns; otherwise per-index.
-fn fmt_at(formats: &[i16], i: usize) -> i16 {
-    match formats.len() {
-        0 => 0,
-        1 => formats[0],
-        _ => *formats.get(i).unwrap_or(&0),
-    }
-}
-
 fn param_oids_for(p: &Prepared) -> Vec<i32> {
     let base = if p.param_oids.len() == p.nparams {
         p.param_oids.clone()
@@ -1309,7 +1304,7 @@ fn fields(columns: &[String], oids: &[i32], formats: &[i16]) -> Vec<(String, i32
         .enumerate()
         .map(|(c, name)| {
             let oid = oids.get(c).copied().unwrap_or(OID_TEXT);
-            (name.clone(), oid, type_len(oid), fmt_at(formats, c))
+            (name.clone(), oid, type_len(oid), format_at(formats, c))
         })
         .collect()
 }
@@ -1317,12 +1312,7 @@ fn fields(columns: &[String], oids: &[i32], formats: &[i16]) -> Vec<(String, i32
 /// OIDs from the engine's declared column types (accurate even for 0 rows).
 fn engine_oids(rs: &engine::ResultSet) -> Vec<i32> {
     (0..rs.columns.len())
-        .map(|c| {
-            rs.types
-                .get(c)
-                .map(|t| column_type_oid(*t))
-                .unwrap_or(OID_TEXT)
-        })
+        .map(|c| result_oid(rs.types.get(c).copied()))
         .collect()
 }
 
