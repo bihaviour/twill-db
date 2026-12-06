@@ -779,17 +779,25 @@ fn run_experiment(exp: Experiment, opts: &Opts) -> Result<Report, BenchError> {
         conflicts += t.conflicts;
     }
 
-    // Negative-test hook (V-1): fold one pathological sample into the Exp-1
+    // Real commits, counted before any injected (synthetic) sample below.
+    let commits = merged.count();
+
+    // Negative-test hook (V-1): fold pathological samples into the Exp-1
     // distribution so the stall gate has an unambiguous tail to fire on — a
     // multi-thousand-× spike, far above the worst real tail a loaded host
     // produces, so the negative test stays well separated from clean-run jitter.
     // Off in every real run (no `--inject-fault stall`).
     if matches!(exp, Experiment::LatencyFloor) && opts.inject_fault == Some(Fault::Stall) {
         let p50 = merged.value_at_quantile(0.50).max(1);
-        merged.record(p50.saturating_mul(5000));
+        // Enough spike samples to land at/above p999 whatever the run size:
+        // one sample only reaches p999 while the run has < ~1000 commits, so
+        // a faster engine (more commits per window) silently hid it. ≥ 0.2%
+        // of the distribution keeps the gate's input unambiguous.
+        let spikes = merged.count() / 500 + 1;
+        for _ in 0..spikes {
+            merged.record(p50.saturating_mul(5000));
+        }
     }
-
-    let commits = merged.count();
 
     // Exp-1 stall acceptance gate (V-1): the p999/p50 ratio, reported always and
     // (when `--max-stall-ratio` is set) gating the exit code.
