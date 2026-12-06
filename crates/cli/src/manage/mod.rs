@@ -25,6 +25,7 @@
 //! `file://` database without spawning a process or capturing stdout.
 
 mod branch;
+mod erasure;
 mod gentypes;
 mod migrate;
 mod render;
@@ -347,11 +348,17 @@ fn apply_seed_file(conn: &mut Conn, file: &str) -> CmdResult {
 /// database's shape and fixtures. Destructive, so a non-empty database requires
 /// `--force` (spec 19 safe-by-default).
 fn cmd_db(args: &[String]) -> CmdResult {
-    let sub = positional(args, 0, "a `db` subcommand (only `reset` is supported)")?;
-    if sub != "reset" {
-        return Err(Usage(format!(
-            "unknown `db` subcommand '{sub}' (only `reset` is supported)"
-        )));
+    let sub = positional(args, 0, "a `db` subcommand (reset|purge|verify-erased)")?;
+    // #139: physical erasure & history retention.
+    match sub {
+        "purge" => return erasure::purge(&args[1..]),
+        "verify-erased" => return erasure::verify(&args[1..]),
+        "reset" => {}
+        _ => {
+            return Err(Usage(format!(
+                "unknown `db` subcommand '{sub}' (reset|purge|verify-erased)"
+            )))
+        }
     }
     // positional 0 is `reset`; the url is positional 1.
     let url = positional(args, 1, "<url>")?;
@@ -603,6 +610,9 @@ pub fn print_manage_help() {
          \x20 twilldb branch list <url>               list branches\n\
          \x20 twilldb branch delete <url> <id>        delete a branch\n\
          \x20 twilldb db reset <url> [--seed f] [--force]   drop, re-migrate, re-seed\n\
+         \x20 twilldb db purge <url> --retention 30d     erase history older than 30 days\n\
+         \x20     (or --all-history / --lsn n; [--drop-expired-branches])\n\
+         \x20 twilldb db verify-erased <url> --text s    prove a value is stored nowhere\n\
          \x20 twilldb schema dump <url>               print reconstructed CREATE TABLE DDL\n\
          \x20 twilldb serve <url> [--listen H:P]      run the engine behind pgwire\n\
          \n\

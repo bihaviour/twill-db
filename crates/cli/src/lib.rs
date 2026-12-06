@@ -366,6 +366,7 @@ fn print_help() {
          \x20 twilldb seed|stats <url>       run a seed script / show stats\n\
          \x20 twilldb branch create|list|delete   manage copy-on-write branches\n\
          \x20 twilldb db reset <url>         drop, re-migrate, and re-seed a database\n\
+         \x20 twilldb db purge|verify-erased   erase old history (GDPR) / prove a value is gone\n\
          \x20 twilldb schema dump <url>      print reconstructed CREATE TABLE DDL\n\
          \x20 twilldb serve <url>            run the engine behind a Postgres-wire listener\n\
          <url> is file:// (embedded — the CLI is the single writer, so use it on a\n\
