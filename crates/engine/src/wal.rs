@@ -7,7 +7,7 @@
 //! the group, stamping every produced row version with the marker's commit LSN.
 //! Records after the last marker (an incomplete transaction) are discarded.
 
-use crate::catalog::{Column, ForeignKey, Policy, PolicyCommand, TableSchema};
+use crate::catalog::{Column, FkAction, ForeignKey, Policy, PolicyCommand, TableSchema};
 use crate::error::{EngineError, Result};
 use crate::value::{ColumnType, Value};
 use crate::vector::{IndexDef, IndexParams, Metric};
@@ -84,6 +84,18 @@ pub enum WalOp {
         table: String,
         enabled: bool,
     },
+    /// `ALTER TABLE <table> ADD [CONSTRAINT] FOREIGN KEY …` (#133): an additive
+    /// catalog fact; the existing rows were validated before it was logged.
+    AddForeignKey {
+        table: String,
+        fk: ForeignKey,
+    },
+    /// `ALTER TABLE <table> DROP CONSTRAINT <name>` (#133; foreign keys), also
+    /// emitted by `DROP TABLE … CASCADE` for each referencing constraint.
+    DropConstraint {
+        table: String,
+        name: String,
+    },
     Commit,
 }
 
@@ -103,6 +115,10 @@ const OP_DROP_VIEW: u8 = 13;
 const OP_CREATE_POLICY: u8 = 14;
 const OP_DROP_POLICY: u8 = 15;
 const OP_SET_RLS: u8 = 16;
+// #133 foreign-key ops. Deliberately numbered away from the dense 1..=16 run so
+// op tags added concurrently by other work cannot collide with them silently.
+const OP_ADD_FOREIGN_KEY: u8 = 40;
+const OP_DROP_CONSTRAINT: u8 = 41;
 
 impl WalOp {
     pub fn encode(&self) -> WalRecord {
@@ -171,9 +187,38 @@ impl WalOp {
                         put_str(&mut b, col);
                     }
                 }
+                // #133: per-FK referential actions follow the 6D extras, parallel
+                // to the FK section. A record written before #133 ends after the
+                // uniques; decode treats that as `NO ACTION` for every FK.
+                put_u32(&mut b, schema.foreign_keys.len() as u32);
+                for fk in &schema.foreign_keys {
+                    b.push(fk.on_delete.tag());
+                    b.push(fk.on_update.tag());
+                }
             }
             WalOp::DropTable { name } => {
                 b.push(OP_DROP);
+                put_str(&mut b, name);
+            }
+            WalOp::AddForeignKey { table, fk } => {
+                b.push(OP_ADD_FOREIGN_KEY);
+                put_str(&mut b, table);
+                put_str(&mut b, &fk.name);
+                put_str(&mut b, &fk.foreign_table);
+                put_u32(&mut b, fk.columns.len() as u32);
+                for c in &fk.columns {
+                    put_str(&mut b, c);
+                }
+                put_u32(&mut b, fk.foreign_columns.len() as u32);
+                for c in &fk.foreign_columns {
+                    put_str(&mut b, c);
+                }
+                b.push(fk.on_delete.tag());
+                b.push(fk.on_update.tag());
+            }
+            WalOp::DropConstraint { table, name } => {
+                b.push(OP_DROP_CONSTRAINT);
+                put_str(&mut b, table);
                 put_str(&mut b, name);
             }
             WalOp::CreateIndex { def } => {
@@ -344,6 +389,11 @@ fn decode_catalog_op(tag: u8, c: &mut Cursor) -> Result<WalOp> {
             table: c.str()?,
             enabled: c.u8()? != 0,
         },
+        OP_ADD_FOREIGN_KEY => decode_add_foreign_key(c)?,
+        OP_DROP_CONSTRAINT => WalOp::DropConstraint {
+            table: c.str()?,
+            name: c.str()?,
+        },
         other => return Err(EngineError::internal(format!("bad WAL op tag {other}"))),
     })
 }
@@ -352,8 +402,9 @@ fn decode_catalog_op(tag: u8, c: &mut Cursor) -> Result<WalOp> {
 fn decode_create(c: &mut Cursor) -> Result<WalOp> {
     let name = c.str()?;
     let mut columns = decode_columns(c)?;
-    let foreign_keys = decode_foreign_keys(c)?;
+    let mut foreign_keys = decode_foreign_keys(c)?;
     let (checks, uniques) = decode_table_extras(c, &mut columns)?;
+    decode_fk_actions(c, &mut foreign_keys)?;
     Ok(WalOp::CreateTable {
         schema: TableSchema {
             name,
@@ -508,9 +559,52 @@ fn decode_foreign_keys(c: &mut Cursor) -> Result<Vec<ForeignKey>> {
             columns,
             foreign_table,
             foreign_columns,
+            // Overwritten by the trailing #133 action section when present.
+            on_delete: FkAction::NoAction,
+            on_update: FkAction::NoAction,
         });
     }
     Ok(foreign_keys)
+}
+
+/// Decode an `AddForeignKey` op body (#133): table + one FK with its actions.
+fn decode_add_foreign_key(c: &mut Cursor) -> Result<WalOp> {
+    let table = c.str()?;
+    let name = c.str()?;
+    let foreign_table = c.str()?;
+    let columns = decode_str_list(c)?;
+    let foreign_columns = decode_str_list(c)?;
+    let on_delete = FkAction::from_tag(c.u8()?);
+    let on_update = FkAction::from_tag(c.u8()?);
+    Ok(WalOp::AddForeignKey {
+        table,
+        fk: ForeignKey {
+            name,
+            columns,
+            foreign_table,
+            foreign_columns,
+            on_delete,
+            on_update,
+        },
+    })
+}
+
+/// Decode the #133 per-FK action section, if present. A record written before
+/// #133 is exhausted here, leaving every FK at its `NO ACTION` default.
+fn decode_fk_actions(c: &mut Cursor, fks: &mut [ForeignKey]) -> Result<()> {
+    if c.at_end() {
+        return Ok(());
+    }
+    let n = c.u32()? as usize;
+    for i in 0..n {
+        let on_delete = FkAction::from_tag(c.u8()?);
+        let on_update = FkAction::from_tag(c.u8()?);
+        if let Some(fk) = fks.get_mut(i) {
+            fk.on_delete = on_delete;
+            fk.on_update = on_update;
+        }
+    }
+    Ok(())
 }
 
 /// Decode a count-prefixed list of strings.

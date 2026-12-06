@@ -97,6 +97,11 @@ db.query("SELECT id, body FROM notes");        // sees only row 1 — the base n
 </section>
 
 <section>
+<h2>Branches and history purges</h2>
+<p>A branch reads its parent's history up to its fork point, so it cannot outlive that history. When a <a href="erasure.html">history purge</a> erases history past a branch's fork point, the branch has <em>expired</em>: the purge refuses while it exists, or deletes it when run with <code>--drop-expired-branches</code>. A branch forked at or after the purge horizon keeps working unchanged. Branching below the history floor is refused.</p>
+</section>
+
+<section>
 <h2>Backend-agnostic by design</h2>
 <p>Branching lives at the storage seam, so the <em>same</em> copy-on-write semantics serve every backend with no per-backend branch logic. Only the overlay's physical home differs:</p>
 <div class="table-wrap">

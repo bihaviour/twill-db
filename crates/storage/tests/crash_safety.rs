@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use twill_storage::{
     block_on, FaultKind, FaultMode, FaultObjectStore, FaultPlan, FsObjectStore, Lsn,
-    MemObjectStore, ObjectConfig, ObjectStorage, ObjectStore, Storage, WalRecord, WriterId,
+    MemObjectStore, ObjectConfig, ObjectStorage, ObjectStore, PageId, Storage, WalRecord, WriterId,
 };
 
 const PREFIX: &str = "db/crash/";
@@ -266,4 +266,207 @@ fn exp4b_acked_commit_survives_crash_before_flush() {
         );
     }
     assert!(block_on(s.durable_lsn()).unwrap().0 >= acked.last().unwrap().1);
+}
+
+// ---- #139: a crash anywhere inside an erasure purge -------------------------
+//
+// The purge rewrites durable history, so it gets the same gate as the commit
+// path: a fault fires at the N-th occurrence of every object-client operation
+// kind the purge issues (before or after the op takes effect), the handle is
+// dropped (== kill -9), the same durable store is reopened, and the oracle
+// asserts recovery sees EXACTLY the complete pre-purge history or EXACTLY the
+// complete post-purge history (base image + every acked record above the
+// horizon, byte-intact at its LSN) — never a mix, never an acked loss. A re-run
+// purge must then finish the job: no purged byte left in any stored object.
+
+const PURGE_BASE: [&[u8]; 2] = [b"purge-base-x", b"purge-base-y"];
+const PURGED: [&[u8]; 4] = [
+    b"secret-one@example.com",
+    b"secret-two@example.com",
+    b"page-secret@example.com",
+    b"old-secret@example.com",
+];
+
+fn w(b: &[u8]) -> WalRecord {
+    WalRecord::new(b.to_vec())
+}
+
+fn page(b: &[u8]) -> Vec<u8> {
+    let mut v = vec![0u8; 64];
+    v[..b.len()].copy_from_slice(b);
+    v
+}
+
+type History = Vec<(u64, Vec<u8>)>;
+
+fn history(s: &dyn Storage) -> History {
+    block_on(s.scan_wal(Lsn(0)))
+        .expect("scan_wal")
+        .into_iter()
+        .map(|e| (e.lsn.0, e.record.bytes))
+        .collect()
+}
+
+/// Seed a history whose horizon straddles a batch and is surrounded by pages;
+/// with `second_round`, an earlier purge already left a checkpoint behind.
+/// Returns the purge horizon.
+fn seed_purge_history(store: Arc<dyn ObjectStore>, second_round: bool) -> u64 {
+    let s = ObjectStorage::with_store(store, PREFIX, ObjectConfig::default()).unwrap();
+    let t = block_on(s.acquire_fence(WriterId(1))).unwrap();
+    if second_round {
+        block_on(s.append_wal(&t, &[w(PURGED[3]), w(b"old-c")])).unwrap();
+        let h0 = block_on(s.append_wal(&t, &[w(b"old-h")])).unwrap();
+        block_on(s.purge_history(&t, h0, &[w(b"purge-base-0")])).unwrap();
+    }
+    block_on(s.append_wal(&t, &[w(PURGED[0]), w(b"c1")])).unwrap();
+    block_on(s.put_page(&t, PageId(7), &page(PURGED[2]))).unwrap();
+    // The horizon is the middle record of this batch (a straddling slot).
+    let l = block_on(s.append_wal(&t, &[w(PURGED[1]), w(b"h-commit"), w(b"kept-0")])).unwrap();
+    block_on(s.append_wal(&t, &[w(b"kept-1")])).unwrap();
+    block_on(s.put_page(&t, PageId(8), &page(b"page-kept"))).unwrap();
+    block_on(s.append_wal(&t, &[w(b"kept-2")])).unwrap();
+    l.0 - 1
+}
+
+/// One crash-inside-purge cycle. Returns whether the fault fired (false once
+/// `fire_at` exceeds the number of `kind` operations the purge issues).
+fn purge_crash_cycle(
+    label: &str,
+    second_round: bool,
+    kind: FaultKind,
+    fire_at: u64,
+    mode: FaultMode,
+    durable: impl Fn() -> Arc<dyn ObjectStore>,
+) -> bool {
+    let h = seed_purge_history(durable(), second_round);
+    let reopen = || ObjectStorage::with_store(durable(), PREFIX, ObjectConfig::default()).unwrap();
+    let pre = history(&reopen());
+    let mut post: History = PURGE_BASE
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (h - 1 + i as u64, b.to_vec()))
+        .collect();
+    post.extend(pre.iter().filter(|(l, _)| *l > h).cloned());
+    let head = pre.last().unwrap().0;
+    let base: Vec<WalRecord> = PURGE_BASE.iter().map(|b| w(b)).collect();
+    let ctx = format!("{label} round2={second_round} {kind:?}@{fire_at} {mode:?}");
+
+    // ---- the crash run -----------------------------------------------------
+    let (ok, fired) = {
+        let fault = FaultObjectStore::new(durable());
+        let s = ObjectStorage::with_store(
+            fault.clone() as Arc<dyn ObjectStore>,
+            PREFIX,
+            ObjectConfig::default(),
+        )
+        .unwrap();
+        let t = block_on(s.acquire_fence(WriterId(2))).unwrap();
+        fault.arm(FaultPlan {
+            kind,
+            fire_at,
+            mode,
+        });
+        let ok = block_on(s.purge_history(&t, Lsn(h), &base)).is_ok();
+        (ok, fault.fired())
+    };
+
+    // ---- the recovery oracle -----------------------------------------------
+    let s = reopen();
+    let got = history(&s);
+    assert!(
+        got == pre || got == post,
+        "{ctx}: recovered a half-purged history:\n got {got:?}\n pre {pre:?}\n post {post:?}"
+    );
+    if ok {
+        assert_eq!(got, post, "{ctx}: an acked purge must be durable");
+    }
+    assert!(
+        block_on(s.durable_lsn()).unwrap().0 >= head,
+        "{ctx}: head lost"
+    );
+    assert!(
+        block_on(s.get_commit_lsn()).unwrap().0 >= head,
+        "{ctx}: commit lost"
+    );
+
+    // ---- a re-run finishes the job -----------------------------------------
+    let t = block_on(s.acquire_fence(WriterId(3))).unwrap();
+    block_on(s.purge_history(&t, Lsn(h), &base)).unwrap_or_else(|e| panic!("{ctx}: re-run: {e}"));
+    assert_eq!(history(&s), post, "{ctx}: re-run result");
+    for needle in PURGED {
+        let scan = block_on(s.scan_for_bytes(needle)).unwrap();
+        assert!(
+            scan.matches.is_empty(),
+            "{ctx}: {:?} still stored in {:?}",
+            String::from_utf8_lossy(needle),
+            scan.matches
+        );
+    }
+    assert!(!block_on(s.scan_for_bytes(b"kept-2"))
+        .unwrap()
+        .matches
+        .is_empty());
+    let next = block_on(s.append_wal(&t, &[w(b"after")])).unwrap();
+    assert_eq!(next.0, head + 1, "{ctx}: LSNs continue gap-free");
+    drop(s);
+    assert_eq!(history(&reopen()).last().unwrap().0, head + 1, "{ctx}");
+    fired
+}
+
+const PURGE_FAULT_KINDS: [FaultKind; 5] = [
+    FaultKind::Get,
+    FaultKind::List,
+    FaultKind::Put,
+    FaultKind::PutIfAbsent,
+    FaultKind::Delete,
+];
+
+#[test]
+fn exp4_purge_crash_sweep_mem() {
+    let mut cycles = 0;
+    for second_round in [false, true] {
+        for kind in PURGE_FAULT_KINDS {
+            for mode in [FaultMode::BeforeOp, FaultMode::AfterOp] {
+                for fire_at in 1..=200u64 {
+                    let store: Arc<MemObjectStore> = Arc::new(MemObjectStore::new());
+                    let durable = move || store.clone() as Arc<dyn ObjectStore>;
+                    cycles += 1;
+                    if !purge_crash_cycle("mem", second_round, kind, fire_at, mode, durable) {
+                        break; // past the purge's last op of this kind
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        cycles > 40,
+        "the sweep must exercise the purge's op sequence"
+    );
+}
+
+#[test]
+fn exp4_purge_crash_sweep_fs() {
+    // The durable floor, attacking the mutating ops (the commit point is a PUT,
+    // the cleanup is PUTs + DELETEs) across the full op sequence.
+    for second_round in [false, true] {
+        for kind in [FaultKind::Put, FaultKind::Delete] {
+            for mode in [FaultMode::BeforeOp, FaultMode::AfterOp] {
+                for fire_at in 1..=64u64 {
+                    let root = unique_root("purge");
+                    let durable = {
+                        let root = root.clone();
+                        move || {
+                            Arc::new(FsObjectStore::open(&root).expect("fs store"))
+                                as Arc<dyn ObjectStore>
+                        }
+                    };
+                    let fired = purge_crash_cycle("fs", second_round, kind, fire_at, mode, durable);
+                    let _ = std::fs::remove_dir_all(&root);
+                    if !fired {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }

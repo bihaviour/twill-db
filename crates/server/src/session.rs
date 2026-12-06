@@ -1359,6 +1359,24 @@ fn describe_error(e: &EngineError) -> (&'static str, String) {
         // A lost-writer step-down whose durability is unconfirmed: retry-able.
         EngineStatus::ErrStorage if msg.starts_with("durability unconfirmed") => "40001",
         EngineStatus::ErrSql if is_unsupported(msg) => "0A000", // feature_not_supported
+        // Foreign-key DDL (#133): duplicate_table for a RENAME onto an existing
+        // relation, dependent_objects_still_exist for a DROP of a referenced
+        // table/column, invalid_foreign_key for a reference to a non-unique key.
+        EngineStatus::ErrSql
+            if msg.starts_with("relation \"") && msg.ends_with("already exists") =>
+        {
+            "42P07"
+        }
+        EngineStatus::ErrSql
+            if msg.starts_with("cannot drop") && msg.contains("other objects depend on it") =>
+        {
+            "2BP01"
+        }
+        EngineStatus::ErrSql
+            if msg.starts_with("there is no unique constraint matching given keys") =>
+        {
+            "42830"
+        }
         // windowing_error: a window call outside the select list / ORDER BY, or
         // nested inside another window (#138).
         EngineStatus::ErrSql
@@ -1385,10 +1403,15 @@ fn describe_error(e: &EngineError) -> (&'static str, String) {
 }
 
 /// The precise SQLSTATE for an engine constraint error, matched on the fixed
-/// message texts `exec.rs` raises. The engine does not enforce foreign keys
-/// (metadata only), so `23503` never arises.
+/// message texts `exec.rs` / `fk.rs` raise (foreign keys are enforced since #133,
+/// with Postgres' own message texts).
 fn constraint_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with("UNIQUE constraint failed") {
+    if (msg.starts_with("insert or update on table")
+        || msg.starts_with("update or delete on table"))
+        && msg.contains("violates foreign key constraint")
+    {
+        "23503" // foreign_key_violation
+    } else if msg.starts_with("UNIQUE constraint failed") {
         "23505" // unique_violation (PRIMARY KEY or UNIQUE)
     } else if msg.starts_with("NOT NULL constraint failed") {
         "23502" // not_null_violation

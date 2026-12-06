@@ -389,6 +389,24 @@ impl Controller {
         }
     }
 
+    /// Run a history-retention purge (#139) on `url`'s engine instance: the
+    /// scheduler hook for GDPR-style erasure. It runs *inside* the instance that
+    /// already holds the writer fence (cold-starting it if needed, exactly like a
+    /// connection would), so it never races a live writer into split-brain; the
+    /// lease it takes keeps the instance Active for the duration and lets it idle
+    /// out normally afterwards. The controller still owns no durable state and no
+    /// timer of its own — an external scheduler (cron / Cloud Scheduler) calls
+    /// this at its retention cadence; see [`engine::PurgeHorizon::Retention`]
+    /// for how the cadence bounds the erasure window.
+    pub fn purge_history(
+        &self,
+        url: &str,
+        opts: engine::PurgeOptions,
+    ) -> Result<engine::PurgeReport, EngineError> {
+        let lease = self.start(url)?;
+        lease.database().purge_history(opts)
+    }
+
     /// Current lifecycle state of `url`, or `None` if never started.
     pub fn status(&self, url: &str) -> Option<LifecycleState> {
         self.inner

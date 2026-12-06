@@ -131,6 +131,11 @@ pub struct Database {
     /// Set once a lease renewal observes that a newer writer fenced us; commits
     /// then fail fast (the storage append would reject them anyway).
     fenced: AtomicBool,
+    /// Set once this process purged history (#139): the in-memory store may
+    /// still hold row versions the purge erased from durable storage, so vector
+    /// page checkpoints — which would copy them back out — are suppressed until
+    /// the next open rebuilds the store from the purged log.
+    pub(crate) purged: AtomicBool,
     /// VH-1 observability: vector indexes warmed from a page checkpoint (rather
     /// than rebuilt from the rows) on this database's cold open. Purely a counter
     /// for tests / stats; the warm result is identical either way.
@@ -263,6 +268,7 @@ impl Database {
                 url: url.to_string(),
                 branch: None,
                 fenced: AtomicBool::new(false),
+                purged: AtomicBool::new(false),
                 index_pages_loaded: AtomicU64::new(loaded),
                 read_only: false,
             })
@@ -295,6 +301,7 @@ impl Database {
                 url: url.to_string(),
                 branch: Some(branch),
                 fenced: AtomicBool::new(false),
+                purged: AtomicBool::new(false),
                 index_pages_loaded: AtomicU64::new(loaded),
                 read_only: false,
             })
@@ -337,6 +344,7 @@ impl Database {
             fenced: AtomicBool::new(false),
             index_pages_loaded: AtomicU64::new(loaded),
             read_only: true,
+            purged: AtomicBool::new(false),
         }))
     }
 
@@ -355,6 +363,9 @@ impl Database {
     /// Best-effort: any failure (an unpageable graph, a storage error) leaves the
     /// WAL-derived rebuild path as the source of truth.
     pub(crate) fn checkpoint_vector_index(&self, name: &str, reflected_lsn: u64) {
+        if self.purged.load(Ordering::SeqCst) {
+            return; // see `Database::purged` (#139)
+        }
         let frames = self
             .store
             .read()
@@ -456,6 +467,17 @@ impl Database {
     /// True once a lease renewal observed this writer was fenced by a newer one.
     pub fn is_fenced(&self) -> bool {
         self.fenced.load(Ordering::SeqCst)
+    }
+
+    /// Whether branch `id` of this database is open in this process (#139: an
+    /// expired branch must not be deleted under a live handle).
+    pub(crate) fn branch_is_open(&self, id: BranchId) -> bool {
+        let key = format!("{}#branch={}", self.key, id.0);
+        registry()
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|w| w.strong_count() > 0)
     }
 }
 
@@ -567,7 +589,7 @@ fn load_index_pages(
     crate::vector::VectorIndex::from_page_frames(def.clone(), &frames)
 }
 
-fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
+pub(crate) fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
     match op {
         WalOp::CreateTable { schema } => store.replay_create(schema),
         WalOp::DropTable { name } => store.replay_drop(&name),
@@ -602,6 +624,11 @@ fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
             store.drop_policy(&table, &name);
         }
         WalOp::SetRls { table, enabled } => store.set_rls(&table, enabled),
+        // Foreign-key catalog facts (#133). Replay never re-runs referential
+        // actions: cascaded row effects were logged as ordinary row ops.
+        op @ (WalOp::AddForeignKey { .. } | WalOp::DropConstraint { .. }) => {
+            apply_alter(store, &op)
+        }
         WalOp::Commit => {}
     }
 }
@@ -620,9 +647,19 @@ pub(crate) fn apply_alter(store: &mut Store, op: &WalOp) {
             store.add_column(table, column.clone(), fill);
         }
         WalOp::AlterDropColumn { table, column } => store.drop_column(table, column),
-        WalOp::AlterRenameColumn { table, from, to } => store.rename_column(table, from, to),
-        WalOp::AlterRenameTable { table, to } => store.rename_table(table, to),
+        WalOp::AlterRenameColumn { table, from, to } => {
+            store.rename_column(table, from, to);
+            crate::fk::rename_column_refs(store, table, from, to);
+        }
+        WalOp::AlterRenameTable { table, to } => {
+            store.rename_table(table, to);
+            crate::fk::rename_table_refs(store, table, to);
+        }
         WalOp::SetRls { table, enabled } => store.set_rls(table, *enabled),
+        WalOp::AddForeignKey { table, fk } => crate::fk::add_constraint(store, table, fk.clone()),
+        WalOp::DropConstraint { table, name } => {
+            crate::fk::drop_constraint(store, table, name);
+        }
         _ => {}
     }
 }

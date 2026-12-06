@@ -4,7 +4,7 @@
 //! DML + queries + transaction control); anything outside it is rejected with
 //! `ENGINE_ERR_SQL` rather than silently mis-parsed.
 
-use crate::catalog::PolicyCommand;
+use crate::catalog::{FkAction, PolicyCommand};
 use crate::decimal::{check_typmod, Decimal};
 use crate::error::{EngineError, Result};
 use crate::lex::{lex, Tok};
@@ -39,6 +39,9 @@ pub enum Stmt {
     DropTable {
         name: String,
         if_exists: bool,
+        /// `DROP TABLE … CASCADE` (#133): also drop the foreign-key constraints
+        /// of other tables that reference it (the referencing tables stay).
+        cascade: bool,
     },
     CreateIndex {
         name: String,
@@ -198,6 +201,8 @@ pub struct ColumnSpec {
     /// An inline `REFERENCES <table>[(<col>)]` constraint: the referenced table
     /// and, optionally, the referenced column (defaulting to its primary key).
     pub references: Option<(String, Option<String>)>,
+    /// The inline reference's `(ON DELETE, ON UPDATE)` actions (#133).
+    pub ref_actions: (FkAction, FkAction),
 }
 
 /// One `ALTER TABLE` action (stage 6D). Transactional like all DDL (#136).
@@ -217,6 +222,13 @@ pub enum AlterAction {
     },
     /// `{ENABLE|DISABLE} ROW LEVEL SECURITY` (Phase 7 RLS).
     SetRls(bool),
+    /// `ADD [CONSTRAINT n] FOREIGN KEY (…) REFERENCES …` (#133).
+    AddForeignKey(ForeignKeySpec),
+    /// `DROP CONSTRAINT [IF EXISTS] n` (#133; foreign keys only).
+    DropConstraint {
+        name: String,
+        if_exists: bool,
+    },
 }
 
 /// A foreign key as parsed from `CREATE TABLE` (inline or table-level). The
@@ -228,6 +240,8 @@ pub struct ForeignKeySpec {
     pub columns: Vec<String>,
     pub foreign_table: String,
     pub foreign_columns: Vec<String>,
+    pub on_delete: FkAction,
+    pub on_update: FkAction,
 }
 
 #[derive(Debug, Clone)]
@@ -1213,6 +1227,8 @@ impl Parser {
                         columns: vec![col.name.clone()],
                         foreign_table: ft,
                         foreign_columns: fc.into_iter().collect(),
+                        on_delete: col.ref_actions.0,
+                        on_update: col.ref_actions.1,
                     });
                 }
                 if let Some(c) = &col.check_sql {
@@ -1247,15 +1263,9 @@ impl Parser {
         let _ = self.eat_kw("if") && self.eat_kw("exists");
         let table = self.ident()?;
         let action = if self.eat_kw("add") {
-            let _ = self.eat_kw("column");
-            AlterAction::AddColumn(self.column_spec()?)
+            self.alter_add()?
         } else if self.eat_kw("drop") {
-            let _ = self.eat_kw("column");
-            let if_exists = self.eat_kw("if") && self.eat_kw("exists");
-            AlterAction::DropColumn {
-                name: self.ident()?,
-                if_exists,
-            }
+            self.alter_drop()?
         } else if self.eat_kw("rename") {
             if self.eat_kw("to") {
                 AlterAction::RenameTable { to: self.ident()? }
@@ -1286,6 +1296,34 @@ impl Parser {
         Ok(Stmt::AlterTable { table, action })
     }
 
+    /// `ALTER TABLE … ADD`: a column, or a foreign-key constraint (#133).
+    fn alter_add(&mut self) -> Result<AlterAction> {
+        if self.is_kw("constraint") || self.is_kw("foreign") {
+            return self.alter_add_constraint();
+        }
+        let _ = self.eat_kw("column");
+        Ok(AlterAction::AddColumn(self.column_spec()?))
+    }
+
+    /// `ALTER TABLE … DROP`: `CONSTRAINT [IF EXISTS] n` (#133) or `[COLUMN]
+    /// [IF EXISTS] c`.
+    fn alter_drop(&mut self) -> Result<AlterAction> {
+        if self.eat_kw("constraint") {
+            let if_exists = self.eat_kw("if") && self.eat_kw("exists");
+            let name = self.ident()?;
+            // `RESTRICT` is the default; `CASCADE` has nothing further to drop
+            // for a foreign key, so both are accepted.
+            let _ = self.eat_kw("restrict") || self.eat_kw("cascade");
+            return Ok(AlterAction::DropConstraint { name, if_exists });
+        }
+        let _ = self.eat_kw("column");
+        let if_exists = self.eat_kw("if") && self.eat_kw("exists");
+        Ok(AlterAction::DropColumn {
+            name: self.ident()?,
+            if_exists,
+        })
+    }
+
     fn column_spec(&mut self) -> Result<ColumnSpec> {
         let name = self.ident()?;
         // Optional type name (one or more words, optional (n) / (n,m)). SERIAL
@@ -1309,6 +1347,7 @@ impl Parser {
         let mut not_null = false;
         let mut unique = false;
         let mut references = None;
+        let mut ref_actions = (FkAction::NoAction, FkAction::NoAction);
         let mut default_sql = None;
         let mut check_sql = None;
         loop {
@@ -1335,6 +1374,7 @@ impl Parser {
                 check_sql = Some(self.capture_paren_expr_sql()?);
             } else if self.eat_kw("references") {
                 references = Some(self.references_target()?);
+                ref_actions = self.ref_actions()?;
             } else if self.eat_kw("collate") {
                 let _ = self.ident()?; // collation name accepted and ignored
             } else if self.eat_kw("generated") {
@@ -1353,6 +1393,7 @@ impl Parser {
             default_sql,
             check_sql,
             references,
+            ref_actions,
         })
     }
 
@@ -1387,6 +1428,93 @@ impl Parser {
         Ok((table, column))
     }
 
+    /// The optional clauses after a `REFERENCES` target (#133): `MATCH SIMPLE`,
+    /// `ON DELETE <action>`, `ON UPDATE <action>` in any order, plus the
+    /// non-deferrable spellings. Returns `(on_delete, on_update)`, defaulting to
+    /// `NO ACTION`. `MATCH FULL`/`PARTIAL` and deferrable constraints are
+    /// rejected as unsupported rather than silently weakened.
+    fn ref_actions(&mut self) -> Result<(FkAction, FkAction)> {
+        let mut on_delete = FkAction::NoAction;
+        let mut on_update = FkAction::NoAction;
+        loop {
+            if self.eat_kw("match") {
+                if !self.eat_kw("simple") {
+                    return Err(EngineError::sql(
+                        "foreign key MATCH FULL / MATCH PARTIAL is not supported (MATCH SIMPLE only)",
+                    ));
+                }
+            } else if self.is_kw("on") {
+                let is_delete = self.next_is_kw("delete");
+                if !is_delete && !self.next_is_kw("update") {
+                    break;
+                }
+                self.bump();
+                self.bump();
+                let action = self.fk_action()?;
+                if is_delete {
+                    on_delete = action;
+                } else {
+                    on_update = action;
+                }
+            } else if self.is_kw("not") && self.next_is_kw("deferrable") {
+                self.bump();
+                self.bump();
+            } else if self.is_kw("deferrable") {
+                return Err(EngineError::sql(
+                    "DEFERRABLE foreign keys are not supported",
+                ));
+            } else if self.eat_kw("initially") {
+                if !self.eat_kw("immediate") {
+                    return Err(EngineError::sql(
+                        "INITIALLY DEFERRED foreign keys are not supported",
+                    ));
+                }
+            } else {
+                break;
+            }
+        }
+        Ok((on_delete, on_update))
+    }
+
+    /// One referential action: `NO ACTION | RESTRICT | CASCADE | SET NULL | SET DEFAULT`.
+    fn fk_action(&mut self) -> Result<FkAction> {
+        if self.eat_kw("no") {
+            self.expect_kw("action")?;
+            Ok(FkAction::NoAction)
+        } else if self.eat_kw("restrict") {
+            Ok(FkAction::Restrict)
+        } else if self.eat_kw("cascade") {
+            Ok(FkAction::Cascade)
+        } else if self.eat_kw("set") {
+            if self.eat_kw("null") {
+                Ok(FkAction::SetNull)
+            } else if self.eat_kw("default") {
+                Ok(FkAction::SetDefault)
+            } else {
+                Err(EngineError::sql("expected NULL or DEFAULT after SET"))
+            }
+        } else {
+            Err(EngineError::sql(format!(
+                "expected a referential action (NO ACTION, RESTRICT, CASCADE, SET NULL, SET DEFAULT), found {:?}",
+                self.peek()
+            )))
+        }
+    }
+
+    /// `ALTER TABLE … ADD [CONSTRAINT n] FOREIGN KEY (cols) REFERENCES t [(cols)]
+    /// [actions]` (#133). Other table constraints are not addable after creation.
+    fn alter_add_constraint(&mut self) -> Result<AlterAction> {
+        let (mut fks, mut pks, mut uniques, mut checks) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        self.table_constraint(&mut fks, &mut pks, &mut uniques, &mut checks)?;
+        match fks.pop() {
+            Some(fk) => Ok(AlterAction::AddForeignKey(fk)),
+            None => Err(EngineError::sql(
+                "ALTER TABLE … ADD CONSTRAINT supports FOREIGN KEY only (PRIMARY KEY / UNIQUE / CHECK are not supported after CREATE TABLE)",
+            )),
+        }
+    }
+
     /// Does the next token begin a table-level constraint clause?
     fn peek_table_constraint(&self) -> bool {
         self.peek_word().is_some_and(|w| {
@@ -1419,11 +1547,14 @@ impl Parser {
             } else {
                 Vec::new()
             };
+            let (on_delete, on_update) = self.ref_actions()?;
             fks.push(ForeignKeySpec {
                 name,
                 columns,
                 foreign_table,
                 foreign_columns,
+                on_delete,
+                on_update,
             });
             return Ok(());
         }
@@ -1624,7 +1755,15 @@ impl Parser {
             false
         };
         let name = self.ident()?;
-        Ok(Stmt::DropTable { name, if_exists })
+        let cascade = self.eat_kw("cascade");
+        if !cascade {
+            let _ = self.eat_kw("restrict");
+        }
+        Ok(Stmt::DropTable {
+            name,
+            if_exists,
+            cascade,
+        })
     }
 
     /// Whether the `CREATE` at the cursor introduces a view: `CREATE [OR REPLACE]

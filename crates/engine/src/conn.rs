@@ -96,6 +96,11 @@ pub struct CatalogForeignKey {
     pub columns: Vec<String>,
     pub foreign_table: String,
     pub foreign_columns: Vec<String>,
+    /// `ON DELETE` action as SQL (`NO ACTION`, `RESTRICT`, `CASCADE`,
+    /// `SET NULL`, `SET DEFAULT`) — enforced since #133.
+    pub on_delete: String,
+    /// `ON UPDATE` action as SQL (same spellings as `on_delete`).
+    pub on_update: String,
 }
 
 /// A reflected column: its Postgres type name plus key / nullability flags.
@@ -302,6 +307,8 @@ impl Connection {
                         columns: fk.columns,
                         foreign_table: fk.foreign_table,
                         foreign_columns: fk.foreign_columns,
+                        on_delete: fk.on_delete.as_sql().to_string(),
+                        on_update: fk.on_update.as_sql().to_string(),
                     })
                     .collect(),
             })
@@ -437,6 +444,30 @@ impl Connection {
             return Err(crate::readonly::write_rejected("DELETE BRANCH"));
         }
         block_on(self.db.storage.delete_branch(branch)).map_err(commit_error)
+    }
+
+    /// Physically erase history older than the requested horizon (#139) — see
+    /// [`Database::purge_history`]. Not inside a transaction: the purge reads
+    /// the committed log, not this connection's uncommitted changes.
+    pub fn purge_history(&self, opts: crate::PurgeOptions) -> Result<crate::PurgeReport> {
+        if self.txn.is_some() {
+            return Err(EngineError::txn(
+                "cannot purge history inside an active transaction",
+            ));
+        }
+        self.db.purge_history(opts)
+    }
+
+    /// The oldest LSN whose history is still stored (`0` = never purged);
+    /// branch and restore targets below it are refused (#139).
+    pub fn history_floor(&self) -> Result<u64> {
+        self.db.history_floor()
+    }
+
+    /// Scan every durable artifact of this database for `needle` — the
+    /// verify-purge proof (#139). An empty `matches` means it is stored nowhere.
+    pub fn verify_erased(&self, needle: &[u8]) -> Result<crate::ErasureScan> {
+        self.db.verify_erased(needle)
     }
 
     /// Record the last error for retrieval via `engine_last_error`.
@@ -882,7 +913,10 @@ impl Connection {
                         &wc,
                     ),
                     _ => unreachable!(),
-                },
+                }
+                // Foreign keys (#133): referential actions + checks run after the
+                // statement applied; on failure the statement is undone in place.
+                .and_then(|mut m| crate::fk::enforce(store, &mut m.wal, &wc).map(|()| m)),
             }
         };
 

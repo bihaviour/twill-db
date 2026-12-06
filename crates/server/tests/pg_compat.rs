@@ -230,6 +230,60 @@ fn constraint_violations_carry_their_sqlstate() {
     assert_eq!(error_codes(&r), vec!["23505".to_string()], "{r:?}");
 }
 
+/// #133: foreign-key violations are `foreign_key_violation` (23503) with
+/// Postgres' message, over both protocols; FK-related DDL errors carry their
+/// Postgres codes; and a referential action runs inside the wire transaction.
+#[test]
+fn foreign_key_violations_carry_their_sqlstate() {
+    let addr = start_server();
+    let mut c = Client::connect(&addr);
+    ok(&c.simple("CREATE TABLE invoice (id INTEGER PRIMARY KEY, label TEXT)"));
+    ok(&c.simple(
+        "CREATE TABLE payment (id INTEGER PRIMARY KEY, \
+         invoice_id INTEGER REFERENCES invoice(id) ON DELETE CASCADE)",
+    ));
+    ok(&c.simple(
+        "CREATE TABLE note (id INTEGER PRIMARY KEY, invoice_id INTEGER REFERENCES invoice(id))",
+    ));
+    ok(&c.simple("INSERT INTO invoice VALUES (1, 'a'), (2, 'b')"));
+    ok(&c.simple("INSERT INTO payment VALUES (10, 1)"));
+    ok(&c.simple("INSERT INTO note VALUES (20, 2)"));
+
+    let cases = [
+        // foreign_key_violation: orphan insert / update, referenced parent delete.
+        ("INSERT INTO payment VALUES (11, 99)", "23503"),
+        ("UPDATE note SET invoice_id = 99", "23503"),
+        ("DELETE FROM invoice WHERE id = 2", "23503"),
+        // dependent_objects_still_exist
+        ("DROP TABLE invoice", "2BP01"),
+        // invalid_foreign_key: the referenced column is not a unique key.
+        ("CREATE TABLE x (l TEXT REFERENCES invoice(label))", "42830"),
+        // duplicate_table: RENAME onto an existing relation (no silent overwrite).
+        ("ALTER TABLE note RENAME TO payment", "42P07"),
+        // feature_not_supported
+        (
+            "CREATE TABLE y (i INTEGER REFERENCES invoice(id) DEFERRABLE INITIALLY DEFERRED)",
+            "0A000",
+        ),
+    ];
+    for (sql, want) in cases {
+        let r = c.simple(sql);
+        assert_eq!(error_codes(&r), vec![want.to_string()], "{sql}: {r:?}");
+    }
+    let r = c.extended(
+        "INSERT INTO payment (id, invoice_id) VALUES ($1, 77)",
+        &["12"],
+    );
+    assert_eq!(error_codes(&r), vec!["23503".to_string()], "{r:?}");
+
+    // The cascade rides the wire transaction and is undone by ROLLBACK.
+    ok(&c.simple("BEGIN"));
+    ok(&c.simple("DELETE FROM invoice WHERE id = 1"));
+    ok(&c.simple("ROLLBACK"));
+    let r = c.simple("SELECT count(*) FROM payment");
+    assert!(format!("{r:?}").contains('1'), "{r:?}");
+}
+
 #[test]
 fn rls_with_check_denial_is_insufficient_privilege() {
     let addr = start_server();

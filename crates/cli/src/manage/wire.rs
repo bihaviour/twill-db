@@ -140,13 +140,24 @@ fn assemble_catalog(cols: &QueryResult, rels: &QueryResult) -> Vec<CatalogTable>
         }
     }
     for row in &rels.rows {
-        // (tbl, name, cols, ftable, fcols)
+        // (tbl, name, cols, ftable, fcols[, on_delete, on_update]) — the two
+        // action columns (#133) are absent from an older server: NO ACTION.
         let tbl = cell(row, 0);
+        let action = |i: usize| {
+            let a = cell(row, i);
+            if a.is_empty() {
+                "NO ACTION".to_string()
+            } else {
+                a
+            }
+        };
         let fk = CatalogForeignKey {
             name: cell(row, 1),
             columns: split_list(&cell(row, 2)),
             foreign_table: cell(row, 3),
             foreign_columns: split_list(&cell(row, 4)),
+            on_delete: action(5),
+            on_update: action(6),
         };
         if let Some(t) = tables.iter_mut().find(|t| t.name == tbl) {
             t.foreign_keys.push(fk);

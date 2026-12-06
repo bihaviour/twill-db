@@ -42,7 +42,7 @@
 
 <section>
 <h2>Step 2 — create schema with foreign keys</h2>
-<p>The engine tracks FK <em>metadata</em> (from inline <code>REFERENCES</code> / table-level <code>FOREIGN KEY</code>), which is what PostgREST needs to expose embedding. (It is metadata only — the engine does not enforce referential integrity in this phase.)</p>
+<p>The engine tracks FK <em>metadata</em> (from inline <code>REFERENCES</code> / table-level <code>FOREIGN KEY</code>), which is what PostgREST needs to expose embedding. The engine also enforces those foreign keys, with their <code>ON DELETE</code>/<code>ON UPDATE</code> actions (see <a href="sql-reference.html#foreign-keys">Foreign keys</a>); a violating PostgREST write returns <code>23503</code>, which PostgREST maps to HTTP 409.</p>
 <pre data-lang="sql"><code>CREATE TABLE authors (
   id   INTEGER PRIMARY KEY,
   name TEXT NOT NULL

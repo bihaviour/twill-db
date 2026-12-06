@@ -24,6 +24,7 @@
 //!   single monotonic LSN counter with `append_wal`, so LSN order is total.
 
 mod branch;
+pub mod erasure;
 mod readonly;
 mod types;
 
@@ -32,6 +33,7 @@ pub mod local;
 pub mod object;
 
 pub use branch::BranchStorage;
+pub use erasure::{ErasureScan, PurgeOutcome, RetentionMark};
 pub use readonly::{open_storage_read_only, ReadOnlyStorage};
 pub use types::{
     BranchId, BranchRef, FenceToken, LogEntry, Lsn, Page, PageId, StorageError, StorageStats,
@@ -58,7 +60,17 @@ use async_trait::async_trait;
 /// [`Storage::stats`] returning a [`StorageStats`] snapshot of backend-neutral
 /// counters. Additive (default impl returns zeros), so every existing backend
 /// and the C1–C8 conformance suite stay green; only the surface grew.
-pub const STORAGE_TRAIT_VERSION: u32 = 3;
+///
+/// v4 (#139): physical erasure & history retention — the trait gains
+/// [`Storage::purge_history`] (rewrite the log prefix at a horizon into a base
+/// image and erase everything it replaced), [`Storage::scan_for_bytes`] (the
+/// verify-purge scan), and the retention clock
+/// ([`Storage::record_retention_mark`] / [`Storage::retention_marks`]). A
+/// *contract* addition — `scan_wal` may now begin with a base image instead of
+/// LSN 1 — so it is a major bump; the methods themselves are additive with
+/// defaults that refuse (`Invalid`), so a backend without erasure support
+/// compiles unchanged and fails loudly rather than pretending to erase.
+pub const STORAGE_TRAIT_VERSION: u32 = 4;
 
 /// The one seam. The engine calls this; it never touches disk directly.
 ///
@@ -173,6 +185,65 @@ pub trait Storage: Send + Sync + 'static {
     /// the contract carries only backend-neutral aggregates, never internals.
     fn stats(&self) -> StorageStats {
         StorageStats::default()
+    }
+
+    // ---- Physical erasure & history retention (#139) --------------------
+    /// Physically erase history at-or-below `horizon` (an LSN that is a committed
+    /// transaction boundary), replacing it with `base` — the engine-built base
+    /// image that reproduces the committed state at `horizon`.
+    ///
+    /// Contract (spec 04 §Erasure):
+    /// * runs only under the current writer fence (`Fenced` otherwise) — it
+    ///   rewrites durable state, so it must never race another writer;
+    /// * `0 < horizon`, `pitr_floor() <= horizon <= get_commit_lsn()`, and
+    ///   `1 <= base.len() <= horizon`; any branch forked below `horizon` makes it
+    ///   refuse with `Invalid` (delete expired branches first);
+    /// * on `Ok`, no WAL record with LSN `<= horizon` other than `base` and no
+    ///   page image written before the call is stored by this backend any more;
+    ///   `scan_wal(after)` yields `base` (stamped `horizon-n+1 ..= horizon`)
+    ///   followed by the untouched records above `horizon`, so LSNs stay
+    ///   monotonic and the head is unchanged; `pitr_floor()` becomes `horizon`;
+    ///   retention marks below `horizon` are dropped;
+    /// * crash-atomic: a crash at any point leaves recovery seeing either the
+    ///   complete pre-purge or the complete post-purge history — never a mix, and
+    ///   never an acked record above `horizon` lost. Bytes a crash strands
+    ///   (unreferenced artifacts) are erased by the next call, which is
+    ///   idempotent at an unchanged horizon, and are reported by
+    ///   [`Storage::scan_for_bytes`] meanwhile.
+    async fn purge_history(
+        &self,
+        _token: &FenceToken,
+        _horizon: Lsn,
+        _base: &[WalRecord],
+    ) -> Result<PurgeOutcome, StorageError> {
+        Err(StorageError::Invalid(
+            "purge_history is not supported by this backend".into(),
+        ))
+    }
+
+    /// Scan the raw bytes of every durable artifact this backend stores (and the
+    /// branch overlays it owns) for `needle` — the verify-purge proof. Read-only.
+    async fn scan_for_bytes(&self, _needle: &[u8]) -> Result<ErasureScan, StorageError> {
+        Err(StorageError::Invalid(
+            "scan_for_bytes is not supported by this backend".into(),
+        ))
+    }
+
+    /// Durably record a retention-clock mark (the committed head at a wall-clock
+    /// time) under the writer fence. Idempotent for an identical mark.
+    async fn record_retention_mark(
+        &self,
+        _token: &FenceToken,
+        _mark: RetentionMark,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::Invalid(
+            "retention marks are not supported by this backend".into(),
+        ))
+    }
+
+    /// Every durable retention mark, in ascending LSN order.
+    async fn retention_marks(&self) -> Result<Vec<RetentionMark>, StorageError> {
+        Ok(Vec::new())
     }
 }
 

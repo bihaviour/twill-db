@@ -19,9 +19,10 @@ pub struct Column {
 }
 
 /// A foreign-key constraint: one or more local columns referencing the same
-/// number of columns in `foreign_table`. Carried so the pgwire server can
-/// reflect relationships into PostgREST's schema cache (resource embedding);
-/// the engine itself does not enforce referential integrity in this phase.
+/// number of columns in `foreign_table`. Enforced by the engine (#133, see
+/// [`crate::fk`]) with MATCH SIMPLE semantics and the declared referential
+/// actions; also reflected by the pgwire server into PostgREST's schema cache
+/// (resource embedding).
 #[derive(Clone, Debug)]
 pub struct ForeignKey {
     /// Constraint name (synthesized as `<table>_<col>_fkey` when not declared).
@@ -32,6 +33,56 @@ pub struct ForeignKey {
     pub foreign_table: String,
     /// Referenced columns, parallel to `columns`.
     pub foreign_columns: Vec<String>,
+    /// `ON DELETE` action (default `NO ACTION`).
+    pub on_delete: FkAction,
+    /// `ON UPDATE` action (default `NO ACTION`).
+    pub on_update: FkAction,
+}
+
+/// A referential action (`ON DELETE` / `ON UPDATE`) of a foreign key (#133).
+/// Constraints are never deferrable, so `RESTRICT` and `NO ACTION` both check
+/// at the end of the statement (see [`crate::fk`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FkAction {
+    #[default]
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+    SetDefault,
+}
+
+impl FkAction {
+    /// The SQL spelling (`NO ACTION`, `CASCADE`, …) — what `schema dump` emits.
+    pub fn as_sql(&self) -> &'static str {
+        match self {
+            FkAction::NoAction => "NO ACTION",
+            FkAction::Restrict => "RESTRICT",
+            FkAction::Cascade => "CASCADE",
+            FkAction::SetNull => "SET NULL",
+            FkAction::SetDefault => "SET DEFAULT",
+        }
+    }
+    /// Stable WAL tag. `0` is `NO ACTION`, so an absent action byte (an older
+    /// record) decodes to the Postgres default.
+    pub fn tag(&self) -> u8 {
+        match self {
+            FkAction::NoAction => 0,
+            FkAction::Restrict => 1,
+            FkAction::Cascade => 2,
+            FkAction::SetNull => 3,
+            FkAction::SetDefault => 4,
+        }
+    }
+    pub fn from_tag(tag: u8) -> FkAction {
+        match tag {
+            1 => FkAction::Restrict,
+            2 => FkAction::Cascade,
+            3 => FkAction::SetNull,
+            4 => FkAction::SetDefault,
+            _ => FkAction::NoAction,
+        }
+    }
 }
 
 /// The command(s) a row-level-security policy governs (Phase 7). `All` applies to
