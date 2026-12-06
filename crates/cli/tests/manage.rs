@@ -188,6 +188,28 @@ fn migrate_up_applies_pending_and_is_idempotent() {
 }
 
 #[test]
+fn migrate_preserves_non_ascii_text() {
+    // The statement splitter walked bytes and pushed each as a `char`, so every
+    // multi-byte UTF-8 sequence was re-encoded as Latin-1 mojibake ('café' was
+    // stored as 'cafÃ©'). Migrations and seeds must round-trip text exactly.
+    let dir = scratch("migutf8");
+    let url = db_url(&dir);
+    let mdir = dir.join("migrations");
+    fs::create_dir_all(&mdir).unwrap();
+    fs::write(
+        mdir.join("0001_utf8.sql"),
+        "-- naïve comment; with a semicolon\nCREATE TABLE \"città\" (id integer primary key, s text);\n\
+         INSERT INTO \"città\" VALUES (1, 'café ☕ 日本; ok');",
+    )
+    .unwrap();
+    let out = migrate(&["up", &url, "--dir", mdir.to_str().unwrap()]).unwrap();
+    assert!(out.contains("applied 0001_utf8"), "got: {out}");
+    let json = manage::run("sql", &args(&[&url, "SELECT s FROM \"città\"", "--json"])).unwrap();
+    assert_eq!(json, "[{\"s\":\"café ☕ 日本; ok\"}]");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn migrate_detects_checksum_drift() {
     let dir = scratch("migdrift");
     let url = db_url(&dir);
