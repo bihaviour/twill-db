@@ -17,7 +17,7 @@
 <div class="spec-meta">
 <span class="badge badge-id">13</span>
 <span class="badge badge-status status-draft">Draft v0.1</span>
-<span class="spec-date">Updated 2026-06-24</span>
+<span class="spec-date">Updated 2026-12-06</span>
 </div>
 <h1>Roadmap &amp; Build Sequence</h1>
 <p class="lede">A strictly additive, four-phase delivery plan that ships the smallest embeddable thing first and bolts on disaggregation, server mode, and the lifecycle controller in turn — so storage choice stays a connection-string flip rather than a rewrite, and every phase exits to a working, demonstrable product.</p>
@@ -323,8 +323,45 @@ const rows = await sql`select 1 as n`;</code></pre>
 </table>
 <div class="callout note">
 <p class="callout-title">Go-live caveat: <code>gs://</code></p>
-<p>The <code>gs://</code> scheme currently resolves to the filesystem-backed object store, not a native Google Cloud Storage client, so it cannot provide the conditional-write (<code>ifGenerationMatch</code>) CAS the commit log needs on real GCS. Until a native client lands, run the Cloud Run profile on <code>file://</code> over a POSIX mount, or on <code>s3://</code>/<code>r2://</code>.</p>
+<p>The <code>gs://</code> scheme currently resolves to the filesystem-backed object store, not a native Google Cloud Storage client, so it cannot provide the conditional-write (<code>ifGenerationMatch</code>) CAS the commit log needs on real GCS. <code>s3://</code> and <code>r2://</code> resolve to the same filesystem-backed store, so they are <strong>not</strong> an alternative. Until the native client lands (#145, <a href="#cloud-run-gcs">epic #143</a>), run the Cloud Run profile on <code>file://</code> over a Filestore (NFS) mount, as the <a href="../docs/deploy-cloud-run.html">Cloud Run guide</a> describes.</p>
 </div>
+</section>
+
+<section id="cloud-run-gcs">
+<h2>Cloud Run + GCS — epic #143 <span class="badge badge-status status-draft">Planned</span></h2>
+<p><span class="pill blue">storage client + server</span> <span class="pill green">seam unchanged</span> This makes the disaggregated half of the design real on Google Cloud: a stateless Cloud Run container that scales to zero, with all durable state in one GCS bucket. Phase&nbsp;2 built the LSM page store and CAS commit log over a narrow object-client seam, but only filesystem, in-memory, fault-injection and Workers-binding clients exist; no network client has ever talked to a real bucket. #141 delivered the embedded handoff (drain, renew, fenced status) and the deploy guide, but recommends Filestore today. Filestore's smallest tier costs more than a small always-on Cloud SQL instance, so the cost case rests on #145.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Issue</th><th>Capability</th><th>Where it lives</th><th>Version impact</th></tr></thead>
+<tbody>
+<tr><td>#144</td><td>Docs state what <code>gs://</code>/<code>s3://</code>/<code>r2://</code> do today</td><td><code>pages/</code></td><td>none</td></tr>
+<tr><td>#145</td><td>Native GCS <code>ObjectStore</code> client: CAS via <code>ifGenerationMatch</code>, metadata-server credentials, no silent temp-dir fallback</td><td><code>crates/storage/src/object/</code>, behind a <code>gcs</code> feature</td><td>none (below the seam)</td></tr>
+<tr><td>#146</td><td>Bounded recovery: row-store checkpoints, log truncation, GC clamped to live branch fork points</td><td><code>db.rs</code>, storage retention</td><td>additive; trait bump only if unavoidable</td></tr>
+<tr><td>#147</td><td>Server auth (SCRAM-SHA-256, optional TLS) and a privileged gate for RLS bypass / <code>SET ROLE</code></td><td><code>crates/server</code></td><td>none</td></tr>
+<tr><td>#148</td><td>HTTP SQL API (spec 07) on <code>$PORT</code>, since Cloud Run ingress cannot carry raw-TCP pgwire</td><td><code>crates/server</code></td><td>none</td></tr>
+<tr><td>#149</td><td><code>engine-server</code> on Cloud Run: <code>$PORT</code>, SIGTERM drain, lease heartbeat, fenced errors — reusing #141's <code>drain</code> and <code>ErrFenced</code></td><td><code>crates/server</code>, <code>crates/controller</code></td><td>none</td></tr>
+<tr><td>#150</td><td>End-to-end on real Cloud Run + GCS, server-mode deploy guide, measured cost model against Cloud SQL</td><td><code>deploy/</code>, <code>pages/docs/</code></td><td>none</td></tr>
+</tbody>
+</table>
+</div>
+<h3>Exit criteria &amp; gate</h3>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> pass the C1–C8 conformance suite, the Experiment-4 crash gate and the branching battery against the GCS client (on an emulator that honours generation preconditions, plus an opt-in real-bucket job).</li>
+<li><span class="req-tag must">MUST</span> show zero acknowledged-write loss on real Cloud Run + GCS across scale-to-zero, a revision rollout under write load, and an instance kill.</li>
+<li><span class="req-tag must">MUST</span> bound cold start by checkpoint size plus log tail, not total history, and publish p50/p95 first-query latency.</li>
+<li><span class="req-tag should">SHOULD</span> publish a dated cost comparison with sources against the smallest always-on Cloud SQL for PostgreSQL instance in the same region.</li>
+</ul>
+</section>
+
+<section id="postgres-drop-in">
+<h2>Postgres drop-in compatibility — epic #164 <span class="badge badge-status status-draft">Planned</span></h2>
+<p><span class="pill blue">frontend + server boundary</span> <span class="pill green">seam unchanged</span> This is the other half of "Postgres at a fraction of Cloud SQL's cost": a Cloud SQL app moves with its driver, ORM, migrations and <code>pg_dump</code> export unchanged. The strategy is accept-and-map, not becoming Postgres; the design decisions (two already decided: row locks wait like Postgres, and <code>SERIALIZABLE</code> is real) and the full work-item list are in <a href="16-sql-compatibility.html#drop-in">spec 16 §Postgres drop-in compatibility</a>, with the engine semantics in <a href="02-engine-core.html#row-locks">spec 02</a>. Sub-issues #165–#174 start with a real-client compatibility harness (#165), so progress is a scoreboard rather than a claim.</p>
+<h3>Exit criteria &amp; gate</h3>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> keep the #165 harness green in CI for node-postgres, postgres.js, Bun.sql, Prisma (migrate, db pull, client), Drizzle (kit and queries), psycopg 3, pgx, psql <code>\d</code>, and restoring a representative Cloud SQL <code>pg_dump</code>.</li>
+<li><span class="req-tag must">MUST</span> leave the <code>Storage</code> trait and C ABI unmoved; catalog growth stays additive.</li>
+<li><span class="req-tag should">SHOULD</span> publish a "Migrate from Cloud SQL" guide that lists exactly what is and is not supported (#174).</li>
+</ul>
 </section>
 
 <section>
@@ -394,6 +431,9 @@ const rows = await sql`select 1 as n`;</code></pre>
 <li><span class="req-tag must">MUST</span> complete Phase 2's CAS commit log before Phase 4; the controller's single-writer fencing is the CAS token, so fencing cannot exist until the log does.</li>
 <li><span class="req-tag should">SHOULD</span> allow the pgwire subset (Phase 3) and the LSM page store (Phase 2) to be built by separate workstreams once the trait is frozen, since they touch disjoint surfaces.</li>
 <li><span class="req-tag may">MAY</span> start the controller's branch-on-LSN design (Phase 4) during Phase 2, because branching is a property of the LSN-versioned immutable layers built there.</li>
+<li><span class="req-tag must">MUST</span> land the native GCS client (#145) before calling Cloud Run + GCS production-ready or publishing the Cloud SQL cost comparison (#150); every other part of the Cloud Run story rests on its conditional-write CAS.</li>
+<li><span class="req-tag must">MUST</span> land the compatibility harness (#165) before the drop-in work items it measures, so each one is justified by a failing scenario and protected by the ratchet.</li>
+<li><span class="req-tag should">SHOULD</span> then prioritize <code>public.</code>-qualified names (#167) and server-mode <code>COPY</code> (#172), which together unblock restoring a Cloud SQL <code>pg_dump</code>. The cross-epic critical path is <strong>#145 → #165 → #167 + #172</strong>; the remaining items in both epics can run in parallel workstreams.</li>
 </ul>
 <div class="diagram">
 <pre>
