@@ -702,3 +702,44 @@ fn text_and_epoch_columns_keep_working() {
     assert_eq!(rs.types, vec![ColumnType::Text, ColumnType::Integer]);
     let _ = fs::remove_file(&p);
 }
+
+#[test]
+fn foreign_keys_and_purge_handle_temporal_values() {
+    // #137 × #133: equal date/time values are equal FK keys (a timestamptz
+    // given with a different offset is the same instant) and a violation
+    // renders the key as SQL text.
+    let p = db_path("fk");
+    {
+        let mut db = Connection::open(&url(&p)).unwrap();
+        db.exec("CREATE TABLE slot (at TIMESTAMPTZ PRIMARY KEY, label TEXT)")
+            .unwrap();
+        db.exec("CREATE TABLE booking (id INTEGER PRIMARY KEY, at TIMESTAMPTZ REFERENCES slot(at), day DATE)")
+            .unwrap();
+        db.exec("INSERT INTO slot VALUES ('2024-07-01 12:00:00+07', 'noon WIB')")
+            .unwrap();
+        db.exec("INSERT INTO booking VALUES (1, '2024-07-01 05:00:00Z', '2024-07-01')")
+            .unwrap();
+        let e = db
+            .exec("INSERT INTO booking VALUES (2, '2024-07-01 06:00:00Z', '2024-07-01')")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("2024-07-01 06:00:00+00"), "{e}");
+        // #139: the purge base image replays live rows with the new WAL tags.
+        db.exec("INSERT INTO booking VALUES (3, NULL, '2024-02-29')")
+            .unwrap();
+        db.exec("DELETE FROM booking WHERE id = 3").unwrap();
+        db.purge_history(engine::PurgeOptions::new(engine::PurgeHorizon::Head))
+            .unwrap();
+    }
+    let mut db = Connection::open(&url(&p)).unwrap();
+    let rs = db.query("SELECT at, day FROM booking").unwrap();
+    assert_eq!(cell(&rs, 0, 0), "2024-07-01 05:00:00+00");
+    assert_eq!(cell(&rs, 0, 1), "2024-07-01");
+    assert_eq!(rs.types[0], ColumnType::Temporal(TemporalKind::TimestampTz));
+    assert!(db
+        .exec("INSERT INTO booking VALUES (4, '2024-07-02 00:00Z', NULL)")
+        .is_err());
+    db.exec("INSERT INTO booking VALUES (4, '2024-07-01 14:00:00+09', NULL)")
+        .unwrap();
+    let _ = fs::remove_file(&p);
+}
