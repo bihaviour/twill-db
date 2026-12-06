@@ -35,9 +35,12 @@ fn argv(parts: &[&str]) -> Vec<String> {
 #[test]
 fn exp1_stall_gate_passes_clean_and_fires_on_injected_stall() {
     let url = unique_url();
-    // A clean run stays green: the bound (1000×) sits far above the worst p999/p50
-    // a loaded CI host produces from incidental tail jitter, and far below the
-    // injected stall (p50×5000), so the two cases never overlap.
+    // A clean run stays green: the bound (10,000×) sits far above the worst
+    // p999/p50 a loaded CI host produces from incidental tail jitter, and far
+    // below the injected stall (p50×50,000), so the two cases never overlap. In
+    // a short run p999 is about the single slowest commit, and a shared runner
+    // has produced one ~0.4 s fsync stall (≈1,065× p50) — so the old 1,000×
+    // bound was too close; the clean run now needs a multi-second stall to trip.
     let ok = run_cli(&argv(&[
         "exp1",
         "--url",
@@ -47,7 +50,7 @@ fn exp1_stall_gate_passes_clean_and_fires_on_injected_stall() {
         "--warmup-ms",
         "80",
         "--max-stall-ratio",
-        "1000",
+        "10000",
         "--json",
     ]));
     assert_eq!(ok, exit::OK, "clean exp1 should pass the stall gate");
@@ -64,7 +67,7 @@ fn exp1_stall_gate_passes_clean_and_fires_on_injected_stall() {
         "--warmup-ms",
         "80",
         "--max-stall-ratio",
-        "1000",
+        "10000",
         "--inject-fault",
         "stall",
         "--json",
