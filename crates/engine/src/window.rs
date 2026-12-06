@@ -1024,67 +1024,80 @@ fn eval_partition(spec: &Spec, p: &Part) -> Result<Vec<Value>> {
                 });
             }
         }
-        WinFunc::Lag | WinFunc::Lead => {
-            for i in 0..len {
-                let off = match spec.args.get(1) {
-                    None => Some(1),
-                    Some(_) => match p.arg(i, spec, 1) {
-                        Value::Null => None,
-                        v => Some(int_of(v)?),
-                    },
-                };
-                let Some(off) = off else {
-                    out.push(Value::Null);
-                    continue;
-                };
-                let target = if spec.func == WinFunc::Lag {
-                    i as i64 - off
-                } else {
-                    i as i64 + off
-                };
-                out.push(if (0..len as i64).contains(&target) {
-                    p.arg(target as usize, spec, 0).clone()
-                } else {
-                    p.arg(i, spec, 2).clone()
-                });
-            }
-        }
-        WinFunc::NthValue => {
-            for i in 0..len {
-                let (s, e) = p.frame(spec, i)?;
-                let v = match p.arg(i, spec, 1) {
-                    Value::Null => Value::Null,
-                    n => {
-                        let n = int_of(n)?;
-                        if n <= 0 {
-                            return Err(EngineError::sql(
-                                "argument of nth_value must be greater than zero",
-                            ));
-                        }
-                        match s.checked_add(n as usize - 1) {
-                            Some(pos) if pos < e => p.arg(pos, spec, 0).clone(),
-                            _ => Value::Null,
-                        }
-                    }
-                };
-                out.push(v);
-            }
-        }
-        WinFunc::FirstValue | WinFunc::LastValue => {
-            for i in 0..len {
-                let (s, e) = p.frame(spec, i)?;
-                out.push(if s >= e {
-                    Value::Null
-                } else if spec.func == WinFunc::FirstValue {
-                    p.arg(s, spec, 0).clone()
-                } else {
-                    p.arg(e - 1, spec, 0).clone()
-                });
-            }
+        WinFunc::Lag | WinFunc::Lead => offset_values(spec, p, &mut out)?,
+        WinFunc::FirstValue | WinFunc::LastValue | WinFunc::NthValue => {
+            frame_values(spec, p, &mut out)?
         }
         WinFunc::Agg(func) => aggregate(func, spec, p, &mut out)?,
     }
     Ok(out)
+}
+
+/// `lag` / `lead`: the argument `offset` rows before / after, else the default.
+fn offset_values(spec: &Spec, p: &Part, out: &mut Vec<Value>) -> Result<()> {
+    let len = p.part.len();
+    for i in 0..len {
+        let off = match spec.args.get(1) {
+            None => Some(1),
+            Some(_) => match p.arg(i, spec, 1) {
+                Value::Null => None,
+                v => Some(int_of(v)?),
+            },
+        };
+        let Some(off) = off else {
+            out.push(Value::Null);
+            continue;
+        };
+        let target = if spec.func == WinFunc::Lag {
+            i as i64 - off
+        } else {
+            i as i64 + off
+        };
+        out.push(if (0..len as i64).contains(&target) {
+            p.arg(target as usize, spec, 0).clone()
+        } else {
+            p.arg(i, spec, 2).clone()
+        });
+    }
+    Ok(())
+}
+
+/// `first_value` / `last_value` / `nth_value`: a row picked from the frame.
+fn frame_values(spec: &Spec, p: &Part, out: &mut Vec<Value>) -> Result<()> {
+    let len = p.part.len();
+    if spec.func == WinFunc::NthValue {
+        for i in 0..len {
+            let (s, e) = p.frame(spec, i)?;
+            let v = match p.arg(i, spec, 1) {
+                Value::Null => Value::Null,
+                n => {
+                    let n = int_of(n)?;
+                    if n <= 0 {
+                        return Err(EngineError::sql(
+                            "argument of nth_value must be greater than zero",
+                        ));
+                    }
+                    match s.checked_add(n as usize - 1) {
+                        Some(pos) if pos < e => p.arg(pos, spec, 0).clone(),
+                        _ => Value::Null,
+                    }
+                }
+            };
+            out.push(v);
+        }
+        return Ok(());
+    }
+    for i in 0..len {
+        let (s, e) = p.frame(spec, i)?;
+        out.push(if s >= e {
+            Value::Null
+        } else if spec.func == WinFunc::FirstValue {
+            p.arg(s, spec, 0).clone()
+        } else {
+            p.arg(e - 1, spec, 0).clone()
+        });
+    }
+    Ok(())
 }
 
 /// The 1-based `ntile(buckets)` bucket for partition position `i`: the first
