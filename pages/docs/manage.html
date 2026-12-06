@@ -158,6 +158,16 @@ twilldb shell 'gs://acme-prod/app?mode=ro'</code></pre>
 <p>Writes through a read-only open are rejected with a clear <code>read-only connection</code> error, and the write commands (<code>migrate</code>, <code>seed</code>, <code>db reset</code>, <code>branch</code>, <code>serve</code>) refuse the flag up front. The snapshot is fixed at open time — each CLI invocation is a fresh open, so it always reflects the latest commit. See <a href="read-only.html">Read-only snapshots</a> for the consistency model and the cold-read cost on object storage.</p>
 </section>
 
+<section id="erasure">
+<h2>Erase old history (GDPR retention)</h2>
+<p>A <code>DELETE</code> keeps the old row in durable history until a purge passes it. <code>db purge</code> rewrites history so deleted and overwritten values are stored nowhere; <code>db verify-erased</code> proves it (and exits non-zero if not). Both are embedded-only — run them against a stopped database, or run the purge inside the serving process via the lifecycle controller.</p>
+<pre data-lang="bash"><code>twilldb db purge file://./app.db --retention 30d          # schedule daily
+twilldb db purge file://./app.db --all-history            # erase now
+twilldb db purge file://./app.db --all-history --drop-expired-branches
+twilldb db verify-erased file://./app.db --text 'alice@example.com'</code></pre>
+<p>A branch forked before the purge horizon would read erased history, so the purge refuses while one exists unless <code>--drop-expired-branches</code> is given. See <a href="erasure.html">Erasure &amp; data retention</a> for the guarantee and its time bound.</p>
+</section>
+
 <section id="live">
 <h2>Manage a live deployment (<code>postgres://</code>)</h2>
 <p>When a database is already being served — an <code>engine-server</code> (or a <code>twilldb serve</code>) holding the writer lease — you must not also open it embedded, or the two contend for the lease. Instead point the same commands at the server over <code>postgres://</code>: the server stays the sole writer and the CLI is just a wire client.</p>

@@ -188,4 +188,26 @@ impl Storage for BranchStorage {
     fn stats(&self) -> StorageStats {
         self.overlay.stats()
     }
+
+    /// Erasure is governed by the base (#139): a branch's own history is all
+    /// newer than its fork point, a base purge refuses while any branch forks
+    /// below the horizon, and expired branches are deleted, never rewritten.
+    async fn purge_history(
+        &self,
+        _token: &FenceToken,
+        _horizon: Lsn,
+        _base: &[WalRecord],
+    ) -> Result<crate::PurgeOutcome, StorageError> {
+        Err(StorageError::Invalid(
+            "purge_history runs on the base database; a branch is erased by \
+             expiring it (its fork point falls below the purge horizon)"
+                .into(),
+        ))
+    }
+
+    /// The branch's private overlay (the base's scan already covers overlays it
+    /// owns, together with the shared history this branch reads through).
+    async fn scan_for_bytes(&self, needle: &[u8]) -> Result<crate::ErasureScan, StorageError> {
+        self.overlay.scan_for_bytes(needle).await
+    }
 }

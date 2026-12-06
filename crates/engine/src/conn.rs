@@ -444,6 +444,30 @@ impl Connection {
         block_on(self.db.storage.delete_branch(branch)).map_err(commit_error)
     }
 
+    /// Physically erase history older than the requested horizon (#139) — see
+    /// [`Database::purge_history`]. Not inside a transaction: the purge reads
+    /// the committed log, not this connection's uncommitted changes.
+    pub fn purge_history(&self, opts: crate::PurgeOptions) -> Result<crate::PurgeReport> {
+        if self.txn.is_some() {
+            return Err(EngineError::txn(
+                "cannot purge history inside an active transaction",
+            ));
+        }
+        self.db.purge_history(opts)
+    }
+
+    /// The oldest LSN whose history is still stored (`0` = never purged);
+    /// branch and restore targets below it are refused (#139).
+    pub fn history_floor(&self) -> Result<u64> {
+        self.db.history_floor()
+    }
+
+    /// Scan every durable artifact of this database for `needle` — the
+    /// verify-purge proof (#139). An empty `matches` means it is stored nowhere.
+    pub fn verify_erased(&self, needle: &[u8]) -> Result<crate::ErasureScan> {
+        self.db.verify_erased(needle)
+    }
+
     /// Record the last error for retrieval via `engine_last_error`.
     pub fn set_last_error(&mut self, msg: &str) {
         self.last_error = CString::new(msg).unwrap_or_default();
