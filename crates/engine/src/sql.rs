@@ -8,6 +8,7 @@ use crate::catalog::{FkAction, PolicyCommand};
 use crate::decimal::{check_typmod, Decimal};
 use crate::error::{EngineError, Result};
 use crate::lex::{lex, Tok};
+use crate::temporal::TemporalKind;
 use crate::value::{ColumnType, Value};
 use crate::vector::{IndexParams, Metric};
 
@@ -145,6 +146,9 @@ pub enum SessionSet {
     Claims(Option<String>),
     /// `SET twill.rls.bypass = on|off` — the explicit RLS bypass.
     Bypass(bool),
+    /// `SET TIME ZONE …` / `SET timezone = …` (#137); `None` resets to UTC.
+    /// The spec has already been validated by the parser.
+    TimeZone(Option<String>),
 }
 
 /// A parsed `CREATE POLICY` (Phase 7 RLS). The `using`/`check` predicates are the
@@ -494,6 +498,8 @@ pub enum CastTarget {
     Bool,
     /// `::numeric` / `::numeric(p,s)` / `::decimal(p,s)` — exact decimal (#135).
     Numeric(Option<(u16, u16)>),
+    /// `::date` / `::timestamp[tz]` / `::time` / `::interval` (#137).
+    Temporal(TemporalKind),
     Passthrough,
 }
 
@@ -508,6 +514,11 @@ impl CastTarget {
             "text" | "varchar" | "character" | "char" | "name" | "json" | "jsonb" | "uuid"
             | "citext" | "bytea" | "bpchar" => CastTarget::Text,
             "bool" | "boolean" => CastTarget::Bool,
+            "date" => CastTarget::Temporal(TemporalKind::Date),
+            "time" | "timetz" => CastTarget::Temporal(TemporalKind::Time),
+            "timestamp" => CastTarget::Temporal(TemporalKind::Timestamp),
+            "timestamptz" => CastTarget::Temporal(TemporalKind::TimestampTz),
+            "interval" => CastTarget::Temporal(TemporalKind::Interval),
             _ => CastTarget::Passthrough,
         }
     }
@@ -974,7 +985,20 @@ impl Parser {
             self.skip_to_end();
             return Ok(Stmt::SetSession(SessionSet::Role(role)));
         }
+        if self.is_kw("time") && self.next_is_kw("zone") {
+            self.bump();
+            self.bump();
+            let tz = self.time_zone_value()?;
+            self.skip_to_end();
+            return Ok(Stmt::SetSession(SessionSet::TimeZone(tz)));
+        }
         let name = self.dotted_name().to_ascii_lowercase();
+        if name == "timezone" {
+            let _ = self.skip(Tok::Eq) || self.eat_kw("to");
+            let tz = self.time_zone_value()?;
+            self.skip_to_end();
+            return Ok(Stmt::SetSession(SessionSet::TimeZone(tz)));
+        }
         let stmt = match name.as_str() {
             // The trusted claims blob (`request.jwt.claims` is PostgREST's GUC).
             "twill.jwt.claims" | "request.jwt.claims" => {
@@ -1012,8 +1036,13 @@ impl Parser {
             self.skip_to_end();
             return Ok(Stmt::SetSession(SessionSet::Role(None)));
         }
+        if self.is_kw("time") && self.next_is_kw("zone") {
+            self.skip_to_end();
+            return Ok(Stmt::SetSession(SessionSet::TimeZone(None)));
+        }
         let name = self.dotted_name().to_ascii_lowercase();
         let stmt = match name.as_str() {
+            "timezone" => Stmt::SetSession(SessionSet::TimeZone(None)),
             "twill.jwt.claims" | "request.jwt.claims" => Stmt::SetSession(SessionSet::Claims(None)),
             "twill.rls.bypass" => Stmt::SetSession(SessionSet::Bypass(false)),
             VECTOR_EF_SEARCH_GUC => Stmt::SetVectorEf(None),
@@ -1044,6 +1073,58 @@ impl Parser {
     }
 
     /// Read a `SET name [=|TO] value` right-hand side as a single value token.
+    /// The value of `SET TIME ZONE` / `SET timezone`: a zone string or word
+    /// (validated now), `LOCAL`/`DEFAULT` (→ UTC), a signed number of hours or
+    /// an `INTERVAL '…'` (ISO east-positive offsets, as in Postgres).
+    fn time_zone_value(&mut self) -> Result<Option<String>> {
+        let neg = self.skip(Tok::Minus);
+        let _ = !neg && self.skip(Tok::Plus);
+        let spec = match self.bump() {
+            Tok::Int(n) => {
+                let h = if neg { -n } else { n };
+                return Ok(Some(crate::tz::posix_for_iso_offset(h * 3600)));
+            }
+            Tok::Real(r) => {
+                let h: f64 = r.parse().unwrap_or(0.0);
+                let secs = (h * 3600.0).round() as i64;
+                return Ok(Some(crate::tz::posix_for_iso_offset(if neg {
+                    -secs
+                } else {
+                    secs
+                })));
+            }
+            Tok::Word(w)
+                if w.eq_ignore_ascii_case("local") || w.eq_ignore_ascii_case("default") =>
+            {
+                return Ok(None)
+            }
+            Tok::Word(w) if w.eq_ignore_ascii_case("interval") => {
+                let Tok::Str(text) = self.bump() else {
+                    return Err(EngineError::sql("expected an interval string"));
+                };
+                // An optional `HOUR TO MINUTE` qualifier.
+                while matches!(self.peek(), Tok::Word(_)) {
+                    self.bump();
+                }
+                let ivl = crate::temporal::parse_interval(&text)?;
+                let off = ivl.micros / crate::temporal::USECS_PER_SEC;
+                return Ok(Some(crate::tz::posix_for_iso_offset(off)));
+            }
+            Tok::Str(s) | Tok::Word(s) => s,
+            other => {
+                return Err(EngineError::sql(format!(
+                    "invalid value for parameter \"TimeZone\": {other:?}"
+                )))
+            }
+        };
+        if crate::tz::resolve(&spec).is_none() {
+            return Err(EngineError::sql(format!(
+                "invalid value for parameter \"TimeZone\": \"{spec}\""
+            )));
+        }
+        Ok(Some(spec))
+    }
+
     fn read_set_value(&mut self) -> SetVal {
         let _ = self.skip(Tok::Eq) || self.eat_kw("to");
         match self.peek().clone() {
@@ -1271,20 +1352,7 @@ impl Parser {
         let name = self.ident()?;
         // Optional type name (one or more words, optional (n) / (n,m)). SERIAL
         // family declares an integer autoincrement column.
-        let mut ty = ColumnType::Text;
-        let mut autoincrement = false;
-        if let Some(w) = self.peek_word() {
-            if !is_constraint_kw(w) {
-                let tyname = self.ident()?;
-                if is_serial_type(&tyname) {
-                    ty = ColumnType::Integer;
-                    autoincrement = true;
-                } else {
-                    ty = ColumnType::from_sql(&tyname);
-                }
-                ty = self.parse_type_size(ty)?;
-            }
-        }
+        let (ty, mut autoincrement) = self.column_type()?;
         let mut primary_key = false;
         let mut not_null = false;
         let mut unique = false;
@@ -1529,6 +1597,53 @@ impl Parser {
     /// Parse an optional `(n)` / `(p,s)` type suffix. For a vector type the first
     /// integer is the declared dimension; for any other type the suffix is parsed
     /// and ignored (affinity is name-based).
+    /// `TIMESTAMP [(p)] WITH[OUT] TIME ZONE` / `TIME … ZONE` (#137): the
+    /// trailing words pick `timestamptz` (or keep the zone-less type).
+    /// The optional type name of a column definition (one or more words,
+    /// optional `(n)` / `(n,m)`) and whether it is a SERIAL-family
+    /// autoincrement integer. No type word means TEXT affinity.
+    fn column_type(&mut self) -> Result<(ColumnType, bool)> {
+        match self.peek_word() {
+            Some(w) if !is_constraint_kw(w) => {}
+            _ => return Ok((ColumnType::Text, false)),
+        }
+        let tyname = self.ident()?;
+        let serial = is_serial_type(&tyname);
+        let mut ty = if serial {
+            ColumnType::Integer
+        } else {
+            ColumnType::from_sql(&tyname)
+        };
+        // Multi-word type names (`double precision`, `character varying`,
+        // `timestamp with time zone`) — same as `::` casts. The zone words
+        // decide the kind, so `with time zone` must not be dropped.
+        if self.eat_type_modifiers(&tyname) && ty == ColumnType::Temporal(TemporalKind::Timestamp) {
+            ty = ColumnType::Temporal(TemporalKind::TimestampTz);
+        }
+        ty = self.parse_type_size(ty)?;
+        Ok((self.temporal_type_suffix(ty), serial))
+    }
+
+    fn temporal_type_suffix(&mut self, ty: ColumnType) -> ColumnType {
+        let ColumnType::Temporal(k @ (TemporalKind::Timestamp | TemporalKind::Time)) = ty else {
+            return ty;
+        };
+        let with = if self.is_kw("with") && self.next_is_kw("time") {
+            true
+        } else if self.is_kw("without") && self.next_is_kw("time") {
+            false
+        } else {
+            return ty;
+        };
+        self.bump();
+        self.bump();
+        let _ = self.eat_kw("zone");
+        match (k, with) {
+            (TemporalKind::Timestamp, true) => ColumnType::Temporal(TemporalKind::TimestampTz),
+            _ => ty,
+        }
+    }
+
     fn parse_type_size(&mut self, ty: ColumnType) -> Result<ColumnType> {
         if !self.skip(Tok::LParen) {
             return Ok(ty);
@@ -2724,7 +2839,7 @@ impl Parser {
     }
 
     fn mul_expr(&mut self) -> Result<Expr> {
-        let mut left = self.unary_expr()?;
+        let mut left = self.at_tz_expr()?;
         loop {
             let op = match self.peek() {
                 Tok::Star => BinOp::Mul,
@@ -2733,7 +2848,7 @@ impl Parser {
                 _ => break,
             };
             self.bump();
-            let right = self.unary_expr()?;
+            let right = self.at_tz_expr()?;
             left = Expr::Binary {
                 op,
                 l: Box::new(left),
@@ -2741,6 +2856,24 @@ impl Parser {
             };
         }
         Ok(left)
+    }
+
+    /// `expr AT TIME ZONE zone` (#137) — left-associative, binding tighter
+    /// than `*` and looser than unary minus, as in Postgres. Desugars to the
+    /// `timezone(zone, expr)` function.
+    fn at_tz_expr(&mut self) -> Result<Expr> {
+        let mut e = self.unary_expr()?;
+        while self.is_kw("at") && self.next_is_kw("time") {
+            self.bump();
+            self.bump();
+            self.expect_kw("zone")?;
+            let zone = self.unary_expr()?;
+            e = Expr::Func {
+                name: "timezone".to_string(),
+                args: vec![zone, e],
+            };
+        }
+        Ok(e)
     }
 
     fn unary_expr(&mut self) -> Result<Expr> {
@@ -2760,7 +2893,16 @@ impl Parser {
     /// Parse a primary then any trailing `::type` casts (left-associative; binds
     /// tighter than unary minus, matching Postgres so `-1::int` == `-(1::int)`).
     fn cast_expr(&mut self) -> Result<Expr> {
-        let mut e = self.primary()?;
+        // Date/time typed literals and niladic `CURRENT_*` (#137) first.
+        let word = self.peek_word().map(str::to_owned);
+        let temporal = match word {
+            Some(w) => self.temporal_primary(&w)?,
+            None => None,
+        };
+        let mut e = match temporal {
+            Some(e) => e,
+            None => self.primary()?,
+        };
         while self.skip(Tok::DColon) {
             let target = self.parse_cast_type()?;
             e = Expr::Cast {
@@ -2780,7 +2922,10 @@ impl Parser {
             word = self.ident()?; // schema-qualified: `pg_catalog.text`
         }
         let mut target = CastTarget::from_word(&word);
-        self.eat_type_modifiers(&word);
+        if self.eat_type_modifiers(&word) && target == CastTarget::Temporal(TemporalKind::Timestamp)
+        {
+            target = CastTarget::Temporal(TemporalKind::TimestampTz);
+        }
         if self.skip(Tok::LParen) {
             // precision/scale, e.g. `(255)` or `(10, 2)` — consume balanced
             let mut ints = Vec::new();
@@ -2805,20 +2950,33 @@ impl Parser {
 
     /// Consume the trailing words of a multi-word type name (e.g. the
     /// `precision` of `double precision`, the `with time zone` of `timestamp`).
-    fn eat_type_modifiers(&mut self, word: &str) {
-        match word.to_ascii_lowercase().as_str() {
+    /// Returns `true` when a `WITH TIME ZONE` suffix was consumed.
+    fn eat_type_modifiers(&mut self, word: &str) -> bool {
+        let lower = word.to_ascii_lowercase();
+        if matches!(lower.as_str(), "timestamp" | "time") && self.peek() == &Tok::LParen {
+            // `timestamp(3) with time zone`: precision before the zone words.
+            let _ = self.parse_type_size(ColumnType::Text);
+        }
+        if matches!(lower.as_str(), "timestamp" | "time") && self.is_kw("with") {
+            self.bump();
+            self.eat_kw("time");
+            self.eat_kw("zone");
+            return true;
+        }
+        match lower.as_str() {
             "double" => {
                 self.eat_kw("precision");
             }
             "character" | "bit" => {
                 self.eat_kw("varying");
             }
-            "timestamp" | "time" if self.eat_kw("with") || self.eat_kw("without") => {
+            "timestamp" | "time" if self.eat_kw("without") => {
                 self.eat_kw("time");
                 self.eat_kw("zone");
             }
             _ => {}
         }
+        false
     }
 
     /// Parse the argument list of a call; the function name `name` has been
@@ -2936,12 +3094,27 @@ impl Parser {
             if self.peek() == &Tok::Star {
                 self.bump();
             } else {
+                let mut named: Vec<(String, Expr)> = Vec::new();
                 loop {
-                    args.push(self.expr()?);
+                    // `name => value` named notation (#137: `make_interval`).
+                    if let (Some(Tok::Word(p)), Some(Tok::Eq), Some(Tok::Gt)) = (
+                        self.toks.get(self.pos),
+                        self.toks.get(self.pos + 1),
+                        self.toks.get(self.pos + 2),
+                    ) {
+                        let p = p.to_ascii_lowercase();
+                        self.pos += 3;
+                        named.push((p, self.expr()?));
+                    } else {
+                        args.push(self.expr()?);
+                    }
                     if self.skip(Tok::Comma) {
                         continue;
                     }
                     break;
+                }
+                if !named.is_empty() {
+                    args = crate::temporal::bind_named_args(&name, args, named)?;
                 }
             }
         }
@@ -3136,6 +3309,56 @@ impl Parser {
                 "unexpected token in expression: {other:?}"
             ))),
         }
+    }
+
+    /// Date/time primaries (#137): a typed literal (`DATE '2024-01-01'`,
+    /// `TIMESTAMPTZ '…'`, `INTERVAL '30 days'`, `INTERVAL '30' DAY`) or a bare
+    /// SQL-standard niladic function (`CURRENT_DATE`, `CURRENT_TIMESTAMP`,
+    /// `CURRENT_TIME`, `LOCALTIMESTAMP`, `LOCALTIME`). `None` if `w` starts
+    /// neither (nothing consumed).
+    fn temporal_primary(&mut self, w: &str) -> Result<Option<Expr>> {
+        let lower = w.to_ascii_lowercase();
+        let next_is_str = matches!(self.toks.get(self.pos + 1), Some(Tok::Str(_)));
+        if let (CastTarget::Temporal(kind), true) = (CastTarget::from_word(&lower), next_is_str) {
+            self.bump();
+            let Tok::Str(mut text) = self.bump() else {
+                unreachable!("checked a string follows");
+            };
+            if kind == TemporalKind::Interval {
+                // SQL-standard `INTERVAL '30' DAY [TO SECOND]` qualifier.
+                if let Some(unit) = self.peek_word().map(str::to_ascii_lowercase) {
+                    let units = ["year", "month", "day", "hour", "minute", "second"];
+                    if units.contains(&unit.as_str()) {
+                        self.bump();
+                        if text.trim().parse::<f64>().is_ok() {
+                            text = format!("{text} {unit}");
+                        }
+                        if self.eat_kw("to") {
+                            self.bump();
+                        }
+                    }
+                }
+            }
+            return Ok(Some(Expr::Cast {
+                e: Box::new(Expr::Str(text)),
+                target: CastTarget::Temporal(kind),
+            }));
+        }
+        let niladic = [
+            "current_date",
+            "current_timestamp",
+            "current_time",
+            "localtimestamp",
+            "localtime",
+        ];
+        if niladic.contains(&lower.as_str()) && !self.next_is_lparen() {
+            self.bump();
+            return Ok(Some(Expr::Func {
+                name: lower,
+                args: Vec::new(),
+            }));
+        }
+        Ok(None)
     }
 
     /// A `[a, b, c]` vector literal of numeric (optionally signed) components.

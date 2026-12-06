@@ -218,6 +218,7 @@ fn pg_type_name(ty: ColumnType) -> &'static str {
         ColumnType::Blob => "bytea",
         ColumnType::Vector(_) => "text",
         ColumnType::Numeric(_) => "numeric",
+        ColumnType::Temporal(k) => k.pg_name(),
     }
 }
 
@@ -298,6 +299,7 @@ impl Connection {
             SessionSet::Role(r) => self.session.set_role(r.clone()),
             SessionSet::Claims(c) => self.session.set_claims(c.clone()),
             SessionSet::Bypass(on) => self.session.set_bypass(*on),
+            SessionSet::TimeZone(tz) => self.session.set_time_zone(tz.clone()),
         }
     }
 
@@ -602,6 +604,14 @@ impl Connection {
 
     /// Execute a (possibly parameterized) statement, returning rows for SELECT.
     pub fn run(&mut self, stmt: &Stmt, params: &[Value]) -> Result<ResultSet> {
+        let mut rs = self.run_stmt(stmt, params)?;
+        // Render `timestamptz` cells in this session's zone and report the
+        // temporal type of computed columns (#137).
+        crate::temporal::stamp_result(&mut rs.types, &mut rs.rows);
+        Ok(rs)
+    }
+
+    fn run_stmt(&mut self, stmt: &Stmt, params: &[Value]) -> Result<ResultSet> {
         // Install this connection's principal into the executor for the duration
         // of the statement (Phase 7 RLS). Per-connection isolation: one handle's
         // SETs never reach another's statements (the executor reads only what is
@@ -699,6 +709,16 @@ impl Connection {
                     columns: vec![name.to_string()],
                     types: vec![ColumnType::Text],
                     rows: vec![vec![Value::Text(on.to_string())]],
+                })
+            }
+            Stmt::Show(name)
+                if name.eq_ignore_ascii_case("timezone")
+                    || name.eq_ignore_ascii_case("time zone") =>
+            {
+                Ok(ResultSet {
+                    columns: vec!["TimeZone".to_string()],
+                    types: vec![ColumnType::Text],
+                    rows: vec![vec![Value::Text(self.session.time_zone_name().to_string())]],
                 })
             }
             Stmt::Show(name) => Ok(show_result(name)),

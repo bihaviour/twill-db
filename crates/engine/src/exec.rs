@@ -37,6 +37,8 @@ thread_local! {
 /// (Phase 7 RLS). Called by [`crate::conn::Connection::run`] before execution.
 pub fn install_session(s: &SessionContext) {
     SESSION.with(|c| *c.borrow_mut() = s.clone());
+    // The session `TimeZone` + statement clock for the date/time types (#137).
+    crate::temporal::install(s.zone());
 }
 
 /// Read the installed principal.
@@ -446,6 +448,7 @@ fn eval_unary(op: &UnOp, e: &Expr, ctx: &EvalCtx) -> Result<Value> {
             Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
             Value::Real(r) => Ok(Value::Real(-r)),
             Value::Numeric(d) => Ok(Value::Numeric(d.neg())),
+            Value::Temporal(t) => crate::temporal::negate(t),
             other => Err(EngineError::sql(format!(
                 "cannot negate {}",
                 other.type_name()
@@ -539,6 +542,7 @@ fn cast_value(v: Value, target: CastTarget) -> Result<Value> {
             None => Ok(Value::Null),
         },
         CastTarget::Numeric(typmod) => to_numeric(v, typmod),
+        CastTarget::Temporal(kind) => crate::temporal::coerce(kind, v),
         CastTarget::Passthrough => Ok(v),
     }
 }
@@ -724,6 +728,10 @@ fn three_valued_or(a: Option<bool>, b: Option<bool>) -> Value {
 fn arith(op: BinOp, l: Value, r: Value) -> Result<Value> {
     if l.is_null() || r.is_null() {
         return Ok(Value::Null);
+    }
+    // Date/time arithmetic (#137): timestamp ± interval, date ± days, …
+    if let Some(res) = crate::temporal::arith(op, &l, &r) {
+        return res;
     }
     // A NUMERIC operand (with an int/numeric/text partner) stays exact (#135).
     let aop = match op {
@@ -1170,6 +1178,7 @@ fn lit_type(v: &Value) -> ColumnType {
         Value::Blob(_) => ColumnType::Blob,
         Value::Vector(x) => ColumnType::Vector(x.len() as u32),
         Value::Numeric(_) => ColumnType::Numeric(None),
+        Value::Temporal(t) => ColumnType::Temporal(t.kind()),
         _ => ColumnType::Text,
     }
 }
@@ -1600,6 +1609,9 @@ fn numeric_func_type(name: &str, first: Option<ColumnType>) -> Option<ColumnType
 
 /// Best-effort result type of a scalar function (for column-OID reporting).
 fn func_type(name: &str) -> ColumnType {
+    if let Some(k) = crate::temporal::func_kind(&name.to_ascii_lowercase()) {
+        return ColumnType::Temporal(k);
+    }
     match name.to_ascii_lowercase().as_str() {
         "length" | "char_length" | "character_length" | "abs" | "instr" | "strpos" | "sign"
         | "extract" | "unixepoch" => ColumnType::Integer,
@@ -1615,6 +1627,7 @@ fn cast_column_type(t: CastTarget) -> ColumnType {
         CastTarget::Int | CastTarget::Bool => ColumnType::Integer,
         CastTarget::Real => ColumnType::Real,
         CastTarget::Numeric(typmod) => ColumnType::Numeric(typmod),
+        CastTarget::Temporal(kind) => ColumnType::Temporal(kind),
         CastTarget::Text | CastTarget::Passthrough => ColumnType::Text,
     }
 }
@@ -2020,6 +2033,11 @@ pub(crate) fn column_name(expr: &Expr, alias: &Option<String>, idx: usize) -> St
 fn call_func(name: &str, args: Vec<Value>) -> Result<Value> {
     let lname = name.to_ascii_lowercase();
     if let Some(res) = numeric_func(&lname, &args) {
+        return res;
+    }
+    // Native date/time functions (#137); text/epoch arguments fall through to
+    // the stage-6C library below.
+    if let Some(res) = crate::temporal::call(&lname, &args) {
         return res;
     }
     match lname.as_str() {
@@ -2494,6 +2512,7 @@ fn pk_probe(
 /// A timestamp value (Int epoch, or ISO-8601 / `'now'` text) as epoch seconds.
 fn value_to_epoch(v: Option<&Value>) -> Option<i64> {
     match v {
+        Some(Value::Temporal(t)) => t.unix_secs(),
         Some(Value::Int(i)) => Some(*i),
         Some(Value::Real(r)) => Some(*r as i64),
         Some(Value::Text(s)) => {
@@ -2751,6 +2770,8 @@ fn value_to_json(v: &Value) -> String {
         }
         // An exact decimal is already valid JSON number text.
         Value::Numeric(d) => d.to_string(),
+        // Date/time as Postgres' JSON form (ISO-8601 `T`, `+HH:MM`).
+        Value::Temporal(t) => json_quote(&t.json_text()),
     }
 }
 
@@ -3725,6 +3746,7 @@ fn value_key(v: &Value) -> String {
         Value::Vector(_) => format!("v{}", crate::value::format_vector(v.as_vector().unwrap())),
         // Normalized so `1.5` and `1.50` group / dedupe together.
         Value::Numeric(d) => format!("n{}", d.normalized()),
+        Value::Temporal(t) => t.key(),
     }
 }
 

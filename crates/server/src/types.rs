@@ -9,7 +9,7 @@
 //! `numeric` (OID 1700) and sent as their exact text, so Bun.sql and
 //! node-postgres hand them back as strings, never lossy floats.
 
-use engine::{ColumnType, Decimal, Value};
+use engine::{ColumnType, Decimal, Interval, Temporal, TemporalKind, Value};
 
 // Postgres built-in type OIDs (from pg_type).
 pub const OID_BOOL: i32 = 16;
@@ -19,6 +19,34 @@ pub const OID_INT4: i32 = 23;
 pub const OID_TEXT: i32 = 25;
 pub const OID_FLOAT8: i32 = 701;
 pub const OID_NUMERIC: i32 = 1700;
+// Date/time (#137).
+pub const OID_DATE: i32 = 1082;
+pub const OID_TIME: i32 = 1083;
+pub const OID_TIMESTAMP: i32 = 1114;
+pub const OID_TIMESTAMPTZ: i32 = 1184;
+pub const OID_INTERVAL: i32 = 1186;
+
+/// The Postgres OID of a native date/time kind.
+pub fn temporal_oid(k: TemporalKind) -> i32 {
+    match k {
+        TemporalKind::Date => OID_DATE,
+        TemporalKind::Time => OID_TIME,
+        TemporalKind::Timestamp => OID_TIMESTAMP,
+        TemporalKind::TimestampTz => OID_TIMESTAMPTZ,
+        TemporalKind::Interval => OID_INTERVAL,
+    }
+}
+
+fn oid_temporal(oid: i32) -> Option<TemporalKind> {
+    Some(match oid {
+        OID_DATE => TemporalKind::Date,
+        OID_TIME => TemporalKind::Time,
+        OID_TIMESTAMP => TemporalKind::Timestamp,
+        OID_TIMESTAMPTZ => TemporalKind::TimestampTz,
+        OID_INTERVAL => TemporalKind::Interval,
+        _ => return None,
+    })
+}
 
 /// Map the engine's declared column type to a Postgres type OID. A vector has no
 /// core Postgres OID, so it is advertised as text (its `[1,2,3]` literal form),
@@ -31,6 +59,7 @@ pub fn column_type_oid(ct: ColumnType) -> i32 {
         ColumnType::Blob => OID_BYTEA,
         ColumnType::Vector(_) => OID_TEXT,
         ColumnType::Numeric(_) => OID_NUMERIC,
+        ColumnType::Temporal(k) => temporal_oid(k),
     }
 }
 
@@ -40,6 +69,9 @@ pub fn type_len(oid: i32) -> i16 {
         OID_BOOL => 1,
         OID_INT4 => 4,
         OID_INT8 | OID_FLOAT8 => 8,
+        OID_DATE => 4,
+        OID_TIME | OID_TIMESTAMP | OID_TIMESTAMPTZ => 8,
+        OID_INTERVAL => 16,
         _ => -1,
     }
 }
@@ -53,7 +85,17 @@ pub fn infer_column_oid(rows: &[Vec<Value>], col: usize) -> i32 {
     // Every value is an integer or NUMERIC, and at least one is NUMERIC.
     let mut any_numeric = false;
     let mut all_exact = true;
+    // A column whose non-NULL values all share one date/time kind (#137).
+    let mut temporal: Option<Option<TemporalKind>> = None;
     for row in rows {
+        if let Some(v) = row.get(col) {
+            match (v, temporal) {
+                (Value::Null, _) => {}
+                (Value::Temporal(t), None) => temporal = Some(Some(t.kind())),
+                (Value::Temporal(t), Some(Some(k))) if t.kind() == k => {}
+                _ => temporal = Some(None),
+            }
+        }
         match row.get(col) {
             Some(Value::Null) | None => {}
             Some(Value::Int(_)) => {
@@ -81,7 +123,7 @@ pub fn infer_column_oid(rows: &[Vec<Value>], col: usize) -> i32 {
                 all_exact = false;
             }
             // A vector reports as text (its `[1,2,3]` literal).
-            Some(Value::Text(_)) | Some(Value::Vector(_)) => {
+            Some(Value::Text(_)) | Some(Value::Vector(_)) | Some(Value::Temporal(_)) => {
                 seen = true;
                 all_int = false;
                 all_real = false;
@@ -90,7 +132,9 @@ pub fn infer_column_oid(rows: &[Vec<Value>], col: usize) -> i32 {
             }
         }
     }
-    if !seen {
+    if let Some(Some(k)) = temporal {
+        temporal_oid(k)
+    } else if !seen {
         OID_TEXT
     } else if all_int {
         OID_INT8
@@ -126,6 +170,9 @@ fn encode_text(v: &Value) -> Vec<u8> {
         Value::Blob(b) => hex_bytea(b).into_bytes(),
         Value::Vector(_) => v.render().unwrap_or_default().into_bytes(),
         Value::Numeric(d) => d.to_string().into_bytes(),
+        // Postgres text output (DateStyle ISO, IntervalStyle postgres), already
+        // rendered in the session zone by the engine.
+        Value::Temporal(t) => t.render().into_bytes(),
     }
 }
 
@@ -139,7 +186,64 @@ fn encode_binary(v: &Value) -> Vec<u8> {
         // No pg binary wire form for a vector; send its text literal.
         Value::Vector(_) => v.render().unwrap_or_default().into_bytes(),
         Value::Numeric(d) => numeric_binary(&d.to_string()),
+        Value::Temporal(t) => temporal_binary(t),
     }
+}
+
+/// Postgres binary date/time (`date_send` / `time_send` / `timestamp_send` /
+/// `interval_send`): the engine already uses Postgres' representation, so the
+/// payload is the big-endian integers — days or microseconds since 2000-01-01
+/// (UTC for timestamptz), and `(micros, days, months)` for an interval.
+fn temporal_binary(t: &Temporal) -> Vec<u8> {
+    match *t {
+        Temporal::Date(d) => d.to_be_bytes().to_vec(),
+        Temporal::Time(us) | Temporal::Timestamp(us) | Temporal::TimestampTz(us, _) => {
+            us.to_be_bytes().to_vec()
+        }
+        Temporal::Interval(ivl) => {
+            let mut b = Vec::with_capacity(16);
+            b.extend_from_slice(&ivl.micros.to_be_bytes());
+            b.extend_from_slice(&ivl.days.to_be_bytes());
+            b.extend_from_slice(&ivl.months.to_be_bytes());
+            b
+        }
+    }
+}
+
+/// Decode a bound parameter whose type the client declared in `Parse`: a
+/// date/time OID keeps text as text (no numeric inference — `20240101` is a
+/// date, not an integer) and decodes the binary wire form; any other OID
+/// falls back to [`decode_param`].
+pub fn decode_param_typed(bytes: &Option<Vec<u8>>, format: i16, oid: i32) -> Value {
+    let (Some(kind), Some(b)) = (oid_temporal(oid), bytes) else {
+        return decode_param(bytes, format);
+    };
+    if format != 1 {
+        return Value::Text(String::from_utf8_lossy(b).into_owned());
+    }
+    let i64_at = |o: usize| {
+        b.get(o..o + 8)
+            .map(|s| i64::from_be_bytes(s.try_into().unwrap()))
+    };
+    let i32_at = |o: usize| {
+        b.get(o..o + 4)
+            .map(|s| i32::from_be_bytes(s.try_into().unwrap()))
+    };
+    let t = match kind {
+        TemporalKind::Date => i32_at(0).map(Temporal::Date),
+        TemporalKind::Time => i64_at(0).map(Temporal::Time),
+        TemporalKind::Timestamp => i64_at(0).map(Temporal::Timestamp),
+        TemporalKind::TimestampTz => i64_at(0).map(|us| Temporal::TimestampTz(us, None)),
+        TemporalKind::Interval => match (i64_at(0), i32_at(8), i32_at(12)) {
+            (Some(micros), Some(days), Some(months)) => Some(Temporal::Interval(Interval {
+                months,
+                days,
+                micros,
+            })),
+            _ => None,
+        },
+    };
+    t.map_or(Value::Null, Value::Temporal)
 }
 
 /// Postgres binary `numeric` (`numeric_send`): `ndigits`, `weight`, `sign`,

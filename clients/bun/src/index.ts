@@ -10,7 +10,7 @@
 
 import { lib, cstr, readCString, ptr, STATUS, type Pointer } from "./ffi";
 
-export type Param = number | bigint | string | Uint8Array | null | number[] | boolean;
+export type Param = number | bigint | string | Uint8Array | null | number[] | boolean | Date;
 export type Row = Record<string, string | null>;
 
 /** Error carrying the numeric EngineStatus and whether a retry may help. */
@@ -32,6 +32,8 @@ function encodeParam(p: Param): Buffer {
   if (typeof p === "bigint") return cstr("i" + p.toString());
   if (typeof p === "number") return cstr((Number.isInteger(p) ? "i" : "f") + p.toString());
   if (typeof p === "string") return cstr("s" + p);
+  // A Date binds as ISO-8601 text; a date/time column parses it (#137).
+  if (p instanceof Date) return cstr("s" + p.toISOString());
   if (p instanceof Uint8Array) return cstr("b" + Buffer.from(p).toString("base64"));
   if (Array.isArray(p)) return cstr("v" + p.join(","));
   throw new EngineError(STATUS.ERR_MISUSE, `unsupported parameter type: ${typeof p}`);

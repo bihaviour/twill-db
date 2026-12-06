@@ -183,13 +183,13 @@ pub const CATALOG_QUERIES: &[CatalogCap] = &[
     },
     CatalogCap {
         marker: "show ",
-        purpose: "SHOW <guc>",
+        purpose: "SHOW <guc> (timezone answered from the engine session, #137)",
         support: Support::Answered,
         clients: "psql, Bun.sql",
     },
     CatalogCap {
         marker: "set ",
-        purpose: "session SET (search_path, role, …)",
+        purpose: "session SET (search_path, … no-op; ROLE / JWT claims / TIME ZONE forwarded to the engine)",
         support: Support::Stubbed,
         clients: "PostgREST, psql",
     },

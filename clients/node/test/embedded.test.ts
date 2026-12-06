@@ -178,3 +178,14 @@ test("NUMERIC is exact and surfaces as a string (never a lossy float)", () => {
     assert.throws(() => db.exec("INSERT INTO pay VALUES (3, 1e30)"), /numeric field overflow/);
   });
 });
+
+test("date/time columns: Date params in, Postgres text out (#137)", () => {
+  withDb((db) => {
+    db.exec("CREATE TABLE ev (id INTEGER PRIMARY KEY, due DATE, at TIMESTAMPTZ)");
+    db.query("INSERT INTO ev VALUES (?, ?, ?)", [1, "2024-01-31", new Date("2024-01-31T03:00:00Z")]);
+    const rows = db.query("SELECT due + INTERVAL '1 month' AS next, at FROM ev");
+    assert.deepEqual(rows, [{ next: "2024-02-29 00:00:00", at: "2024-01-31 03:00:00+00" }]);
+    db.exec("SET TIME ZONE 'America/New_York'");
+    assert.deepEqual(db.query("SELECT at FROM ev"), [{ at: "2024-01-30 22:00:00-05" }]);
+  });
+});

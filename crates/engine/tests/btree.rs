@@ -548,6 +548,24 @@ fn rand_num(r: &mut Rng) -> String {
     NUMS[r.below(NUMS.len() as u64) as usize].to_string()
 }
 
+/// `timestamptz` literals (#137), incl. one instant spelled three ways (zone
+/// offsets, a bare date read in the session zone) and the infinities.
+const TSS: [&str; 9] = [
+    "'2024-01-01 00:00:00+00'",
+    "'2024-01-01 07:00:00+07'",
+    "'2024-01-01'",
+    "'2024-03-10 07:00Z'",
+    "'2023-12-31 23:59:59.5Z'",
+    "'2024-07-01 12:00 Asia/Jakarta'",
+    "'infinity'",
+    "'-infinity'",
+    "NULL",
+];
+
+fn rand_ts(r: &mut Rng) -> String {
+    TSS[r.below(TSS.len() as u64) as usize].to_string()
+}
+
 fn rand_c(r: &mut Rng) -> String {
     if r.below(12) == 0 {
         "NULL".into()
@@ -563,7 +581,7 @@ fn query_pairs(r: &mut Rng) -> Vec<(String, String)> {
     let b = ["ann", "bob", "cy", "dee"][r.below(4) as usize];
     let c = r.below(100);
     let k = 1 + r.below(8);
-    let cols = "id, a, b, c, d, e";
+    let cols = "id, a, b, c, d, e, ts";
     let mut v = Vec::new();
     let mut filt = |p: String| {
         v.push((
@@ -590,6 +608,12 @@ fn query_pairs(r: &mut Rng) -> Vec<(String, String)> {
     filt(format!("e <= {n2}"));
     filt(format!("e = {n1} AND d = {n2}"));
     filt(format!("e IN ({n1}, {n2})"));
+    let (t1, t2) = (rand_ts(r), rand_ts(r));
+    filt(format!("ts = {t1}"));
+    filt(format!("ts > {t1}"));
+    filt(format!("ts <= {t2}"));
+    filt(format!("ts BETWEEN {t1} AND {t2}"));
+    filt(format!("ts IN ({t1}, {t2})"));
     v.push((
         format!("SELECT count(*), sum(c) FROM t WHERE a >= {a}"),
         format!("SELECT count(*), sum(c) FROM t WHERE NOT NOT (a >= {a})"),
@@ -602,6 +626,8 @@ fn query_pairs(r: &mut Rng) -> Vec<(String, String)> {
         ("id DESC", "id + 0 DESC"),
         ("d", "d + 0"),
         ("d DESC", "d + 0 DESC"),
+        ("ts DESC", "ts + INTERVAL '0' DESC"),
+        ("ts", "ts + INTERVAL '0'"),
     ] {
         v.push((
             format!("SELECT {cols} FROM t ORDER BY {ord} LIMIT {k}"),
@@ -620,8 +646,9 @@ fn query_pairs(r: &mut Rng) -> Vec<(String, String)> {
 }
 
 const SCHEMA: &str =
-    "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c INTEGER, d NUMERIC, e)";
-const INDEXES: [&str; 7] = [
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c INTEGER, d NUMERIC, e, ts TIMESTAMPTZ)";
+const INDEXES: [&str; 8] = [
+    "CREATE INDEX t_ts ON t (ts DESC)",
     "CREATE INDEX t_d ON t (d)",
     "CREATE INDEX t_ed ON t (e, d DESC)",
     "CREATE INDEX t_a ON t (a)",
@@ -671,13 +698,14 @@ fn index_scan_equals_full_scan_under_random_dml_and_snapshots() {
         for step in 0..400 {
             let stmt = match r.below(20) {
                 0..=7 => format!(
-                    "INSERT INTO t VALUES ({}, {}, {}, {}, {}, {})",
+                    "INSERT INTO t VALUES ({}, {}, {}, {}, {}, {}, {})",
                     1 + r.below(60),
                     rand_a(&mut r),
                     rand_b(&mut r),
                     rand_c(&mut r),
                     rand_num(&mut r),
-                    rand_num(&mut r)
+                    rand_num(&mut r),
+                    rand_ts(&mut r)
                 ),
                 8..=9 => format!(
                     "UPDATE t SET a = {} WHERE id = {}",
@@ -1204,5 +1232,90 @@ fn index_edge_cases_from_review() {
     assert_eq!(def, "CREATE INDEX ev_order ON ev USING btree (\"order\")");
     db.exec("DROP INDEX ev_order").unwrap();
     db.exec(&def).unwrap();
+    let _ = fs::remove_file(&p);
+}
+
+/// #137: date/time keys order and probe like `Value::sql_cmp` — the headline
+/// `ORDER BY ts DESC LIMIT n` on an indexed timestamptz, text constants read as
+/// the column's type, instants equal across offsets, and a date index.
+#[test]
+fn temporal_indexes_order_and_probe_like_a_scan() {
+    let p = db_path("temporal");
+    let mut db = open(&p);
+    db.exec("CREATE TABLE ev (id INTEGER PRIMARY KEY, at TIMESTAMPTZ, day DATE, dur INTERVAL)")
+        .unwrap();
+    db.exec("CREATE INDEX ev_at ON ev (at)").unwrap();
+    db.exec("CREATE INDEX ev_day ON ev (day DESC)").unwrap();
+    db.exec("CREATE INDEX ev_dur ON ev (dur)").unwrap();
+    for i in 0..40 {
+        db.exec(&format!(
+            "INSERT INTO ev VALUES ({i}, TIMESTAMPTZ '2024-01-01 00:00Z' + INTERVAL '{h} hours', \
+             DATE '2024-01-01' + {d}, INTERVAL '{m} minutes')",
+            h = (i * 7) % 40,
+            d = i % 9,
+            m = (i * 13) % 50
+        ))
+        .unwrap();
+    }
+    let headline = "SELECT id, at FROM ev ORDER BY at DESC LIMIT 5";
+    assert!(
+        plan(&mut db, headline).contains("Index Scan"),
+        "{}",
+        plan(&mut db, headline)
+    );
+    assert_eq!(
+        q(&mut db, headline),
+        q(
+            &mut db,
+            "SELECT id, at FROM ev ORDER BY at + INTERVAL '0' DESC LIMIT 5"
+        )
+    );
+    for (ix, reference) in [
+        (
+            "SELECT id FROM ev WHERE at > '2024-01-02 06:00+07' ORDER BY id",
+            "SELECT id FROM ev WHERE NOT NOT (at > '2024-01-02 06:00+07') ORDER BY id",
+        ),
+        (
+            "SELECT id FROM ev WHERE at = '2024-01-01 14:00+07' ORDER BY id",
+            "SELECT id FROM ev WHERE NOT NOT (at = '2024-01-01 07:00Z') ORDER BY id",
+        ),
+        (
+            "SELECT id FROM ev WHERE day BETWEEN '2024-01-03' AND DATE '2024-01-05' ORDER BY id",
+            "SELECT id FROM ev WHERE NOT NOT (day BETWEEN '2024-01-03' AND '2024-01-05') ORDER BY id",
+        ),
+        (
+            "SELECT id FROM ev WHERE dur = INTERVAL '0.5 hours' ORDER BY id",
+            "SELECT id FROM ev WHERE NOT NOT (dur = '30 minutes') ORDER BY id",
+        ),
+    ] {
+        assert!(plan(&mut db, ix).contains("Index Scan"), "{ix}: {}", plan(&mut db, ix));
+        let got = q(&mut db, ix);
+        assert!(!got.is_empty(), "{ix}");
+        assert_eq!(got, q(&mut db, reference), "{ix}");
+    }
+    // A cross-kind probe (timestamp vs a date column) is left to the scan.
+    let x = "SELECT id FROM ev WHERE day = TIMESTAMP '2024-01-03 00:00' ORDER BY id";
+    assert!(
+        plan(&mut db, x).contains("Seq Scan"),
+        "{}",
+        plan(&mut db, x)
+    );
+    assert_eq!(
+        q(&mut db, x),
+        q(
+            &mut db,
+            "SELECT id FROM ev WHERE day = DATE '2024-01-03' ORDER BY id"
+        )
+    );
+    // Replay rebuilds the index from the temporal rows.
+    drop(db);
+    let mut db = open(&p);
+    assert_eq!(
+        q(&mut db, headline),
+        q(
+            &mut db,
+            "SELECT id, at FROM ev ORDER BY at + INTERVAL '0' DESC LIMIT 5"
+        )
+    );
     let _ = fs::remove_file(&p);
 }

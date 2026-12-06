@@ -937,6 +937,8 @@ fn value_json(v: &Value) -> String {
         Value::Vector(_) => "null".to_string(),
         // Exact decimal text is a valid JSON number (PostgREST emits numeric so).
         Value::Numeric(d) => d.to_string(),
+        // Postgres' JSON date/time form (`2024-01-01T10:00:00+00:00`), #137.
+        Value::Temporal(t) => json_string(&t.json_text()),
     }
 }
 
