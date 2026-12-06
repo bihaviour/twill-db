@@ -4272,17 +4272,18 @@ mod relational {
             .iter()
             .map(|&(i, j)| if jc.swapped { (j - lw, i) } else { (i, j - lw) })
             .unzip();
-        // NUMERIC compares equal to numeric TEXT (#135), which a byte-equal key
-        // cannot see: fall back to the nested loop if a key pair mixes them.
-        let mask = |rel: &Relation, c: usize| {
+        // Byte-equal keys must find every SQL-equal pair; when the columns hold
+        // kinds where that fails (#135 NUMERIC vs TEXT, f64-compared numbers),
+        // fall back to the nested loop.
+        let kinds = |rel: &Relation, c: usize| {
             rel.rows
                 .iter()
-                .fold(0u8, |m, r| m | crate::btree::class_bit(&r[c]))
+                .fold(0u16, |m, r| m | crate::btree::value_bits(&r[c]))
         };
         if ok
             .iter()
             .zip(&ik)
-            .any(|(&o, &i)| crate::btree::risky_classes(mask(outer, o), mask(inner, i)))
+            .any(|(&o, &i)| !crate::btree::join_key_safe(kinds(outer, o), kinds(inner, i)))
         {
             return None;
         }

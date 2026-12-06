@@ -26,20 +26,28 @@
 //! * NULL is one raw byte — `0x00` when the part sorts NULLs first, `0xFF` when
 //!   last — so NULL placement is per part and survives a `DESC` flip.
 //! * A non-NULL value is a raw `0x01` marker followed by a class tag and a
-//!   payload (bitwise-complemented for a `DESC` part). Numbers (`INTEGER` and
-//!   `REAL`) share one class and encode as an order-preserving `f64`, matching
-//!   the engine's numeric comparison (it compares mixed numerics as `f64`);
-//!   text/blob payloads are byte-escaped and terminated (`C` collation, like
-//!   Rust's `String` ordering). Distinct classes never compare equal, so a probe
-//!   can never miss a row of another class that SQL would consider equal.
+//!   payload (bitwise-complemented for a `DESC` part). Numbers — `INTEGER`,
+//!   `REAL` and exact `NUMERIC` (#135) — share one class and encode as their
+//!   **exact** decimal value (sign, exponent, digits; a `REAL` as its shortest
+//!   round-trip decimal, the view `fk::key_of` takes), so `2 = 2.0 = 2.00`
+//!   encode alike and distinct high-precision NUMERICs never collide. Text/blob
+//!   payloads are byte-escaped and terminated (`C` collation).
+//!
+//! The engine itself compares some numbers as `f64` (INTEGER/REAL pairs, and
+//! NUMERIC vs REAL), and NUMERIC equal to numeric TEXT. So per key part the
+//! index tracks which kinds it has held, and the planner only issues an exact
+//! point probe when every SQL-equal key must encode identically; otherwise it
+//! probes the value's whole `f64` rounding interval, or leaves the conjunct to
+//! the scan ([`probe_use`]). Index ordering is likewise only used for parts whose
+//! kinds are totally ordered by the encoding ([`order_safe`]).
 //!
 //! Every encoding is self-delimiting, which lets the planner bound composite
 //! prefixes (`WHERE a = ? AND b > ?`) with plain byte ranges.
 //!
-//! **Extending the encoding** (e.g. an exact `NUMERIC`, #135): add a case to
-//! [`encode_value`] that sorts consistently with `Value::sql_cmp` against the
-//! other members of its comparison class (a decimal that compares with
-//! integers must live in [`CLASS_NUMERIC`]) and teach [`part_len`] its length.
+//! **Extending the encoding** (e.g. date/time types, #137): add a case to
+//! [`encode_value`] (and [`seen_bit`]) that sorts consistently with
+//! `Value::sql_cmp` against every value it compares with, and teach
+//! [`part_len`] its length.
 
 use crate::catalog::TableSchema;
 use crate::error::{EngineError, Result};
@@ -64,81 +72,147 @@ const CLASS_TEXT: u8 = 0x20;
 const CLASS_BLOB: u8 = 0x30;
 const CLASS_VECTOR: u8 = 0x40;
 
-/// Per-part "seen" bits: which classes a key part has ever held. The planner
-/// only lets the index stand in for an `ORDER BY` when a part is single-class
-/// (mixed classes are incomparable, so a sort over them is not a total order).
-const SEEN_NULL: u8 = 1;
-const SEEN_NUMERIC: u8 = 2;
-const SEEN_TEXT: u8 = 4;
-const SEEN_BLOB: u8 = 8;
-const SEEN_VECTOR: u8 = 16;
-const SEEN_NAN: u8 = 32;
-/// An exact NUMERIC (#135). It shares the numeric class (encoded by its `f64`
-/// image), but NUMERIC also compares *exactly* with INTEGER and with numeric
-/// TEXT, so the planner tracks it separately (see [`probe_ok`]).
-const SEEN_DECIMAL: u8 = 64;
+/// Numeric sub-tags (after `CLASS_NUMERIC`), in value order.
+const NUM_NEG_INF: u8 = 0x20;
+const NUM_NEG: u8 = 0x40;
+const NUM_ZERO: u8 = 0x80;
+const NUM_POS: u8 = 0xC0;
+const NUM_POS_INF: u8 = 0xE0;
+const NUM_NAN: u8 = 0xF0;
+
+/// Per-part "seen" bits: which kinds of value a key part has ever held. They
+/// never shrink (until a rebuild), so decisions based on them are conservative.
+/// The planner uses them to know when a point probe is exact and when the index
+/// may stand in for an `ORDER BY` (see [`point_safe`], [`order_safe`]).
+const SEEN_NULL: u16 = 1;
+/// INTEGER with `|i| < 2^53` (exactly representable as `f64`).
+const SEEN_INT: u16 = 2;
+const SEEN_TEXT: u16 = 4;
+const SEEN_BLOB: u16 = 8;
+const SEEN_VECTOR: u16 = 16;
+const SEEN_NAN: u16 = 32;
+/// An exact NUMERIC (#135).
+const SEEN_DECIMAL: u16 = 64;
+const SEEN_REAL: u16 = 128;
+/// INTEGER with `|i| >= 2^53`: the engine compares integers as `f64`, so two
+/// such values can compare equal while differing exactly.
+const SEEN_BIGINT: u16 = 256;
+const NUMERIC_FAMILY: u16 = SEEN_INT | SEEN_DECIMAL | SEEN_REAL | SEEN_BIGINT | SEEN_NAN;
+
+/// The "seen" bit of a value.
+fn seen_bit(v: &Value) -> u16 {
+    match v {
+        Value::Null => SEEN_NULL,
+        Value::Int(i) if i.unsigned_abs() < (1u64 << 53) => SEEN_INT,
+        Value::Int(_) => SEEN_BIGINT,
+        Value::Real(r) if r.is_nan() => SEEN_NAN,
+        Value::Real(_) => SEEN_REAL,
+        Value::Numeric(_) => SEEN_DECIMAL,
+        Value::Text(_) => SEEN_TEXT,
+        Value::Blob(_) => SEEN_BLOB,
+        Value::Vector(_) => SEEN_VECTOR,
+    }
+}
 
 /// Append the ascending encoding of a non-NULL value (class tag + payload) and
 /// return its "seen" bit. NULL is handled by [`encode_part`].
-fn encode_value(out: &mut Vec<u8>, v: &Value) -> u8 {
+///
+/// INTEGER, REAL and NUMERIC share one class, encoded as their **exact**
+/// decimal value (a REAL as its shortest round-trip decimal — the same exact
+/// view `fk::key_of` takes), so `2`, `2.0` and `2.00` encode alike and two
+/// distinct NUMERICs never collide. A new variant that compares with numbers
+/// (e.g. a date/time type, #137) needs its own class or a place in this one.
+fn encode_value(out: &mut Vec<u8>, v: &Value) -> u16 {
     match v {
-        Value::Int(i) => encode_f64(out, *i as f64),
-        Value::Real(r) => encode_f64(out, *r),
-        // NUMERIC (#135) joins the numeric class through its `f64` image. `f64`
-        // rounding is monotone, so values that compare equal (exactly, or as
-        // `f64` against REAL) always encode equal, and `a < b` never encodes
-        // `a > b`: probes stay supersets (rechecked by the caller). Distinct
-        // decimals may share an image, so index *ordering* is refused for a
-        // part that holds NUMERIC (`order_direction`).
-        Value::Numeric(d) => {
-            let seen = encode_f64(out, d.to_f64());
-            if seen == SEEN_NAN {
-                seen
+        Value::Int(i) => {
+            let s = i.unsigned_abs().to_string();
+            encode_decimal(out, *i < 0, &s);
+        }
+        Value::Real(r) if r.is_finite() => {
+            // `{:e}` is the shortest round-trip form (no float noise digits).
+            encode_decimal(out, *r < 0.0, &format!("{:e}", r.abs()));
+        }
+        Value::Real(r) => {
+            out.push(CLASS_NUMERIC);
+            out.push(if r.is_nan() {
+                NUM_NAN
+            } else if *r > 0.0 {
+                NUM_POS_INF
             } else {
-                SEEN_DECIMAL
+                NUM_NEG_INF
+            });
+        }
+        Value::Numeric(d) => {
+            let s = d.to_string();
+            match s.strip_prefix('-') {
+                Some(m) => encode_decimal(out, true, m),
+                None => encode_decimal(out, false, &s),
             }
         }
         Value::Text(s) => {
             out.push(CLASS_TEXT);
             escape(out, s.as_bytes());
-            SEEN_TEXT
         }
         Value::Blob(b) => {
             out.push(CLASS_BLOB);
             escape(out, b);
-            SEEN_BLOB
         }
         Value::Vector(x) => {
             out.push(CLASS_VECTOR);
             let bytes: Vec<u8> = x.iter().flat_map(|f| f.to_be_bytes()).collect();
             escape(out, &bytes);
-            SEEN_VECTOR
         }
-        Value::Null => SEEN_NULL,
+        Value::Null => {}
     }
+    seen_bit(v)
 }
 
-/// Order-preserving `f64`: flip the sign bit of positives, all bits of
-/// negatives. `-0.0` folds to `0.0` (they compare equal); NaN is canonicalized
-/// and sorts above `+inf` (it compares with nothing, so it is flagged as its
-/// own "seen" class).
-fn encode_f64(out: &mut Vec<u8>, f: f64) -> u8 {
+/// Normalized significant digits and exponent of an unsigned decimal literal
+/// (`123.45`, `0.0012`, `1.5e-7`): value = `0.d1d2… × 10^exp`, no leading or
+/// trailing zero digits. Empty digits means zero.
+fn decimal_digits(mag: &str) -> (Vec<u8>, i64) {
+    let (mant, sci) = match mag.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i64>().unwrap_or(0)),
+        None => (mag, 0),
+    };
+    let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
+    let all: Vec<u8> = int
+        .bytes()
+        .chain(frac.bytes())
+        .filter(u8::is_ascii_digit)
+        .map(|b| b - b'0')
+        .collect();
+    let lead = all.iter().take_while(|&&d| d == 0).count();
+    let mut digits = all[lead..].to_vec();
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    (digits, int.len() as i64 - lead as i64 + sci)
+}
+
+/// Encode an exact decimal (`neg` + unsigned magnitude text) in the numeric
+/// class: zero / positive / negative sub-tag, then a biased exponent and the
+/// digits (`1..=10`) with a `0` terminator — complemented for negatives, so
+/// byte order is value order.
+fn encode_decimal(out: &mut Vec<u8>, neg: bool, mag: &str) {
     out.push(CLASS_NUMERIC);
-    let (f, seen) = if f.is_nan() {
-        (f64::NAN, SEEN_NAN)
-    } else if f == 0.0 {
-        (0.0, SEEN_NUMERIC)
+    let (digits, exp) = decimal_digits(mag);
+    if digits.is_empty() {
+        out.push(NUM_ZERO);
+        return;
+    }
+    let mut body = Vec::with_capacity(digits.len() + 5);
+    let biased = (exp.clamp(i32::MIN as i64 + 1, i32::MAX as i64) + (1i64 << 31)) as u32;
+    body.extend_from_slice(&biased.to_be_bytes());
+    body.extend(digits.iter().map(|d| d + 1));
+    body.push(0);
+    if neg {
+        out.push(NUM_NEG);
+        out.extend(body.iter().map(|b| !b));
     } else {
-        (f, SEEN_NUMERIC)
-    };
-    let bits = f.to_bits();
-    let k = if bits >> 63 == 1 {
-        !bits
-    } else {
-        bits | (1 << 63)
-    };
-    out.extend_from_slice(&k.to_be_bytes());
-    seen
+        out.push(NUM_POS);
+        out.extend(body);
+    }
 }
 
 /// Byte-string escaping: `0x00` → `0x00 0xFF`, terminated by `0x00 0x01`, so the
@@ -157,7 +231,7 @@ fn escape(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// Encode one key part (NULL marker, or `VALUE` + possibly-complemented value).
-fn encode_part(out: &mut Vec<u8>, v: &Value, desc: bool, nulls_first: bool) -> u8 {
+fn encode_part(out: &mut Vec<u8>, v: &Value, desc: bool, nulls_first: bool) -> u16 {
     if v.is_null() {
         out.push(if nulls_first { NULL_LOW } else { NULL_HIGH });
         return SEEN_NULL;
@@ -175,21 +249,28 @@ fn encode_part(out: &mut Vec<u8>, v: &Value, desc: bool, nulls_first: bool) -> u
 
 /// Length of the encoded part at the head of `bytes` (`None` if malformed).
 fn part_len(bytes: &[u8], desc: bool) -> Option<usize> {
+    let at = |i: usize| bytes.get(i).map(|&b| if desc { !b } else { b });
     match *bytes.first()? {
         NULL_LOW | NULL_HIGH => Some(1),
-        VALUE => {
-            let raw = *bytes.get(1)?;
-            let class = if desc { !raw } else { raw };
-            if class == CLASS_NUMERIC {
-                return Some(2 + 8);
+        VALUE if at(1)? == CLASS_NUMERIC => {
+            let end = match at(2)? {
+                NUM_POS => 0x00,
+                NUM_NEG => 0xFF,
+                _ => return Some(3),
+            };
+            // Sub-tag, 4 exponent bytes, then digits up to the terminator.
+            let mut i = 7;
+            while at(i)? != end {
+                i += 1;
             }
-            // Escaped payload: find the (possibly complemented) terminator.
-            let (zero, esc) = if desc { (0xFF, 0x00) } else { (0x00, 0xFF) };
+            Some(i + 1)
+        }
+        VALUE => {
+            // Escaped payload: find the terminator `0x00 0x01`.
             let mut i = 2;
             loop {
-                let b = *bytes.get(i)?;
-                if b == zero {
-                    if *bytes.get(i + 1)? == esc {
+                if at(i)? == 0 {
+                    if at(i + 1)? == 0xFF {
                         i += 2;
                         continue;
                     }
@@ -260,7 +341,7 @@ pub(crate) enum RowKey {
     Key {
         bytes: Vec<u8>,
         has_null: bool,
-        seen: Vec<u8>,
+        seen: Vec<u16>,
     },
     /// The key (or predicate) failed to evaluate; such a row is always a
     /// candidate so a lookup can never hide it.
@@ -275,7 +356,7 @@ pub struct BtreeIndex {
     cols: Vec<Option<usize>>,
     entries: BTreeSet<(Vec<u8>, u64)>,
     unkeyed: BTreeSet<u64>,
-    seen: Vec<u8>,
+    seen: Vec<u16>,
 }
 
 impl BtreeIndex {
@@ -892,14 +973,6 @@ pub(crate) fn key_candidates(
     row: &[Value],
 ) -> Option<Vec<u64>> {
     let (ix, perm) = index_for_columns(store, table, cols)?;
-    if ix
-        .seen
-        .iter()
-        .zip(&perm)
-        .any(|(&seen, &p)| !probe_ok(seen, &row[cols[p]]))
-    {
-        return None;
-    }
     let mut prefix = Vec::new();
     for (part, &p) in ix.def.keys.iter().zip(&perm) {
         encode_part(&mut prefix, &row[cols[p]], part.desc, part.nulls_first);
@@ -931,42 +1004,6 @@ pub(crate) fn key_candidates_for(
     vids.sort_unstable();
     vids.dedup();
     Some(vids)
-}
-
-/// **Lookup helper for other engine paths** (e.g. FK enforcement, #133): every
-/// row version of `table` whose columns `cols` are SQL-equal to `key` (NULL
-/// never matches), found through a B-tree led by those columns when one exists,
-/// else by a scan. No MVCC filtering — the caller applies the visibility rule
-/// it needs (`visible_to_writer` / `visible_to_reader`). Ordered by vid.
-// Exposed for the FK-enforcement work (#133), developed in parallel; exercised
-// by this module's tests until that lands.
-#[allow(dead_code)]
-pub fn rows_with_key<'t>(
-    store: &'t Store,
-    table: &str,
-    cols: &[usize],
-    key: &[Value],
-) -> Vec<&'t RowVersion> {
-    let Some(t) = store.table(table) else {
-        return Vec::new();
-    };
-    if key.iter().any(Value::is_null) || cols.len() != key.len() {
-        return Vec::new();
-    }
-    let matches = |r: &RowVersion| {
-        cols.iter()
-            .zip(key)
-            .all(|(&c, k)| r.values.get(c).and_then(|v| v.sql_eq(k)) == Some(true))
-    };
-    match key_candidates_for(store, table, cols, key) {
-        Some(vids) => {
-            vids.into_iter()
-                .filter_map(|v| t.version(v))
-                .filter(|r| matches(r))
-                .collect()
-        }
-        None => t.rows.iter().filter(|r| matches(r)).collect(),
-    }
 }
 
 /// Enforce every user `CREATE UNIQUE INDEX` on `table` for rows being written:
@@ -1050,34 +1087,102 @@ enum Constraint {
     Range(Option<Value>, Option<Value>),
 }
 
-/// Whether probing a key part that has held the classes in `seen` with `v` can
-/// only miss rows SQL would *not* match. Classes never compare equal — except
-/// NUMERIC, which compares exactly with numeric TEXT (#135): a NUMERIC probe
-/// into a part holding TEXT, or a TEXT probe into a part holding NUMERIC, could
-/// miss a match, so the planner leaves that conjunct to the scan.
-fn probe_ok(seen: u8, v: &Value) -> bool {
+/// How a constant may probe a key part that has held the kinds in `seen`.
+#[derive(Clone, Copy, PartialEq)]
+enum ProbeUse {
+    /// Every key SQL considers equal to the value encodes exactly like it.
+    Point,
+    /// SQL may also equate keys with other encodings (the engine compares
+    /// INTEGER/REAL as `f64`): probe the whole `f64` rounding interval instead.
+    Widen,
+    /// Keys of another class may compare equal (NUMERIC vs numeric TEXT, #135):
+    /// leave this conjunct to the scan.
+    No,
+}
+
+fn probe_use(seen: u16, v: &Value) -> ProbeUse {
+    let numeric = |unsafe_kinds: u16| {
+        if seen & unsafe_kinds == 0 {
+            ProbeUse::Point
+        } else {
+            ProbeUse::Widen
+        }
+    };
     match v {
-        Value::Numeric(_) => seen & SEEN_TEXT == 0,
-        Value::Text(_) => seen & SEEN_DECIMAL == 0,
-        _ => true,
+        Value::Null | Value::Blob(_) | Value::Vector(_) => ProbeUse::Point,
+        // |i| < 2^53 equals another key only when exactly equal.
+        Value::Int(_) if seen_bit(v) == SEEN_INT => ProbeUse::Point,
+        Value::Int(_) => numeric(SEEN_BIGINT | SEEN_REAL),
+        Value::Real(_) => numeric(SEEN_BIGINT | SEEN_DECIMAL),
+        Value::Numeric(_) if seen & SEEN_TEXT != 0 => ProbeUse::No,
+        Value::Numeric(_) => numeric(SEEN_REAL),
+        Value::Text(_) if seen & SEEN_DECIMAL != 0 => ProbeUse::No,
+        Value::Text(_) => ProbeUse::Point,
     }
 }
 
-/// The comparison-class bit of a value (`0` for NULL) — lets a caller detect
-/// key columns where NUMERIC meets TEXT ([`risky_classes`]).
-pub(crate) fn class_bit(v: &Value) -> u8 {
+/// The `f64` the engine compares a number as, if `v` is one.
+fn f64_image(v: &Value) -> Option<f64> {
     match v {
-        Value::Null => 0,
-        Value::Numeric(_) => SEEN_DECIMAL,
-        Value::Text(_) => SEEN_TEXT,
-        _ => SEEN_NUMERIC,
+        Value::Int(i) => Some(*i as f64),
+        Value::Real(r) => Some(*r),
+        Value::Numeric(d) => Some(d.to_f64()),
+        _ => None,
     }
 }
 
-/// Whether two sides' class masks could compare NUMERIC with TEXT — then an
-/// encoding-equality lookup (hash join) is not a safe superset.
-pub(crate) fn risky_classes(a: u8, b: u8) -> bool {
-    (a & SEEN_DECIMAL != 0 && b & SEEN_TEXT != 0) || (a & SEEN_TEXT != 0 && b & SEEN_DECIMAL != 0)
+/// The adjacent `f64` above (`up`) or below `f` (saturating at ±infinity).
+fn f64_step(f: f64, up: bool) -> f64 {
+    if f.is_nan() || (f.is_infinite() && (f > 0.0) == up) {
+        return f;
+    }
+    if f == 0.0 {
+        let tiny = f64::from_bits(1);
+        return if up { tiny } else { -tiny };
+    }
+    let b = f.to_bits();
+    f64::from_bits(if (f > 0.0) == up { b + 1 } else { b - 1 })
+}
+
+/// A range bound widened to cover every key SQL could order on `v`'s side of
+/// it: for a number, the neighbouring `f64` (its shortest decimal lies outside
+/// the rounding interval of `v`'s image, so the bound is a strict superset under
+/// both exact and `f64` comparison); `None` = unbounded. Other values as-is.
+fn widen(v: &Value, up: bool) -> Option<Value> {
+    match f64_image(v) {
+        Some(f) if f.is_nan() => None,
+        Some(f) => Some(Value::Real(f64_step(f, up))),
+        None => Some(v.clone()),
+    }
+}
+
+/// The kinds-seen bit of a value — hash-join callers fold these per key column
+/// and check [`join_key_safe`].
+pub(crate) fn value_bits(v: &Value) -> u16 {
+    seen_bit(v)
+}
+
+/// Whether byte-equal [`equality_key`]s find every pair SQL considers equal
+/// between key columns that have held kinds `a` and `b`. Not when NUMERIC meets
+/// TEXT, when `f64`-compared numbers that differ exactly can meet (large
+/// integers with large integers or REAL), or REAL meets NUMERIC.
+pub(crate) fn join_key_safe(a: u16, b: u16) -> bool {
+    let cross = |x: u16, y: u16| (a & x != 0 && b & y != 0) || (a & y != 0 && b & x != 0);
+    !(cross(SEEN_TEXT, SEEN_DECIMAL)
+        || cross(SEEN_BIGINT, SEEN_BIGINT | SEEN_REAL)
+        || cross(SEEN_REAL, SEEN_DECIMAL))
+}
+
+/// Whether a key part holding kinds `seen` is totally ordered by its encoding
+/// exactly as `ORDER BY` (`Value::sql_cmp`) orders it — ties included.
+fn order_safe(seen: u16) -> bool {
+    let v = seen & !SEEN_NULL;
+    if v & NUMERIC_FAMILY == 0 {
+        return v.count_ones() <= 1;
+    }
+    v & !NUMERIC_FAMILY == 0
+        && v & (SEEN_NAN | SEEN_BIGINT) == 0
+        && !(v & SEEN_REAL != 0 && v & SEEN_DECIMAL != 0)
 }
 
 /// Split a `WHERE` into its top-level `AND` conjuncts.
@@ -1171,6 +1276,32 @@ fn constraint_on(
     }
 }
 
+/// Adapt a constraint to what the key part has held (see [`ProbeUse`]): an
+/// equality that is not an exact point becomes a (widened) one-value range; an
+/// `IN` list with such a value, or any unusable value, drops the constraint.
+fn usable(k: Constraint, seen: u16) -> Option<Constraint> {
+    match k {
+        Constraint::Eq(vs) => {
+            let uses: Vec<ProbeUse> = vs.iter().map(|v| probe_use(seen, v)).collect();
+            if uses.iter().all(|u| *u == ProbeUse::Point) {
+                Some(Constraint::Eq(vs))
+            } else if vs.len() == 1 && uses[0] == ProbeUse::Widen {
+                let v = vs.into_iter().next();
+                Some(Constraint::Range(v.clone(), v))
+            } else {
+                None
+            }
+        }
+        Constraint::Range(lo, hi) => {
+            let ok = [&lo, &hi]
+                .into_iter()
+                .flatten()
+                .all(|v| probe_use(seen, v) != ProbeUse::No);
+            ok.then_some(Constraint::Range(lo, hi))
+        }
+    }
+}
+
 /// Mirror a comparison so the key is on the left (`5 < a` → `a > 5`).
 fn flip(op: BinOp) -> Option<BinOp> {
     Some(match op {
@@ -1238,6 +1369,64 @@ fn plan_index(
         }
     }
     let keys = &ix.def.keys;
+    let Bindings { eqs, used, range } = bind_parts(ix, schema, conj, params);
+    let combos = eqs
+        .iter()
+        .try_fold(1usize, |acc, v| acc.checked_mul(v.len().max(1)));
+    let combos = combos.filter(|&n| n <= MAX_PROBES)?;
+    let n_eq = eqs.len();
+
+    let ordered = if order.is_empty() || combos > 1 || !ix.unkeyed.is_empty() {
+        None
+    } else {
+        order_direction(ix, schema, order, n_eq)
+    };
+    let full_eq_unique = ix.def.unique && n_eq == keys.len() && combos == 1;
+    let filter_driven = n_eq > 0 || range.is_some();
+    if !filter_driven && !(ordered.is_some() && has_limit) {
+        return None;
+    }
+    let score = if full_eq_unique {
+        1000
+    } else {
+        (n_eq as u32) * 10
+            + if range.is_some() { 5 } else { 0 }
+            + if ordered.is_some() { 3 } else { 0 }
+    };
+
+    let ranges = expand_ranges(keys, &eqs, &range);
+    let mut cond = used.join(" AND ");
+    if let Some(o) = &ordered {
+        if !cond.is_empty() {
+            cond.push_str("; ");
+        }
+        cond.push_str(if o.reverse {
+            "index order (backward) satisfies ORDER BY"
+        } else {
+            "index order satisfies ORDER BY"
+        });
+    }
+    Some(Candidate {
+        score,
+        scan: IndexScan {
+            index: ix.def.name.clone(),
+            ranges,
+            order: ordered,
+            cond,
+        },
+    })
+}
+
+/// What a query's conjuncts bind on an index: equality probe values for the
+/// leading key parts, then at most one range on the next part.
+struct Bindings {
+    eqs: Vec<Vec<Value>>,
+    used: Vec<String>,
+    range: Option<(Option<Value>, Option<Value>)>,
+}
+
+fn bind_parts(ix: &BtreeIndex, schema: &TableSchema, conj: &[&Expr], params: &[Value]) -> Bindings {
+    let keys = &ix.def.keys;
     let mut eqs: Vec<Vec<Value>> = Vec::new();
     let mut used: Vec<String> = Vec::new();
     let mut range: Option<(Option<Value>, Option<Value>)> = None;
@@ -1245,14 +1434,8 @@ fn plan_index(
         let mut eq: Option<Vec<Value>> = None;
         let mut rng: Option<(Option<Value>, Option<Value>)> = None;
         for c in conj {
-            let found = constraint_on(c, &part.expr, schema, params);
-            let found = found.filter(|k| match k {
-                Constraint::Eq(vs) => vs.iter().all(|v| probe_ok(ix.seen[i], v)),
-                Constraint::Range(lo, hi) => [lo, hi]
-                    .into_iter()
-                    .flatten()
-                    .all(|v| probe_ok(ix.seen[i], v)),
-            });
+            let found =
+                constraint_on(c, &part.expr, schema, params).and_then(|k| usable(k, ix.seen[i]));
             match found {
                 Some(Constraint::Eq(v)) if eq.is_none() => {
                     eq = Some(v);
@@ -1280,33 +1463,19 @@ fn plan_index(
             (None, None) => break,
         }
     }
-    let combos = eqs
-        .iter()
-        .try_fold(1usize, |acc, v| acc.checked_mul(v.len().max(1)));
-    let combos = combos.filter(|&n| n <= MAX_PROBES)?;
+    Bindings { eqs, used, range }
+}
+
+/// Expand the equality probe combinations (and the trailing range) into the
+/// byte ranges to scan.
+fn expand_ranges(
+    keys: &[KeyPart],
+    eqs: &[Vec<Value>],
+    range: &Option<(Option<Value>, Option<Value>)>,
+) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
     let n_eq = eqs.len();
-
-    let ordered = if order.is_empty() || combos > 1 || !ix.unkeyed.is_empty() {
-        None
-    } else {
-        order_direction(ix, schema, order, n_eq)
-    };
-    let full_eq_unique = ix.def.unique && n_eq == keys.len() && combos == 1;
-    let filter_driven = n_eq > 0 || range.is_some();
-    if !filter_driven && !(ordered.is_some() && has_limit) {
-        return None;
-    }
-    let score = if full_eq_unique {
-        1000
-    } else {
-        (n_eq as u32) * 10
-            + if range.is_some() { 5 } else { 0 }
-            + if ordered.is_some() { 3 } else { 0 }
-    };
-
-    // Expand the probe combinations into byte ranges.
     let mut prefixes: Vec<Vec<u8>> = vec![Vec::new()];
-    for (part, vals) in keys.iter().zip(&eqs) {
+    for (part, vals) in keys.iter().zip(eqs) {
         let mut next = Vec::with_capacity(prefixes.len() * vals.len());
         for p in &prefixes {
             for v in vals {
@@ -1317,36 +1486,16 @@ fn plan_index(
         }
         prefixes = next;
     }
-    let ranges = prefixes
+    prefixes
         .into_iter()
-        .map(|p| match (&range, keys.get(n_eq)) {
+        .map(|p| match (range, keys.get(n_eq)) {
             (Some((lo, hi)), Some(part)) => value_range(p, lo, hi, part.desc),
             _ => {
                 let hi = prefix_end(&p);
                 (p, hi)
             }
         })
-        .collect();
-    let mut cond = used.join(" AND ");
-    if let Some(o) = &ordered {
-        if !cond.is_empty() {
-            cond.push_str("; ");
-        }
-        cond.push_str(if o.reverse {
-            "index order (backward) satisfies ORDER BY"
-        } else {
-            "index order satisfies ORDER BY"
-        });
-    }
-    Some(Candidate {
-        score,
-        scan: IndexScan {
-            index: ix.def.name.clone(),
-            ranges,
-            order: ordered,
-            cond,
-        },
-    })
+        .collect()
 }
 
 /// The byte range covering prefix `p` followed by a value in `[lo, hi]` (either
@@ -1362,8 +1511,15 @@ fn value_range(
         encode_part(&mut q, v, desc, false);
         q
     };
-    let lo = lo.as_ref().filter(|v| !v.is_null());
-    let hi = hi.as_ref().filter(|v| !v.is_null());
+    let lo = lo
+        .as_ref()
+        .filter(|v| !v.is_null())
+        .and_then(|v| widen(v, false));
+    let hi = hi
+        .as_ref()
+        .filter(|v| !v.is_null())
+        .and_then(|v| widen(v, true));
+    let (lo, hi) = (lo.as_ref(), hi.as_ref());
     // In byte order a DESC part's value range is reversed.
     let (first, last) = if desc { (hi, lo) } else { (lo, hi) };
     let start = match first {
@@ -1406,9 +1562,7 @@ fn order_direction(
             return None;
         }
         let seen = ix.seen[i];
-        // Mixed classes / NaN are not totally ordered under `sql_cmp`; NUMERIC
-        // keys may share an `f64` image while differing exactly.
-        if (seen & !SEEN_NULL).count_ones() > 1 || seen & (SEEN_NAN | SEEN_DECIMAL) != 0 {
+        if !order_safe(seen) {
             return None;
         }
         let no_nulls = seen & SEEN_NULL == 0;

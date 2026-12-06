@@ -494,7 +494,7 @@ fn null_and_mixed_type_semantics_match_scan() {
         // `1.0` / `2.5` are NUMERIC literals (#135), and NUMERIC equals numeric
         // TEXT (`1.0 = '1'`), so a TEXT probe into this mixed column is left to
         // the scan; every other shape is index-served.
-        if !pred.contains("'1'") {
+        if !pred.contains('\'') {
             assert!(
                 plan(&mut db, &format!("SELECT id FROM m WHERE {pred}")).contains("m_v"),
                 "{pred}"
@@ -533,6 +533,33 @@ fn rand_b(r: &mut Rng) -> String {
     ["'Ann'", "'ann'", "'BOB'", "'bob'", "'Cy'", "'dee'", "NULL"][r.below(7) as usize].into()
 }
 
+/// Mixed INTEGER / REAL / NUMERIC / numeric-TEXT literals, incl. values beyond
+/// 2^53 and NUMERICs that share an f64 image (#135 interplay).
+const NUMS: [&str; 18] = [
+    "0",
+    "1",
+    "1.0",
+    "2.50",
+    "-3",
+    "0.1",
+    "0.1::float8",
+    "9007199254740992",
+    "9007199254740993",
+    "9007199254740993::float8",
+    "12345678901234567.01",
+    "12345678901234567.02",
+    "'2'",
+    "NULL",
+    "1e3",
+    "-0.0::float8",
+    "2::float8",
+    "0.1000000000000000001",
+];
+
+fn rand_num(r: &mut Rng) -> String {
+    NUMS[r.below(NUMS.len() as u64) as usize].to_string()
+}
+
 fn rand_c(r: &mut Rng) -> String {
     if r.below(12) == 0 {
         "NULL".into()
@@ -548,7 +575,7 @@ fn query_pairs(r: &mut Rng) -> Vec<(String, String)> {
     let b = ["ann", "bob", "cy", "dee"][r.below(4) as usize];
     let c = r.below(100);
     let k = 1 + r.below(8);
-    let cols = "id, a, b, c";
+    let cols = "id, a, b, c, d, e";
     let mut v = Vec::new();
     let mut filt = |p: String| {
         v.push((
@@ -567,6 +594,14 @@ fn query_pairs(r: &mut Rng) -> Vec<(String, String)> {
     filt(format!("c > 50 AND a = {a}"));
     filt(format!("id = {}", 1 + r.below(60)));
     filt(format!("c < {c}"));
+    let (n1, n2) = (rand_num(r), rand_num(r));
+    filt(format!("d = {n1}"));
+    filt(format!("d > {n1}"));
+    filt(format!("d BETWEEN {n1} AND {n2}"));
+    filt(format!("e = {n1}"));
+    filt(format!("e <= {n2}"));
+    filt(format!("e = {n1} AND d = {n2}"));
+    filt(format!("e IN ({n1}, {n2})"));
     v.push((
         format!("SELECT count(*), sum(c) FROM t WHERE a >= {a}"),
         format!("SELECT count(*), sum(c) FROM t WHERE NOT NOT (a >= {a})"),
@@ -577,6 +612,8 @@ fn query_pairs(r: &mut Rng) -> Vec<(String, String)> {
         ("c DESC", "c + 0 DESC"),
         ("c", "c + 0"),
         ("id DESC", "id + 0 DESC"),
+        ("d", "d + 0"),
+        ("d DESC", "d + 0 DESC"),
     ] {
         v.push((
             format!("SELECT {cols} FROM t ORDER BY {ord} LIMIT {k}"),
@@ -594,8 +631,11 @@ fn query_pairs(r: &mut Rng) -> Vec<(String, String)> {
     v
 }
 
-const SCHEMA: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c INTEGER)";
-const INDEXES: [&str; 5] = [
+const SCHEMA: &str =
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c INTEGER, d NUMERIC, e)";
+const INDEXES: [&str; 7] = [
+    "CREATE INDEX t_d ON t (d)",
+    "CREATE INDEX t_ed ON t (e, d DESC)",
     "CREATE INDEX t_a ON t (a)",
     "CREATE INDEX t_ab ON t (a, b)",
     "CREATE INDEX t_lb ON t ((lower(b)))",
@@ -643,11 +683,13 @@ fn index_scan_equals_full_scan_under_random_dml_and_snapshots() {
         for step in 0..400 {
             let stmt = match r.below(20) {
                 0..=7 => format!(
-                    "INSERT INTO t VALUES ({}, {}, {}, {})",
+                    "INSERT INTO t VALUES ({}, {}, {}, {}, {}, {})",
                     1 + r.below(60),
                     rand_a(&mut r),
                     rand_b(&mut r),
-                    rand_c(&mut r)
+                    rand_c(&mut r),
+                    rand_num(&mut r),
+                    rand_num(&mut r)
                 ),
                 8..=9 => format!(
                     "UPDATE t SET a = {} WHERE id = {}",
@@ -768,7 +810,6 @@ fn equi_join_probe_matches_nested_loop() {
     let _ = fs::remove_file(&p);
 }
 
-
 /// #135 interplay: NUMERIC keys and probes. Integer columns probed with NUMERIC
 /// literals, NUMERIC columns probed with INTEGER/REAL/NUMERIC, ranges, and
 /// NUMERIC-vs-TEXT equality must all match the full scan.
@@ -814,25 +855,79 @@ fn numeric_keys_and_probes_match_scan() {
     assert!(plan(&mut db, "SELECT id FROM n WHERE i = 1.0").contains("n_i"));
     assert!(plan(&mut db, "SELECT id FROM n WHERE d = 2").contains("n_d"));
     assert_eq!(q(&mut db, "SELECT id FROM n WHERE d = 2"), [["2"], ["7"]]);
-    // NUMERIC keys are not used for index ordering (distinct decimals can share
-    // an f64 image), but the sort is still right.
-    assert!(plan(&mut db, "SELECT id FROM n ORDER BY d LIMIT 3").contains("Seq Scan"));
+    // NUMERIC keys are exact, so the index serves ORDER BY on a NUMERIC column…
+    assert!(plan(&mut db, "SELECT id FROM n ORDER BY d LIMIT 3").contains("n_d"));
+    for o in ["d", "d DESC"] {
+        assert_eq!(
+            q(&mut db, &format!("SELECT id FROM n ORDER BY {o} LIMIT 4")),
+            q(
+                &mut db,
+                &format!("SELECT id FROM n ORDER BY d + 0{} LIMIT 4", &o[1..])
+            )
+        );
+    }
+    // …but not on integers ≥ 2^53, which the engine compares as f64.
+    assert!(plan(&mut db, "SELECT id FROM n ORDER BY i LIMIT 3").contains("Seq Scan"));
+    // High-precision NUMERICs that share an f64 image stay distinct keys.
+    db.exec("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal NUMERIC(30,2) UNIQUE, rate NUMERIC)")
+        .unwrap();
+    db.exec("CREATE INDEX acct_rate ON acct (rate)").unwrap();
+    db.exec(
+        "INSERT INTO acct VALUES (1, 12345678901234567.01, 0.1000000000000000001), \
+         (2, 12345678901234567.02, 0.1000000000000000002), (3, 9007199254740993, 0.1)",
+    )
+    .unwrap();
     assert_eq!(
-        q(&mut db, "SELECT id FROM n ORDER BY d LIMIT 3"),
-        q(&mut db, "SELECT id FROM n ORDER BY d + 0 LIMIT 3")
+        db.exec("INSERT INTO acct VALUES (4, 12345678901234567.020, 1)")
+            .unwrap_err()
+            .status,
+        EngineStatus::ErrConstraint
     );
+    for pred in [
+        "bal = 12345678901234567.01",
+        "bal = 12345678901234567.02",
+        "bal > 12345678901234567.01",
+        "bal = 9007199254740993",
+        "bal = 9007199254740992",
+        "rate = 0.1000000000000000001",
+        "rate = 0.1",
+        "rate < 0.1000000000000000002",
+    ] {
+        let a = q(&mut db, &format!("SELECT id FROM acct WHERE {pred}"));
+        let b = q(
+            &mut db,
+            &format!("SELECT id FROM acct WHERE NOT NOT ({pred})"),
+        );
+        assert_eq!(a, b, "{pred}");
+    }
+    assert_eq!(
+        q(
+            &mut db,
+            "SELECT id FROM acct WHERE bal = 12345678901234567.02"
+        ),
+        [["2"]]
+    );
+    assert!(plan(&mut db, "SELECT id FROM acct WHERE rate = 0.1").contains("acct_rate"));
     // A UNIQUE NUMERIC column: 2 and 2.00 collide.
     db.exec("CREATE TABLE price (sku INTEGER PRIMARY KEY, amt NUMERIC(10,2) UNIQUE)")
         .unwrap();
     db.exec("INSERT INTO price VALUES (1, 2)").unwrap();
     assert_eq!(
-        db.exec("INSERT INTO price VALUES (2, 2.00)").unwrap_err().status,
+        db.exec("INSERT INTO price VALUES (2, 2.00)")
+            .unwrap_err()
+            .status,
         EngineStatus::ErrConstraint
     );
     // A join on a NUMERIC/TEXT pair falls back to the nested loop and still matches.
     assert_eq!(
-        q(&mut db, "SELECT a.id, b.id FROM n a JOIN n b ON a.d = b.x ORDER BY a.id, b.id"),
-        q(&mut db, "SELECT a.id, b.id FROM n a JOIN n b ON NOT NOT (a.d = b.x) ORDER BY a.id, b.id")
+        q(
+            &mut db,
+            "SELECT a.id, b.id FROM n a JOIN n b ON a.d = b.x ORDER BY a.id, b.id"
+        ),
+        q(
+            &mut db,
+            "SELECT a.id, b.id FROM n a JOIN n b ON NOT NOT (a.d = b.x) ORDER BY a.id, b.id"
+        )
     );
     let _ = fs::remove_file(&p);
 }
@@ -849,8 +944,12 @@ fn index_survives_purge_and_reopen() {
     db.exec("CREATE INDEX people_proj ON people (project_id) WHERE age > 10")
         .unwrap();
     db.exec("DELETE FROM people WHERE project_id = 5").unwrap();
-    db.exec("UPDATE people SET project_id = 5 WHERE id = 1").unwrap();
-    let before = q(&mut db, "SELECT id FROM people WHERE project_id = 5 AND age > 10");
+    db.exec("UPDATE people SET project_id = 5 WHERE id = 1")
+        .unwrap();
+    let before = q(
+        &mut db,
+        "SELECT id FROM people WHERE project_id = 5 AND age > 10",
+    );
     let report = db
         .purge_history(engine::PurgeOptions::new(engine::PurgeHorizon::Head))
         .unwrap();
@@ -861,7 +960,9 @@ fn index_survives_purge_and_reopen() {
         assert!(plan(&mut db, sql).contains("people_proj"));
         assert_eq!(q(&mut db, sql), before);
         assert_eq!(
-            db.exec("INSERT INTO people VALUES (1, 0, 'x', 0)").unwrap_err().status,
+            db.exec("INSERT INTO people VALUES (1, 0, 'x', 0)")
+                .unwrap_err()
+                .status,
             EngineStatus::ErrConstraint
         );
         drop(db);
