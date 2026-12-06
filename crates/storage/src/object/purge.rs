@@ -63,18 +63,62 @@ pub(super) fn purge(
 
     // ---- walk the live log from the previous checkpoint ------------------
     let prev = s.load_checkpoint()?;
-    let (mut lsn, prev_first) = match &prev {
+    let (lsn_start, prev_first, prev_horizon) = match &prev {
         Some((m, c)) => {
             out.wal_records_erased += c.base.len() as u64;
-            (m.lsn_before, m.first_seq)
+            (m.lsn_before, m.first_seq, m.horizon)
         }
-        None => (0, 1),
+        None => (0, 1, 0),
     };
+    let (slots, stale, lsn) = walk_log(s, lsn_start, prev_first)?;
+    if lsn != g.durable_lsn {
+        return Err(StorageError::Corruption(format!(
+            "purge: log walk ends at lsn {lsn}, live head is {}",
+            g.durable_lsn
+        )));
+    }
+
+    // First retained slot: the first one reaching above the horizon.
+    let (first_seq, lsn_before) = match slots.iter().find(|sl| sl.hi > horizon) {
+        Some(sl) => (sl.seq, sl.lo - 1),
+        None => (g.next_seq.max(prev_first), lsn),
+    };
+    count_erased(&slots, horizon, prev_horizon, &mut out);
+
+    // ---- 1. the checkpoint: the commit point -----------------------------
+    let meta = CkptMeta {
+        horizon,
+        first_seq,
+        lsn_before,
+        page_floor: g.durable_lsn.max(g.page_floor()),
+    };
+    let key = commit_checkpoint(s, token, &mut g, meta, base)?;
+    out.artifacts_rewritten += 1;
+
+    // ---- 2. the PITR floor -------------------------------------------------
+    s.fenced_put(token, &s.retention_key(), &horizon.to_le_bytes())?;
+    g.retention_floor = horizon;
+
+    // ---- 3. physical cleanup ----------------------------------------------
+    scrub_slots(s, token, &slots, first_seq, horizon, &mut out)?;
+    delete_superseded(s, token, &mut g, stale, &key, horizon, &mut out)?;
+    Ok(out)
+}
+
+/// Decode every log slot from `prev_first` on, numbering items from
+/// `lsn_start + 1`. Returns the slots, the stale slot keys below `prev_first`
+/// (stranded by an earlier crashed purge), and the LSN the walk ends at.
+fn walk_log(
+    s: &ObjectStorage,
+    lsn_start: u64,
+    prev_first: u64,
+) -> Result<(Vec<Slot>, Vec<String>, u64), StorageError> {
+    let mut lsn = lsn_start;
     let mut stale: Vec<String> = Vec::new();
     let mut slots: Vec<Slot> = Vec::new();
     for (seq, key) in s.log_slots(0)? {
         if seq < prev_first {
-            stale.push(key); // stranded by an earlier crashed purge
+            stale.push(key);
             continue;
         }
         let got = s
@@ -91,21 +135,13 @@ pub(super) fn purge(
             items,
         });
     }
-    if lsn != g.durable_lsn {
-        return Err(StorageError::Corruption(format!(
-            "purge: log walk ends at lsn {lsn}, live head is {}",
-            g.durable_lsn
-        )));
-    }
+    Ok((slots, stale, lsn))
+}
 
-    // First retained slot: the first one reaching above the horizon.
-    let (first_seq, lsn_before) = match slots.iter().find(|sl| sl.hi > horizon) {
-        Some(sl) => (sl.seq, sl.lo - 1),
-        None => (g.next_seq.max(prev_first), lsn),
-    };
-    let page_floor = g.durable_lsn.max(g.page_floor());
-    let prev_horizon = prev.as_ref().map_or(0, |(m, _)| m.horizon);
-    for sl in &slots {
+/// Count the WAL records newly erased (above the previous checkpoint, at-or-
+/// below `horizon`) and every page image still in the log.
+fn count_erased(slots: &[Slot], horizon: u64, prev_horizon: u64, out: &mut PurgeOutcome) {
+    for sl in slots {
         for (i, item) in sl.items.iter().enumerate() {
             let l = sl.lo + i as u64;
             match item {
@@ -115,63 +151,93 @@ pub(super) fn purge(
             }
         }
     }
+}
 
-    // ---- 1. the checkpoint: the commit point -----------------------------
-    let key = s.ckpt_key(first_seq, horizon);
+/// PUT the erasure checkpoint — the purge's single commit point — and adopt it
+/// in memory. Returns its key.
+fn commit_checkpoint(
+    s: &ObjectStorage,
+    token: &FenceToken,
+    g: &mut Inner,
+    meta: CkptMeta,
+    base: &[WalRecord],
+) -> Result<String, StorageError> {
+    let key = s.ckpt_key(meta.first_seq, meta.horizon);
     let ckpt = codec::Checkpoint {
-        horizon,
-        first_seq,
-        lsn_before,
-        page_floor,
+        horizon: meta.horizon,
+        first_seq: meta.first_seq,
+        lsn_before: meta.lsn_before,
+        page_floor: meta.page_floor,
         base: base.iter().map(|r| r.bytes.clone()).collect(),
     };
     // A plain PUT: the single fenced writer owns this key, and a re-run at an
-    // unchanged horizon atomically replaces its own earlier checkpoint.
+    // unchanged horizon atomically replaces its own earlier checkpoint. #141:
+    // fence-checked before and after, withdrawn if the lease moved between.
     s.publish_checkpoint(token, &key, &codec::encode_checkpoint(&ckpt))?;
-    out.artifacts_rewritten += 1;
-    g.ckpt = Some(CkptMeta {
-        horizon,
-        first_seq,
-        lsn_before,
-        page_floor,
-    });
-    g.next_seq = g.next_seq.max(first_seq);
+    g.next_seq = g.next_seq.max(meta.first_seq);
+    g.ckpt = Some(meta);
+    Ok(key)
+}
 
-    // ---- 2. the PITR floor -------------------------------------------------
-    s.fenced_put(token, &s.retention_key(), &horizon.to_le_bytes())?;
-    g.retention_floor = horizon;
+/// The erased-item rewrite of a retained slot (items at-or-below the horizon
+/// and every page become `Skip`), or `None` if it holds nothing erased.
+fn rewrite_slot(sl: &Slot, horizon: u64) -> Option<Vec<LogItem>> {
+    let erased =
+        |i: usize, it: &LogItem| matches!(it, LogItem::Page { .. }) || sl.lo + i as u64 <= horizon;
+    let dirty = sl
+        .items
+        .iter()
+        .enumerate()
+        .any(|(i, it)| erased(i, it) && !matches!(it, LogItem::Skip));
+    dirty.then(|| {
+        sl.items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                if erased(i, it) {
+                    LogItem::Skip
+                } else {
+                    it.clone()
+                }
+            })
+            .collect()
+    })
+}
 
-    // ---- 3. physical cleanup ----------------------------------------------
-    for sl in &slots {
+/// Delete the slots below `first_seq`; rewrite retained slots in place.
+fn scrub_slots(
+    s: &ObjectStorage,
+    token: &FenceToken,
+    slots: &[Slot],
+    first_seq: u64,
+    horizon: u64,
+    out: &mut PurgeOutcome,
+) -> Result<(), StorageError> {
+    for sl in slots {
         if sl.seq < first_seq {
             s.fenced_delete(token, &sl.key)?;
             out.artifacts_deleted += 1;
-            continue;
-        }
-        let dirty = sl.items.iter().enumerate().any(|(i, it)| {
-            let l = sl.lo + i as u64;
-            matches!(it, LogItem::Page { .. }) || (l <= horizon && !matches!(it, LogItem::Skip))
-        });
-        if dirty {
-            let items: Vec<LogItem> = sl
-                .items
-                .iter()
-                .enumerate()
-                .map(|(i, it)| {
-                    let l = sl.lo + i as u64;
-                    if l <= horizon || matches!(it, LogItem::Page { .. }) {
-                        LogItem::Skip
-                    } else {
-                        it.clone()
-                    }
-                })
-                .collect();
+        } else if let Some(items) = rewrite_slot(sl, horizon) {
             s.fenced_put(token, &sl.key, &codec::encode_segment(&items))?;
             out.artifacts_rewritten += 1;
         }
     }
-    for key in stale {
-        s.fenced_delete(token, &key)?;
+    Ok(())
+}
+
+/// Delete stale slots, superseded checkpoints, every delta/image layer (and
+/// drop the in-memory page state they backed), and marks below the horizon.
+fn delete_superseded(
+    s: &ObjectStorage,
+    token: &FenceToken,
+    g: &mut Inner,
+    stale: Vec<String>,
+    key: &str,
+    horizon: u64,
+    out: &mut PurgeOutcome,
+) -> Result<(), StorageError> {
+    for k in stale {
+        s.fenced_delete(token, &k)?;
         out.artifacts_deleted += 1;
     }
     for k in s.obj_list(&s.log_prefix())? {
@@ -197,5 +263,5 @@ pub(super) fn purge(
             out.artifacts_deleted += 1;
         }
     }
-    Ok(out)
+    Ok(())
 }

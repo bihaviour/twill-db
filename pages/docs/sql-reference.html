@@ -322,15 +322,15 @@ SELECT author_id, id FROM ranked WHERE rn = 1;</code></pre>
 <tr><td>Null / conditional</td><td><code>coalesce(...)</code>, <code>nullif(a, b)</code>, <code>ifnull(a, b)</code>, <code>iif(c, a, b)</code>, <code>greatest(...)</code>, <code>least(...)</code></td></tr>
 <tr><td>String</td><td><code>lower</code>, <code>upper</code>, <code>trim</code>/<code>btrim</code>/<code>ltrim</code>/<code>rtrim</code>, <code>length</code>/<code>char_length</code>, <code>concat</code>, <code>substr</code>/<code>substring</code>, <code>replace</code>, <code>instr</code>/<code>strpos</code>, <code>repeat</code>, <code>reverse</code>, <code>left</code>/<code>right</code>, <code>lpad</code>/<code>rpad</code></td></tr>
 <tr><td>Numeric</td><td><code>abs</code>, <code>round(x[, n])</code>, <code>ceil</code>/<code>floor</code>, <code>sqrt</code>, <code>power</code>/<code>pow</code>, <code>mod</code>, <code>sign</code>, <code>trunc</code>, <code>exp</code>, <code>ln</code>, <code>log</code>, <code>pi</code></td></tr>
-<tr><td>Date / time</td><td><code>now</code>/<code>current_timestamp</code>, <code>current_date</code>, <code>current_time</code>, <code>date</code>, <code>time</code>, <code>datetime</code>, <code>date_trunc(unit, ts)</code>, <code>extract(field FROM ts)</code>, <code>strftime(fmt, ts)</code>, <code>unixepoch</code></td></tr>
+<tr><td>Date / time</td><td><code>now</code>/<code>current_timestamp</code>, <code>current_date</code>, <code>current_time</code>, <code>localtimestamp</code>, <code>clock_timestamp</code>, <code>date_trunc(unit, ts[, zone])</code>, <code>extract(field FROM ts)</code>, <code>date_part</code>, <code>ts AT TIME ZONE zone</code>, <code>make_interval</code>/<code>make_date</code>/<code>make_time</code>/<code>make_timestamp[tz]</code>, <code>to_timestamp(epoch)</code>, <code>age</code>, <code>justify_days/hours/interval</code>, <code>isfinite</code> — see <a href="#date-time">Dates &amp; times</a>. The text/epoch helpers <code>date</code>, <code>time</code>, <code>datetime</code>, <code>strftime(fmt, ts)</code>, <code>unixepoch</code> remain.</td></tr>
 <tr><td>UUID / misc</td><td><code>gen_random_uuid</code>, <code>random</code>, <code>typeof</code>, <code>hex</code></td></tr>
 <tr><td>JSON</td><td><code>-&gt;</code>, <code>-&gt;&gt;</code>, <code>json_extract(json, '$.path')</code>, <code>json_array</code>, <code>to_json</code>, <code>json_build_object(k, v, ...)</code>, and the <code>json_agg</code> aggregate</td></tr>
 </tbody>
 </table>
 </div>
 <div class="callout note">
-<p class="callout-title">JSON and time are text</p>
-<p>The engine has no native <code>json</code> or temporal type. JSON functions parse and produce JSON-encoded <em>text</em> (the <code>-&gt;</code>/<code>-&gt;&gt;</code> accessors navigate it); timestamps are ISO-8601 <code>Text</code> or epoch <code>Integer</code>, all UTC. Non-deterministic functions (<code>now()</code>, <code>random()</code>, <code>gen_random_uuid()</code>) are evaluated once at execution, so the concrete value stored is exactly what replay reproduces.</p>
+<p class="callout-title">JSON is text; time is native</p>
+<p>The engine has no native <code>json</code> type: JSON functions parse and produce JSON-encoded <em>text</em> (the <code>-&gt;</code>/<code>-&gt;&gt;</code> accessors navigate it). Dates and times have native types (<a href="#date-time">below</a>); the older text/epoch helpers (<code>date()</code>, <code>datetime()</code>, <code>strftime()</code>, <code>unixepoch()</code>, and <code>date_trunc</code>/<code>extract</code> on a text or integer argument) keep their UTC text/epoch behaviour. Non-deterministic functions (<code>now()</code>, <code>random()</code>, <code>gen_random_uuid()</code>) are evaluated once at execution, so the concrete value stored is exactly what replay reproduces.</p>
 </div>
 
 <h3>Operators</h3>
@@ -366,7 +366,7 @@ SELECT author_id, id FROM ranked WHERE rn = 1;</code></pre>
 
 <section>
 <h2>Types and storage classes</h2>
-<p>Every value belongs to one of seven storage classes. A declared column type maps to a storage class by affinity (the same keyword rules SQLite uses), and values are lightly coerced toward the column's class where lossless.</p>
+<p>Every value belongs to one of seven storage classes or one of five native date/time types. A declared column type maps to a storage class by affinity (the same keyword rules SQLite uses), and values are lightly coerced toward the column's class where lossless.</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Storage class</th><th>Holds</th><th>Declared types that map to it</th></tr></thead>
@@ -378,12 +378,18 @@ SELECT author_id, id FROM ranked WHERE rn = 1;</code></pre>
 <tr><td><code>TEXT</code></td><td>UTF-8 string</td><td><code>CHAR…</code>, <code>TEXT</code>, <code>CLOB</code>, <code>STRING</code>; also the default for an unknown or omitted type</td></tr>
 <tr><td><code>BLOB</code></td><td>Raw bytes</td><td><code>BLOB</code>, <code>BYTEA</code></td></tr>
 <tr><td><code>VECTOR</code></td><td>Fixed-length <code>f32</code> array</td><td><code>VECTOR(N)</code> — dimension <code>N</code> required and validated on insert</td></tr>
+<tr><td><code>DATE</code></td><td>Calendar date</td><td><code>DATE</code> — see <a href="#date-time">Dates &amp; times</a></td></tr>
+<tr><td><code>TIME</code></td><td>Time of day (µs)</td><td><code>TIME</code>, <code>TIME WITHOUT TIME ZONE</code></td></tr>
+<tr><td><code>TIMESTAMP</code></td><td>Wall-clock date + time (µs), no zone</td><td><code>TIMESTAMP</code>, <code>TIMESTAMP WITHOUT TIME ZONE</code></td></tr>
+<tr><td><code>TIMESTAMPTZ</code></td><td>An absolute instant (µs, stored UTC)</td><td><code>TIMESTAMPTZ</code>, <code>TIMESTAMP WITH TIME ZONE</code></td></tr>
+<tr><td><code>INTERVAL</code></td><td>Months + days + µs</td><td><code>INTERVAL</code></td></tr>
 </tbody>
 </table>
 </div>
 <ul class="reqs">
 <li><span class="req-tag may">MAY</span> rely on light affinity: an <code>INTEGER</code> inserted into a <code>REAL</code> column becomes a real; a whole-number <code>REAL</code> in an <code>INTEGER</code> column becomes an integer.</li>
-<li><span class="req-tag must">MUST</span> read all values back as text across the C ABI — a <code>BLOB</code> renders as standard padded base64, a <code>NUMERIC</code> as its exact decimal text (scale preserved), and a SQL <code>NULL</code> comes back as a null pointer.</li>
+<li><span class="req-tag must">MUST</span> read all values back as text across the C ABI — a <code>BLOB</code> renders as standard padded base64, a <code>NUMERIC</code> as its exact decimal text (scale preserved), a date/time value in PostgreSQL's text form (<code>2024-01-31 03:00:00+00</code>), and a SQL <code>NULL</code> comes back as a null pointer.</li>
+<li><span class="req-tag must">MUST</span> spell date/time types exactly (<code>DATE</code>, <code>TIME</code>, <code>TIMESTAMP</code>, <code>TIMESTAMPTZ</code>, <code>INTERVAL</code>, with optional <code>WITH[OUT] TIME ZONE</code>): SQLite's <code>DATETIME</code> keeps <code>TEXT</code> affinity, exactly as before.</li>
 </ul>
 </section>
 
@@ -412,6 +418,53 @@ SELECT 0.1 + 0.2 = 0.3;                           -- 1 (true)</code></pre>
 <div class="callout note">
 <p class="callout-title">Tables created before exact numerics</p>
 <p>A database written by an older engine recorded <code>NUMERIC</code>/<code>DECIMAL</code> columns with <code>REAL</code> affinity. Those columns keep <code>REAL</code> behaviour after upgrade (their existing float values are left as-is); to make one exact, add a new <code>NUMERIC(p,s)</code> column, copy with <code>UPDATE t SET new_col = old_col</code>, and drop the old one.</p>
+</div>
+</section>
+
+<section id="date-time">
+<h2>Dates, times &amp; time zones</h2>
+<p><code>DATE</code>, <code>TIME</code>, <code>TIMESTAMP</code>, <code>TIMESTAMPTZ</code> and <code>INTERVAL</code> are native types with PostgreSQL's representation and semantics: a <code>timestamptz</code> is an absolute instant (stored as UTC microseconds), a <code>timestamp</code> a zone-less wall-clock value, and an <code>interval</code> keeps months, days and microseconds apart — so a month is a calendar month and a day is a calendar day even across a daylight-saving change.</p>
+<pre><code class="language-sql">CREATE TABLE task (id INTEGER PRIMARY KEY, due DATE, remind_at TIMESTAMPTZ, every INTERVAL);
+INSERT INTO task VALUES (1, '2024-01-31', '2024-01-31 09:00 Asia/Jakarta', '1 month');
+
+SELECT due + every FROM task;                         -- 2024-02-29 00:00:00 (month clamps)
+SELECT remind_at - INTERVAL '6 hours' FROM task;      -- 2024-01-30 20:00:00+00
+SELECT id FROM task WHERE due - 30 &lt; current_date;    -- "30 days before the due date"
+SET TIME ZONE 'Asia/Jakarta';
+SELECT remind_at FROM task;                           -- 2024-01-31 09:00:00+07
+SELECT remind_at AT TIME ZONE 'Europe/Amsterdam' FROM task;  -- 2024-01-31 03:00:00 (wall clock)
+SELECT date_trunc('day', remind_at, 'America/New_York') FROM task;</code></pre>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Aspect</th><th>Behaviour</th></tr></thead>
+<tbody>
+<tr><td>Input</td><td>ISO-8601 text: <code>'2024-01-31'</code>, <code>'2024-01-31 10:00'</code>, <code>'2024-01-31T10:00:00.5Z'</code>, offsets <code>+07</code>/<code>+0700</code>/<code>+07:00</code>, a trailing zone name (<code>'… America/New_York'</code>), and <code>infinity</code>, <code>-infinity</code>, <code>now</code>, <code>today</code>, <code>tomorrow</code>, <code>yesterday</code>, <code>epoch</code>. A <code>timestamptz</code> without an offset is read in the session zone; a <code>timestamp</code> ignores any offset (as in Postgres). Typed literals <code>DATE '…'</code>, <code>TIMESTAMPTZ '…'</code>, <code>INTERVAL '…'</code>, casts <code>'…'::date</code> / <code>CAST(… AS TIMESTAMP WITH TIME ZONE)</code>, and a plain string compared to / assigned into a date/time column all parse the same way. Bad text is <code>invalid input syntax for type …</code> (SQLSTATE <code>22007</code>); an impossible date is <code>date/time field value out of range</code> (<code>22008</code>).</td></tr>
+<tr><td>Intervals</td><td><code>'30 days'</code>, <code>'6 hours'</code>, <code>'1 mon 2 days 03:04:05'</code>, <code>'1.5 hours'</code>, <code>'2 weeks ago'</code>, <code>'1-2'</code> (year-month), ISO <code>'P1Y2M3DT4H'</code>, <code>INTERVAL '30' DAY</code>, and <code>make_interval(days =&gt; 30)</code>. Fractions cascade as in Postgres (<code>'1.5 months'</code> = <code>1 mon 15 days</code>).</td></tr>
+<tr><td>Output</td><td>PostgreSQL <code>DateStyle = ISO</code> / <code>IntervalStyle = postgres</code>: <code>2024-01-31</code>, <code>10:00:00</code>, <code>2024-01-31 10:00:00.5</code>, <code>2024-01-31 03:00:00+00</code> (rendered in the session zone), <code>1 year 2 mons 3 days 04:05:06</code> — so a logical dump loads into stock PostgreSQL.</td></tr>
+<tr><td>Arithmetic</td><td><code>date ± integer</code> → date; <code>date − date</code> → integer days; <code>date ± interval</code> and <code>date + time</code> → timestamp; <code>timestamp[tz] ± interval</code> → same type; <code>timestamp[tz] − timestamp[tz]</code> → interval (whole 24 h folded into days); <code>time ± interval</code> wraps; <code>interval ± interval</code>, <code>interval * n</code>, <code>interval / n</code>, unary <code>−</code>. Month arithmetic clamps the day (<code>'2024-01-31' + '1 month'</code> = <code>2024-02-29</code>). On a <code>timestamptz</code>, months and days apply on the session zone's calendar (so <code>+ '1 day'</code> across a DST change keeps the wall time) while hours are absolute. A string next to a timestamp is read as an interval.</td></tr>
+<tr><td>Comparison &amp; ordering</td><td><code>= &lt; &gt; BETWEEN IN</code>, <code>ORDER BY</code>, <code>GROUP BY</code>, <code>DISTINCT</code>, <code>min</code>/<code>max</code> and window functions (<code>lag</code>/<code>lead</code>, framed <code>min</code>/<code>max</code>) work natively. <code>date</code>/<code>timestamp</code>/<code>timestamptz</code> inter-compare (the zone-less side is read in the session zone); intervals compare by span (<code>'1 mon' = '30 days'</code>, as in Postgres).</td></tr>
+<tr><td>Session time zone</td><td><code>SET TIME ZONE 'Asia/Jakarta'</code>, <code>SET timezone = 'Europe/Amsterdam'</code> / <code>TO …</code>, <code>SET TIME ZONE 7</code> or <code>INTERVAL '+07:00'</code> (ISO offsets), <code>SET TIME ZONE LOCAL|DEFAULT</code> and <code>RESET timezone</code> (→ <code>UTC</code>, the default); <code>SHOW timezone</code>. Per connection; it governs <code>timestamptz</code> input without an offset, output, calendar arithmetic on <code>timestamptz</code>, <code>date_trunc</code>, <code>extract</code>, <code>current_date</code>. An unknown zone is rejected (<code>22023</code>).</td></tr>
+<tr><td><code>AT TIME ZONE</code></td><td><code>timestamptz AT TIME ZONE z</code> → the wall-clock <code>timestamp</code> in <code>z</code>; <code>timestamp AT TIME ZONE z</code> → the <code>timestamptz</code> that wall time denotes in <code>z</code> (a DST gap uses the pre-transition offset, an overlap the post-transition one — Postgres' rule). <code>z</code> is a zone name, an abbreviation (<code>EST</code>, <code>WIB</code>, …), a POSIX TZ string, or an <code>INTERVAL</code> offset.</td></tr>
+<tr><td>Functions</td><td><code>now()</code>/<code>current_timestamp</code> (timestamptz, fixed for the statement), <code>clock_timestamp()</code>, <code>current_date</code>, <code>current_time</code>, <code>localtimestamp</code>; <code>date_trunc(field, v[, zone])</code> (<code>microseconds</code> … <code>millennium</code>, incl. <code>week</code>/<code>quarter</code>; intervals too); <code>extract(field FROM v)</code> returns <code>NUMERIC</code> (PG 14+: <code>second</code> is <code>12.345678</code>, <code>epoch</code> has six decimals) and <code>date_part</code> a <code>REAL</code> — fields <code>year month day hour minute second milliseconds microseconds quarter week isoyear dow isodow doy decade century millennium julian epoch timezone[_hour|_minute]</code>; <code>make_date</code>, <code>make_time</code>, <code>make_timestamp</code>, <code>make_timestamptz(…, zone)</code>, <code>make_interval</code> (positional or <code>name =&gt; value</code>); <code>to_timestamp(epoch_seconds)</code>; <code>age(a[, b])</code>; <code>justify_days</code>/<code>justify_hours</code>/<code>justify_interval</code>; <code>isfinite</code>.</td></tr>
+<tr><td>Clients</td><td>Over pgwire the columns carry PostgreSQL's OIDs — <code>date</code> 1082, <code>time</code> 1083, <code>timestamp</code> 1114, <code>timestamptz</code> 1184, <code>interval</code> 1186 — in text and binary formats, so Bun.sql and node-postgres return <code>Date</code> objects; a parameter declared with one of those OIDs is decoded as that type. Embedded clients (Bun, Node, PHP) receive the PostgreSQL text form as a string (the C ABI is string-only; <code>new Date(value)</code> parses a <code>timestamptz</code>), and the Bun/Node wrappers bind a JS <code>Date</code> as ISO-8601 text. <code>twilldb gen types</code> maps them to <code>string</code>; <code>schema dump</code> prints <code>date</code>/<code>time</code>/<code>timestamp</code>/<code>timestamptz</code>/<code>interval</code>.</td></tr>
+</tbody>
+</table>
+</div>
+<div class="callout note">
+<p class="callout-title">Time zones are built in</p>
+<p>Zone rules are compiled into the engine (no <code>/usr/share/zoneinfo</code> needed, identical on every host, no file access outside the storage seam): about 120 common IANA names — e.g. <code>UTC</code>, <code>Asia/Jakarta</code>, <code>Asia/Singapore</code>, <code>Asia/Tokyo</code>, <code>Asia/Kolkata</code>, <code>Europe/Amsterdam</code>, <code>Europe/London</code>, <code>Europe/Berlin</code>, <code>America/New_York</code>, <code>America/Chicago</code>, <code>America/Los_Angeles</code>, <code>America/Sao_Paulo</code>, <code>Australia/Sydney</code>, <code>Pacific/Auckland</code> — with their current DST rules (US/Canada zones also carry the pre-2007 rule). Earlier historical offset changes are not modelled. Any POSIX TZ string (<code>'EST5EDT,M3.2.0,M11.1.0'</code>, <code>'&lt;+07&gt;-7'</code>) is accepted too. <strong>As in PostgreSQL, a bare <code>'+07'</code> zone string is POSIX-style, i.e. seven hours <em>west</em> of UTC</strong> — use a zone name, <code>INTERVAL '+07:00'</code>, or <code>SET TIME ZONE 7</code> for an ISO offset. A typmod such as <code>timestamptz(3)</code> is accepted but microsecond precision is always kept, and <code>timetz</code> is treated as <code>time</code>.</p>
+</div>
+<div class="callout note">
+<p class="callout-title">Upgrading text / epoch timestamp columns</p>
+<p>Existing columns are untouched: tables created before native date/time recorded <code>DATE</code>/<code>TIME</code>/<code>TIMESTAMP</code> columns with <code>TEXT</code> affinity (and <code>INTERVAL</code> with <code>INTEGER</code>), and they keep that after upgrade, together with the text/epoch helpers. There is no <code>ALTER COLUMN … TYPE</code>; convert a column with add → backfill → drop → rename, in one transaction (DDL is transactional):</p>
+<pre><code class="language-sql">BEGIN;
+ALTER TABLE event ADD COLUMN created_at_tz TIMESTAMPTZ;
+UPDATE event SET created_at_tz = created_at::timestamptz;         -- ISO-8601 text column
+-- UPDATE event SET created_at_tz = to_timestamp(created_epoch);  -- epoch-seconds column
+ALTER TABLE event DROP COLUMN created_at;
+ALTER TABLE event RENAME COLUMN created_at_tz TO created_at;
+COMMIT;</code></pre>
+<p>Text without an offset is read in the session zone (UTC unless you <code>SET TIME ZONE</code> first). Note also that <code>now()</code> now returns a <code>timestamptz</code>: stored into a <code>TEXT</code> column it is written in PostgreSQL text form (<code>2024-01-31 03:00:00.123456+00</code>); wrap it in <code>datetime(now())</code> for the old <code>YYYY-MM-DD HH:MM:SS</code> text.</p>
 </div>
 </section>
 
@@ -514,6 +567,7 @@ COMMIT;   -- returns only once the records are durable on the backend</code></pr
 <ul class="reqs">
 <li><span class="req-tag may">MAY</span> quote identifiers with double quotes <code>"x"</code> or backticks <code>`x`</code>. (Square brackets denote vector literals here, so <code>[x]</code> is not an identifier quote.)</li>
 <li><span class="req-tag may">MAY</span> issue <code>SET</code>, <code>SET TRANSACTION ISOLATION LEVEL …</code>, <code>PRAGMA</code>, <code>VACUUM</code>, <code>ANALYZE</code>, <code>RESET</code>, <code>DISCARD</code> — accepted as no-ops (the engine runs one snapshot-isolation mode).</li>
+<li><span class="req-tag may">MAY</span> issue <code>SET TIME ZONE …</code> / <code>SET timezone = …</code> / <code>RESET timezone</code> and <code>SHOW timezone</code> — these set and read the session time zone (see <a href="#date-time">Dates &amp; times</a>), and over pgwire they reach the engine.</li>
 <li><span class="req-tag may">MAY</span> issue <code>SHOW name</code> (returns a one-row result) and <code>EXPLAIN [ANALYZE] …</code> (returns a one-line plan naming the access path — <code>Index Scan using …</code> or <code>Seq Scan on …</code> for single-table statements).</li>
 <li><span class="req-tag may">MAY</span> issue <code>SHOW transaction_read_only</code> — <code>on</code> for a connection opened read-only (<code>?mode=ro</code>), <code>off</code> otherwise. On a read-only connection every DML/DDL statement fails with <code>ENGINE_ERR_TXN</code> (<code>cannot execute INSERT in a read-only connection …</code>); see <a href="read-only.html">Read-only snapshots</a>.</li>
 </ul>

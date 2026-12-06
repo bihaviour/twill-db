@@ -39,6 +39,8 @@ mod readonly;
 mod session;
 mod sql;
 mod store;
+mod temporal;
+mod tz;
 mod value;
 mod vector;
 mod wal;
@@ -57,6 +59,7 @@ pub use erasure::{ExpiredBranches, PurgeHorizon, PurgeOptions, PurgeReport};
 pub use error::{EngineError, EngineStatus, Result};
 pub use exec::ResultSet;
 pub use lease::{LeaseMode, LeaseOptions, WriterState};
+pub use temporal::{Interval, Temporal, TemporalKind};
 pub use value::{ColumnType, Value};
 pub use vector::{IndexParams, Metric};
 

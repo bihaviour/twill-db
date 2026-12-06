@@ -138,8 +138,11 @@ fn datetime_functions() {
         scalar(&mut db, &format!("SELECT strftime('%Y/%m/%d', {ts})")).as_deref(),
         Some("2021/07/04")
     );
-    // now() returns a parseable ISO timestamp.
+    // now() is a native timestamptz since #137 (Postgres text form, `+00`);
+    // datetime(now()) still yields the 6C `YYYY-MM-DD HH:MM:SS` text.
     let now = scalar(&mut db, "SELECT now()").unwrap();
+    assert!(now.ends_with("+00") && now.contains(':'), "got {now}");
+    let now = scalar(&mut db, "SELECT datetime(now())").unwrap();
     assert!(
         now.len() == 19 && now.contains('-') && now.contains(':'),
         "got {now}"

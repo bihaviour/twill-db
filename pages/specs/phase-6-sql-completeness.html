@@ -52,7 +52,7 @@
 </tr>
 <tr>
 <td><strong>6C</strong> — function library</td>
-<td>A curated OLTP-common set of string / math / date-time / UUID / JSON scalar functions, evaluated once at execution so replay stays deterministic. Date-time on the SQLite <code>date()</code>/<code>strftime()</code> model (ISO-8601 <code>Text</code> / epoch <code>Integer</code>); minimal JSON accessor pack (<code>json_extract</code>, <code>-></code>/<code>-&gt;&gt;</code>, <code>json_array</code>).</td>
+<td>A curated OLTP-common set of string / math / date-time / UUID / JSON scalar functions, evaluated once at execution so replay stays deterministic. Date-time on the SQLite <code>date()</code>/<code>strftime()</code> model (ISO-8601 <code>Text</code> / epoch <code>Integer</code>); minimal JSON accessor pack (<code>json_extract</code>, <code>-></code>/<code>-&gt;&gt;</code>, <code>json_array</code>). Later extended by #137 with native <code>date</code>/<code>time</code>/<code>timestamp</code>/<code>timestamptz</code>/<code>interval</code> types (<code>temporal.rs</code>, <code>tz.rs</code>; <code>tests/temporal.rs</code>); the text/epoch helpers are unchanged.</td>
 <td><code>exec.rs</code> dispatch, <code>datetime.rs</code>, <code>json.rs</code></td>
 <td><code>tests/functions_6c.rs</code> — 7</td>
 </tr>
