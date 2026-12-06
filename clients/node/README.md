@@ -34,6 +34,12 @@ there is no `cargo build`. To point at a libengine you built yourself:
 TWILLDB_ENGINE_PATH=/abs/path/libengine.so node app.ts
 ```
 
+Inside a twill-db source checkout the loader prefers the engine built in that
+checkout (`target/release`, then `target/debug`) over an npm-installed binary,
+so tests never silently run a stale published engine. Full order:
+`TWILLDB_ENGINE_PATH` → checkout build → `@twilldb/engine-<os>-<arch>` →
+`./target/{release,debug}` or `./libengine.*` in the working directory.
+
 ## Runtime requirements
 
 - **Node ≥ 22.18** to run `.ts` directly (type stripping). On older Node, build
