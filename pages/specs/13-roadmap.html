@@ -246,7 +246,7 @@ const rows = await sql`select 1 as n`;</code></pre>
 <li><span class="req-tag stage">6E</span> <span>Dialect shims — placeholder forms (<code>$1</code>/<code>:name</code> → <code>?</code>), identifier quoting, <code>LIKE</code> vs <code>ILIKE</code>, isolation-level pinning and session no-ops — concentrated at the pgwire boundary so the engine core stays one dialect.</span></li>
 </ul>
 <h3>Deliberate non-goals</h3>
-<p>Kept rejected with a clean <code>ENGINE_ERR_SQL</code>: OLAP-shaped query features (window functions, <code>GROUPING SETS</code>/<code>ROLLUP</code>/<code>CUBE</code>, <code>LATERAL</code>, recursive CTEs — compose DuckDB); the procedural &amp; extensibility surface (PL/pgSQL, <code>CREATE FUNCTION</code>/<code>TRIGGER</code>/<code>EXTENSION</code>, roles/<code>GRANT</code>, <code>LISTEN</code>/<code>NOTIFY</code>); exact-decimal numerics (<code>NUMERIC(p,s)</code> maps to <code>f64</code>); PostgreSQL's structured type system (arrays, composite types, ranges, enums); and storage-engine-conflicting statements (<code>ATTACH</code>/<code>DETACH</code>, tablespaces).</p>
+<p>Kept rejected with a clean <code>ENGINE_ERR_SQL</code>: OLAP-shaped query features (<code>GROUPING SETS</code>/<code>ROLLUP</code>/<code>CUBE</code>, <code>LATERAL</code>, recursive CTEs — compose DuckDB); the procedural &amp; extensibility surface (PL/pgSQL, <code>CREATE FUNCTION</code>/<code>TRIGGER</code>/<code>EXTENSION</code>, roles/<code>GRANT</code>, <code>LISTEN</code>/<code>NOTIFY</code>); PostgreSQL's structured type system (arrays, composite types, ranges, enums); and storage-engine-conflicting statements (<code>ATTACH</code>/<code>DETACH</code>, tablespaces). Window functions (<code>OVER (PARTITION BY … ORDER BY …)</code>, ranking, <code>lag</code>/<code>lead</code>, framed aggregates) and exact <code>NUMERIC(p,s)</code> were on this list until the production-readiness epic (#132) moved them in-core — see <a href="#production-readiness">Production readiness</a>.</p>
 <h3>Specs it draws on</h3>
 <p><a href="16-sql-compatibility.html">SQL Compatibility &amp; Mapping</a> (the stage-by-stage gap map and dialect decisions) · <a href="02-engine-core.html">Engine Core</a> (the parser → executor the stages extend) · <a href="07-server-mode.html">Server Mode &amp; Wire Protocol</a> (where the 6E dialect shims live).</p>
 <h3>Exit criteria &amp; gate</h3>
@@ -297,6 +297,30 @@ const rows = await sql`select 1 as n`;</code></pre>
 <div class="callout note">
 <p class="callout-title">Open questions still on the proposal</p>
 <p>Per-row predicate cost (caching / index-aware pushdown), the exact <code>auth.*</code> accessor surface, role-model depth (flat Supabase-style roles vs. hierarchies, which edges toward the deliberately out-of-scope <code>GRANT</code> surface), and how the privileged bypass is itself authenticated — all tracked in <a href="17-row-level-security.html">spec 17 §Open questions</a> and to be settled before sign-off promotes this from Proposal to In review.</p>
+</div>
+</section>
+
+<section id="production-readiness">
+<h2>Production readiness — epic #132 <span class="badge badge-status status-review">In integration</span></h2>
+<p><span class="pill blue">engine + seam</span> <span class="pill green">additive</span> Phases 1–7 proved the architecture. Epic #132 closes the gaps a team hits the first week it runs Twill as its system of record: data-integrity features an ORM assumes (enforced foreign keys, unique and composite indexes, exact money arithmetic, real date/time types, atomic migrations), operational features an on-call engineer assumes (read-only access to a live database, portable backups, physical erasure for personal-data requests), and the Cloud Run deployment profile (lease handoff during revision rollouts). Each sub-issue shipped as an independently-mergeable branch over the same seam; every merge ran the full CI gate (fmt, clippy <code>-D warnings</code>, lizard, workspace tests, CLI/bench/crash-safety, a release rebuild + <code>bun test</code>, PHP) and added cross-feature tests where two sub-issues meet (NUMERIC × window / FK / B-tree, erasure × FK / transactional DDL, read-only × purge).</p>
+<table>
+<thead><tr><th>Issue</th><th>Capability</th><th>Where it lives</th><th>Version impact</th></tr></thead>
+<tbody>
+<tr><td>#142</td><td>Read-only snapshot open (<code>?mode=ro</code>) for admin, reporting and backup tooling — never fences the writer</td><td><code>db.rs</code>, storage read-only constructors, clients</td><td>none</td></tr>
+<tr><td>#135</td><td>Exact <code>NUMERIC(p,s)</code>/<code>DECIMAL</code> (hand-rolled decimal; no longer <code>f64</code>); multi-word type names in DDL</td><td><code>decimal.rs</code>, <code>value.rs</code>, server type OIDs</td><td>additive WAL value tag</td></tr>
+<tr><td>#136</td><td>Transactional DDL — schema changes commit or roll back with the DML around them</td><td><code>ddl.rs</code> copy-on-write store overlay</td><td>none (WAL format unchanged)</td></tr>
+<tr><td>#138</td><td>Window functions (ranking, <code>lag</code>/<code>lead</code>, <code>ntile</code>, framed aggregates) and <code>ILIKE</code></td><td><code>window.rs</code></td><td>none</td></tr>
+<tr><td>#133</td><td>Enforced foreign keys — MATCH SIMPLE, composite keys, <code>NO ACTION</code>/<code>RESTRICT</code>/<code>CASCADE</code>/<code>SET NULL</code>/<code>SET DEFAULT</code></td><td><code>fk.rs</code> post-statement phase</td><td>additive catalog facts</td></tr>
+<tr><td>#134</td><td>Secondary B-tree indexes — composite, unique, expression and partial; PK/UNIQUE backing; single-table planner</td><td><code>btree.rs</code></td><td>additive catalog facts</td></tr>
+<tr><td>#137</td><td>Native <code>date</code>/<code>time</code>/<code>timestamp</code>/<code>timestamptz</code>/<code>interval</code> with zone-aware arithmetic</td><td><code>temporal.rs</code></td><td>additive WAL value tags</td></tr>
+<tr><td>#139</td><td>Physical erasure and history retention — <code>purge_history</code> rewrites history so erased bytes are gone from every backend</td><td>storage <code>purge</code> + retention marks</td><td><code>STORAGE_TRAIT_VERSION</code> 4 (conformance C9)</td></tr>
+<tr><td>#140</td><td>Logical dump and restore, portable to stock PostgreSQL</td><td><code>twilldb</code> CLI (<code>manage</code>)</td><td>none</td></tr>
+<tr><td>#141</td><td>Cloud Run embedded profile — graceful lease handoff (drain, renew, fenced status) during revision rollouts</td><td>storage fence status, C ABI</td><td><code>STORAGE_TRAIT_VERSION</code> 5, <code>ENGINE_ABI_VERSION</code> 4</td></tr>
+</tbody>
+</table>
+<div class="callout note">
+<p class="callout-title">Go-live caveat: <code>gs://</code></p>
+<p>The <code>gs://</code> scheme currently resolves to the filesystem-backed object store, not a native Google Cloud Storage client, so it cannot provide the conditional-write (<code>ifGenerationMatch</code>) CAS the commit log needs on real GCS. Until a native client lands, run the Cloud Run profile on <code>file://</code> over a POSIX mount, or on <code>s3://</code>/<code>r2://</code>.</p>
 </div>
 </section>
 

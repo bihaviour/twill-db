@@ -159,7 +159,7 @@ impl<'a> Infer<'a> {
                 }
             }
         }
-        if let OnConflict::Update { sets, filter } = on_conflict {
+        if let OnConflict::Update { sets, filter, .. } = on_conflict {
             self.assignments(table, sets, &scope);
             self.opt(filter.as_ref(), &scope);
         }
