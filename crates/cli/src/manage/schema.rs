@@ -9,6 +9,9 @@
 //! relationships, so those round-trip (over both the embedded and `postgres://`
 //! transports). Table-level / composite `UNIQUE` and `CHECK` constraints are not
 //! part of the reflected catalog and so are not emitted (noted in the docs).
+//! User-created indexes (B-tree and HNSW, #134) follow the tables as `CREATE
+//! INDEX` statements; the indexes backing PRIMARY KEY / UNIQUE are implied by
+//! the table DDL and not repeated.
 
 use super::{open, positional, CmdError::Runtime, CmdError::Usage, CmdResult};
 use engine::{CatalogTable, ColumnType};
@@ -23,7 +26,12 @@ pub fn cmd_schema(args: &[String]) -> CmdResult {
             if tables.is_empty() {
                 return Ok("-- (no tables)".to_string());
             }
-            let ddl: Vec<String> = tables.iter().map(create_table_ddl).collect();
+            let mut ddl: Vec<String> = tables.iter().map(create_table_ddl).collect();
+            for ix in conn.indexes().map_err(Runtime)? {
+                if !ix.constraint {
+                    ddl.push(format!("{};", ix.definition));
+                }
+            }
             Ok(ddl.join("\n\n"))
         }
         other => Err(Usage(format!(

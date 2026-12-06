@@ -249,6 +249,9 @@ impl Session {
         match introspect::intercept(sql, &self.user, &self.database) {
             Canned::Reflect(kind) => reflect::reflect(kind, &self.conn.catalog()),
             Canned::Stats => introspect::stats_rows(&self.conn.stats()),
+            Canned::Catalog(introspect::CatalogKind::Indexes) => {
+                introspect::indexes_rows(&self.conn.indexes())
+            }
             Canned::Catalog(kind) => introspect::catalog_reflect(kind, &self.conn.catalog()),
             other => other,
         }

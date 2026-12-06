@@ -45,6 +45,11 @@ pub enum Stmt {
         params: IndexParams,
         if_not_exists: bool,
     },
+    /// `CREATE [UNIQUE] INDEX … [USING btree] (keys) [WHERE …]` (#134).
+    CreateBtreeIndex {
+        def: Box<crate::btree::BtreeDef>,
+        if_not_exists: bool,
+    },
     DropIndex {
         name: String,
         if_exists: bool,
@@ -836,7 +841,10 @@ impl Parser {
 
     fn statement(&mut self) -> Result<Stmt> {
         if self.is_kw("create") {
-            if self.next_is_kw("index") {
+            if self.next_is_kw("index")
+                || (self.next_is_kw("unique")
+                    && matches!(self.toks.get(self.pos + 2), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("index")))
+            {
                 self.create_index()
             } else if self.next_is_kw("policy") {
                 self.create_policy()
@@ -1394,11 +1402,15 @@ impl Parser {
         Ok(ty)
     }
 
-    /// `CREATE INDEX [IF NOT EXISTS] name ON table USING hnsw (col [opclass])
+    /// `CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] [name] ON table
+    /// [USING btree|hnsw] (…)`. B-tree (the default, #134) takes key expressions
+    /// and an optional partial `WHERE`; HNSW takes `(col [opclass])
     /// [WITH (m=.., ef_construction=.., ef_search=.., metric='cosine')]`.
     fn create_index(&mut self) -> Result<Stmt> {
         self.expect_kw("create")?;
+        let unique = self.eat_kw("unique");
         self.expect_kw("index")?;
+        let _ = self.eat_kw("concurrently");
         let if_not_exists = if self.eat_kw("if") {
             self.expect_kw("not")?;
             self.expect_kw("exists")?;
@@ -1406,16 +1418,31 @@ impl Parser {
         } else {
             false
         };
-        let name = self.ident()?;
+        // Postgres allows omitting the name: `CREATE INDEX ON t (…)`.
+        let name = if self.is_kw("on") {
+            None
+        } else {
+            Some(self.ident()?)
+        };
         self.expect_kw("on")?;
         let table = self.ident()?;
-        self.expect_kw("using")?;
-        let method = self.ident()?;
+        let method = if self.eat_kw("using") {
+            self.ident()?
+        } else {
+            "btree".to_string()
+        };
+        if method.eq_ignore_ascii_case("btree") {
+            return self.btree_index(unique, name, table, if_not_exists);
+        }
         if !method.eq_ignore_ascii_case("hnsw") {
             return Err(EngineError::sql(format!(
-                "unsupported index method '{method}'; only HNSW is supported"
+                "unsupported index method '{method}'; supported: btree, hnsw"
             )));
         }
+        if unique {
+            return Err(EngineError::sql("an HNSW index cannot be UNIQUE"));
+        }
+        let name = name.ok_or_else(|| EngineError::sql("an HNSW index needs a name"))?;
         self.expect(Tok::LParen)?;
         let column = self.ident()?;
         let mut params = IndexParams::default();
@@ -1435,6 +1462,74 @@ impl Parser {
             table,
             column,
             params,
+            if_not_exists,
+        })
+    }
+
+    /// The B-tree tail of `CREATE INDEX` (#134): `(key [ASC|DESC] [NULLS
+    /// FIRST|LAST], …) [WHERE predicate]`. A key is a column or a parenthesized
+    /// expression; a trailing `*_ops` opclass is accepted and ignored.
+    fn btree_index(
+        &mut self,
+        unique: bool,
+        name: Option<String>,
+        table: String,
+        if_not_exists: bool,
+    ) -> Result<Stmt> {
+        use crate::btree::{BtreeDef, BtreeOrigin, KeyPart};
+        self.expect(Tok::LParen)?;
+        let mut keys = Vec::new();
+        loop {
+            let expr = self.expr()?;
+            if self
+                .peek_word()
+                .is_some_and(|w| w.to_ascii_lowercase().ends_with("_ops"))
+            {
+                self.bump();
+            }
+            let desc = if self.eat_kw("desc") {
+                true
+            } else {
+                let _ = self.eat_kw("asc");
+                false
+            };
+            // Default NULL placement mirrors ORDER BY (first on ASC, last on DESC).
+            let mut nulls_first = !desc;
+            if self.eat_kw("nulls") {
+                if self.eat_kw("first") {
+                    nulls_first = true;
+                } else {
+                    self.expect_kw("last")?;
+                    nulls_first = false;
+                }
+            }
+            keys.push(KeyPart {
+                expr,
+                desc,
+                nulls_first,
+            });
+            if !self.skip(Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(Tok::RParen)?;
+        let predicate = if self.eat_kw("where") {
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        let sql = self.src.trim().trim_end_matches(';').trim().to_string();
+        let name = name.unwrap_or_else(|| crate::btree::default_name(&table, &keys));
+        Ok(Stmt::CreateBtreeIndex {
+            def: Box::new(BtreeDef {
+                name,
+                table,
+                unique,
+                keys,
+                predicate,
+                origin: BtreeOrigin::User,
+                sql,
+            }),
             if_not_exists,
         })
     }

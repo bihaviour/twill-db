@@ -81,6 +81,11 @@ pub enum CatalogKind {
     /// `twill.relationships` — one row per foreign key:
     /// `(tbl, name, cols, ftable, fcols)` (column lists comma-joined).
     Relationships,
+    /// `twill.indexes` — one row per index (#134), from
+    /// [`engine::Connection::indexes`]: `(tbl, name, method, uniq, pk, cons, def)`.
+    /// The session answers it via [`indexes_rows`] (it needs the index list, not
+    /// the table catalog).
+    Indexes,
 }
 
 /// Which PostgREST schema-cache query to reflect from the catalog.
@@ -227,6 +232,8 @@ fn twill_catalog_query(s: &str) -> Option<CatalogKind> {
         Some(CatalogKind::Columns)
     } else if one("twill.relationships") || one("twill_relationships") {
         Some(CatalogKind::Relationships)
+    } else if one("twill.indexes") || one("twill_indexes") {
+        Some(CatalogKind::Indexes)
     } else {
         None
     }
@@ -296,6 +303,38 @@ pub fn catalog_reflect(kind: CatalogKind, catalog: &[CatalogTable]) -> Canned {
     match kind {
         CatalogKind::Columns => catalog_columns_rows(catalog),
         CatalogKind::Relationships => catalog_relationships_rows(catalog),
+        // Answered from the index list by the session ([`indexes_rows`]).
+        CatalogKind::Indexes => indexes_rows(&[]),
+    }
+}
+
+/// `twill.indexes` (#134): one row per index, `(tbl, name, method, uniq, pk,
+/// cons, def)` — `uniq`/`pk`/`cons` are `0`/`1` (`cons` = backs a PRIMARY KEY /
+/// UNIQUE constraint) and `def` is a re-runnable `CREATE INDEX` statement.
+pub fn indexes_rows(indexes: &[engine::CatalogIndex]) -> Canned {
+    let rows: Vec<Vec<Value>> = indexes
+        .iter()
+        .map(|ix| {
+            vec![
+                Value::Text(ix.table.clone()),
+                Value::Text(ix.name.clone()),
+                Value::Text(ix.method.to_string()),
+                Value::Int(ix.unique as i64),
+                Value::Int(ix.primary as i64),
+                Value::Int(ix.constraint as i64),
+                Value::Text(ix.definition.clone()),
+            ]
+        })
+        .collect();
+    let n = rows.len();
+    Canned::Rows {
+        columns: ["tbl", "name", "method", "uniq", "pk", "cons", "def"]
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
+        oids: vec![],
+        rows,
+        tag: format!("SELECT {n}"),
     }
 }
 

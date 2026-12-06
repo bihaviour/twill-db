@@ -94,9 +94,12 @@ fn target_tables(store: &Store, stmt: &Stmt) -> Vec<String> {
             _ => vec![table.clone()],
         },
         Stmt::CreateIndex { table, .. } => vec![table.clone()],
+        Stmt::CreateBtreeIndex { def, .. } => vec![def.table.clone()],
         Stmt::DropIndex { name, .. } => store
             .index_def(name)
-            .map(|d| vec![d.table])
+            .map(|d| d.table)
+            .or_else(|| store.btree(name).map(|b| b.def.table.clone()))
+            .map(|t| vec![t])
             .unwrap_or_default(),
         Stmt::CreatePolicy(def) => vec![def.table.clone()],
         Stmt::DropPolicy { table, .. } => vec![table.clone()],
@@ -224,7 +227,19 @@ fn dispatch(ov: &mut DdlOverlay, stmt: &Stmt) -> Result<Vec<WalOp>> {
             ov.created_indexes.push(name.clone());
             Ok(vec![WalOp::CreateIndex { def }])
         }
+        // B-tree secondary index (#134): see `btree.rs`.
+        Stmt::CreateBtreeIndex { def, if_not_exists } => {
+            crate::btree::ddl_create(store, def, *if_not_exists)
+        }
         Stmt::DropIndex { name, if_exists } => {
+            if store
+                .btree(name)
+                .is_some_and(|b| b.def.origin != crate::btree::BtreeOrigin::User)
+            {
+                return Err(EngineError::sql(format!(
+                    "cannot drop index {name} because a PRIMARY KEY / UNIQUE constraint requires it"
+                )));
+            }
             if !store.has_index(name) {
                 if *if_exists {
                     return Ok(Vec::new());

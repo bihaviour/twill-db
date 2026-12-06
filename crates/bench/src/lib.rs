@@ -47,6 +47,7 @@ pub mod burst;
 pub mod compare;
 pub mod correctness;
 pub mod hist;
+pub mod index;
 pub mod lifecycle;
 pub mod longrun;
 pub mod pgclient;
@@ -152,6 +153,10 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
     if cmd == "boundary" {
         return boundary::run(rest);
+    }
+    // `index` (#134) times B-tree lookups vs full scans on its own dataset.
+    if cmd == "index" {
+        return index::run(rest);
     }
     if matches!(cmd, "help" | "-h" | "--help") {
         print_help();
@@ -1540,6 +1545,8 @@ fn print_help() {
          \x20                 cold boots; reports the spin-up saturation knee\n\
          \x20 boundary        build the W1/W2 boundary tables from archived records (V-5):\n\
          \x20                 boundary --dir <DIR> | --record <FILE>… [--out <FILE>] [--gate]\n\
+         \x20 index           B-tree index lookups vs full scans on an N-row table (#134):\n\
+         \x20                 index [--rows 100000] [--probes 200] [--scan-probes 20]\n\
          \n\
          REQUEST-MIX SCENARIOS (ratio-controlled SELECT/INSERT/UPDATE/DELETE):\n\
          \x20 read-heavy      90%% read / 10%% insert\n\

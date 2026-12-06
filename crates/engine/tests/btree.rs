@@ -1,0 +1,763 @@
+//! #134 — secondary B-tree indexes: composite, unique, expression and partial
+//! indexes; planner use for equality / range / IN / ORDER BY … LIMIT; index-
+//! backed PRIMARY KEY / UNIQUE; WAL replay, copy-on-write branching and
+//! transactional DDL; and the MVCC equivalence property (an index lookup returns
+//! exactly what a full scan returns under the same snapshot).
+
+use engine::{Connection, EngineStatus, ResultSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn db_path(tag: &str) -> PathBuf {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let mut p = std::env::temp_dir();
+    p.push(format!("twill-btree-{tag}-{}-{n}.db", std::process::id()));
+    let _ = fs::remove_file(&p);
+    p
+}
+
+fn url(p: &Path) -> String {
+    format!("file://{}", p.display())
+}
+
+fn open(p: &Path) -> Connection {
+    Connection::open(&url(p)).unwrap()
+}
+
+fn rows(rs: &ResultSet) -> Vec<Vec<String>> {
+    rs.rows
+        .iter()
+        .map(|r| {
+            r.iter()
+                .map(|v| v.render().unwrap_or_else(|| "NULL".into()))
+                .collect()
+        })
+        .collect()
+}
+
+fn q(db: &mut Connection, sql: &str) -> Vec<Vec<String>> {
+    rows(&db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}")))
+}
+
+fn plan(db: &mut Connection, sql: &str) -> String {
+    q(db, &format!("EXPLAIN {sql}"))[0][0].clone()
+}
+
+fn index_names(db: &Connection) -> Vec<String> {
+    db.indexes().into_iter().map(|i| i.name).collect()
+}
+
+fn seed_people(db: &mut Connection, n: i64) {
+    db.exec(
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT, age INTEGER)",
+    )
+    .unwrap();
+    db.begin().unwrap();
+    for i in 1..=n {
+        db.exec(&format!(
+            "INSERT INTO people VALUES ({i}, {}, 'Name{}', {})",
+            i % 10,
+            i % 37,
+            i % 90
+        ))
+        .unwrap();
+    }
+    db.commit().unwrap();
+}
+
+#[test]
+fn create_variants_and_drop() {
+    let p = db_path("ddl");
+    let mut db = open(&p);
+    seed_people(&mut db, 50);
+    db.exec("CREATE INDEX people_proj ON people (project_id)")
+        .unwrap();
+    db.exec("CREATE INDEX IF NOT EXISTS people_proj ON people (project_id)")
+        .unwrap();
+    let err = db
+        .exec("CREATE INDEX people_proj ON people (age)")
+        .unwrap_err();
+    assert_eq!(err.status, EngineStatus::ErrSql);
+    db.exec("CREATE INDEX people_proj_age ON people USING btree (project_id, age DESC)")
+        .unwrap();
+    db.exec("CREATE UNIQUE INDEX people_lname ON people ((lower(name)), id)")
+        .unwrap();
+    // Unnamed (Postgres-style default name) and partial.
+    db.exec("CREATE INDEX ON people (age) WHERE age > 18")
+        .unwrap();
+    let names = index_names(&db);
+    assert_eq!(
+        names,
+        [
+            "people_age_idx",
+            "people_lname",
+            "people_pkey",
+            "people_proj",
+            "people_proj_age"
+        ]
+    );
+    let defs: Vec<String> = db.indexes().into_iter().map(|i| i.definition).collect();
+    assert!(
+        defs.contains(
+            &"CREATE INDEX people_age_idx ON people USING btree (age) WHERE (age > 18)".to_string()
+        ),
+        "{defs:?}"
+    );
+    assert!(
+        defs.contains(
+            &"CREATE UNIQUE INDEX people_lname ON people USING btree ((lower(name)), id)"
+                .to_string()
+        ),
+        "{defs:?}"
+    );
+    assert!(
+        defs.contains(
+            &"CREATE INDEX people_proj_age ON people USING btree (project_id, age DESC)"
+                .to_string()
+        ),
+        "{defs:?}"
+    );
+
+    // Bad definitions.
+    for bad in [
+        "CREATE INDEX x ON people (nope)",
+        "CREATE INDEX x ON nope (id)",
+        "CREATE INDEX x ON people ((random()))",
+        "CREATE INDEX x ON people USING gist (id)",
+        "CREATE UNIQUE INDEX x ON people USING hnsw (id)",
+    ] {
+        assert_eq!(
+            db.exec(bad).unwrap_err().status,
+            EngineStatus::ErrSql,
+            "{bad}"
+        );
+    }
+
+    // The PK's backing index cannot be dropped on its own.
+    let err = db.exec("DROP INDEX people_pkey").unwrap_err();
+    assert_eq!(err.status, EngineStatus::ErrSql);
+    db.exec("DROP INDEX people_proj").unwrap();
+    db.exec("DROP INDEX IF EXISTS people_proj").unwrap();
+    assert_eq!(
+        db.exec("DROP INDEX people_proj").unwrap_err().status,
+        EngineStatus::ErrSql
+    );
+    assert!(!index_names(&db).contains(&"people_proj".to_string()));
+    let _ = fs::remove_file(&p);
+}
+
+#[test]
+fn planner_uses_indexes_and_explain_shows_it() {
+    let p = db_path("plan");
+    let mut db = open(&p);
+    seed_people(&mut db, 400);
+    db.exec("CREATE INDEX people_proj_age ON people (project_id, age)")
+        .unwrap();
+    db.exec("CREATE INDEX people_lname ON people ((lower(name)))")
+        .unwrap();
+    db.exec("CREATE INDEX people_age ON people (age) WHERE age >= 18")
+        .unwrap();
+
+    let cases = [
+        ("SELECT id FROM people WHERE id = 7", "people_pkey"),
+        (
+            "SELECT id FROM people WHERE project_id = 3",
+            "people_proj_age",
+        ),
+        (
+            "SELECT id FROM people WHERE project_id = 3 AND age > 40",
+            "people_proj_age",
+        ),
+        (
+            "SELECT id FROM people WHERE project_id IN (1, 2)",
+            "people_proj_age",
+        ),
+        (
+            "SELECT id FROM people WHERE lower(name) = 'name5'",
+            "people_lname",
+        ),
+        (
+            "SELECT id FROM people WHERE id BETWEEN 10 AND 20",
+            "people_pkey",
+        ),
+        (
+            "SELECT id FROM people ORDER BY id DESC LIMIT 5",
+            "people_pkey",
+        ),
+        (
+            "SELECT id FROM people WHERE project_id = 2 ORDER BY age LIMIT 3",
+            "people_proj_age",
+        ),
+        (
+            "SELECT id FROM people WHERE age >= 18 AND age = 30",
+            "people_age",
+        ),
+        (
+            "UPDATE people SET name = 'x' WHERE project_id = 4",
+            "people_proj_age",
+        ),
+        ("DELETE FROM people WHERE id = 9", "people_pkey"),
+    ];
+    for (sql, ix) in cases {
+        let pl = plan(&mut db, sql);
+        assert!(
+            pl.contains(&format!("Index Scan using {ix}")),
+            "{sql}: {pl}"
+        );
+    }
+    // No usable index → sequential scan; partial index not used without its predicate.
+    assert!(plan(&mut db, "SELECT id FROM people WHERE name = 'Name1'").contains("Seq Scan"));
+    assert!(plan(&mut db, "SELECT id FROM people WHERE age = 30").contains("Seq Scan"));
+    assert!(plan(&mut db, "SELECT id FROM people ORDER BY age LIMIT 3").contains("Seq Scan"));
+    assert!(plan(&mut db, "SELECT id FROM people WHERE id = 7").contains("people_pkey"));
+
+    // Results agree with the full-scan form.
+    assert_eq!(
+        q(
+            &mut db,
+            "SELECT id FROM people WHERE project_id = 2 ORDER BY age LIMIT 3"
+        ),
+        q(
+            &mut db,
+            "SELECT id FROM people WHERE NOT NOT (project_id = 2) ORDER BY age + 0 LIMIT 3"
+        ),
+    );
+    assert_eq!(
+        q(
+            &mut db,
+            "SELECT id FROM people ORDER BY id DESC LIMIT 2 OFFSET 1"
+        ),
+        [["399"], ["398"]]
+    );
+    assert_eq!(
+        q(&mut db, "SELECT count(*) FROM people WHERE project_id = 3"),
+        [["40"]]
+    );
+    let _ = fs::remove_file(&p);
+}
+
+#[test]
+fn unique_indexes_enforce_including_expressions() {
+    let p = db_path("unique");
+    let mut db = open(&p);
+    db.exec("CREATE TABLE tags (id INTEGER PRIMARY KEY, org INTEGER, name TEXT, archived INTEGER)")
+        .unwrap();
+    db.exec("INSERT INTO tags VALUES (1, 1, 'Red', 0), (2, 1, 'red', 0)")
+        .unwrap();
+    // Existing duplicates block the unique build (23505-class error).
+    let err = db
+        .exec("CREATE UNIQUE INDEX tags_org_lname ON tags (org, (lower(name)))")
+        .unwrap_err();
+    assert_eq!(err.status, EngineStatus::ErrConstraint);
+    assert!(
+        err.message.starts_with("UNIQUE constraint failed"),
+        "{}",
+        err.message
+    );
+    db.exec("DELETE FROM tags WHERE id = 2").unwrap();
+    db.exec("CREATE UNIQUE INDEX tags_org_lname ON tags (org, (lower(name))) WHERE archived = 0")
+        .unwrap();
+
+    let err = db
+        .exec("INSERT INTO tags VALUES (3, 1, 'RED', 0)")
+        .unwrap_err();
+    assert_eq!(err.status, EngineStatus::ErrConstraint);
+    assert!(
+        err.message.starts_with("UNIQUE constraint failed"),
+        "{}",
+        err.message
+    );
+    // Another org, an archived row (outside the partial index), and NULLs are fine.
+    db.exec("INSERT INTO tags VALUES (3, 2, 'RED', 0)").unwrap();
+    db.exec("INSERT INTO tags VALUES (4, 1, 'RED', 1)").unwrap();
+    db.exec("INSERT INTO tags VALUES (5, 1, NULL, 0), (6, 1, NULL, 0)")
+        .unwrap();
+    // Within one statement, and via UPDATE.
+    let err = db
+        .exec("INSERT INTO tags VALUES (7, 3, 'a', 0), (8, 3, 'A', 0)")
+        .unwrap_err();
+    assert_eq!(err.status, EngineStatus::ErrConstraint);
+    let err = db
+        .exec("UPDATE tags SET archived = 0 WHERE id = 4")
+        .unwrap_err();
+    assert_eq!(err.status, EngineStatus::ErrConstraint);
+    // Updating a row onto its own key is not a clash.
+    db.exec("UPDATE tags SET name = 'Red' WHERE id = 1")
+        .unwrap();
+    // Deleting frees the key.
+    db.exec("DELETE FROM tags WHERE id = 1").unwrap();
+    db.exec("INSERT INTO tags VALUES (9, 1, 'rEd', 0)").unwrap();
+
+    // Constraint UNIQUE (column + table-level) and the PK are index-backed.
+    db.exec("CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT UNIQUE, a INTEGER, b INTEGER, UNIQUE (a, b))")
+        .unwrap();
+    let names = index_names(&db);
+    for n in ["u_pkey", "u_email_key", "u_a_b_key"] {
+        assert!(names.contains(&n.to_string()), "{names:?}");
+    }
+    db.exec("INSERT INTO u VALUES (1, 'x@y', 1, 1)").unwrap();
+    for bad in [
+        "INSERT INTO u VALUES (1, 'z@y', 2, 2)",
+        "INSERT INTO u VALUES (2, 'x@y', 2, 2)",
+        "INSERT INTO u VALUES (2, 'z@y', 1, 1)",
+    ] {
+        let e = db.exec(bad).unwrap_err();
+        assert_eq!(e.status, EngineStatus::ErrConstraint, "{bad}");
+        assert!(
+            e.message.starts_with("UNIQUE constraint failed"),
+            "{}",
+            e.message
+        );
+    }
+    db.exec("INSERT INTO u VALUES (2, 'z@y', 1, NULL), (3, 'w@y', 1, NULL)")
+        .unwrap();
+    db.exec("INSERT INTO u VALUES (1, 'q@y', 5, 5) ON CONFLICT (id) DO UPDATE SET a = 9")
+        .unwrap();
+    assert_eq!(q(&mut db, "SELECT a FROM u WHERE id = 1"), [["9"]]);
+
+    // Survives replay.
+    drop(db);
+    let mut db = open(&p);
+    let e = db
+        .exec("INSERT INTO tags VALUES (10, 1, 'RED', 0)")
+        .unwrap_err();
+    assert_eq!(e.status, EngineStatus::ErrConstraint);
+    let e = db
+        .exec("INSERT INTO u VALUES (4, 'x@y', 7, 7)")
+        .unwrap_err();
+    assert_eq!(e.status, EngineStatus::ErrConstraint);
+    let _ = fs::remove_file(&p);
+}
+
+#[test]
+fn transactional_create_index_rolls_back_and_replays() {
+    let p = db_path("txn");
+    let mut db = open(&p);
+    seed_people(&mut db, 100);
+
+    db.begin().unwrap();
+    db.exec("CREATE INDEX people_proj ON people (project_id)")
+        .unwrap();
+    db.exec("INSERT INTO people VALUES (1000, 3, 'late', 1)")
+        .unwrap();
+    // The transaction's own pending row is visible through its own new index.
+    assert!(plan(&mut db, "SELECT id FROM people WHERE project_id = 3").contains("people_proj"));
+    assert_eq!(
+        q(&mut db, "SELECT count(*) FROM people WHERE project_id = 3"),
+        [["11"]]
+    );
+    db.rollback().unwrap();
+    assert!(!index_names(&db).contains(&"people_proj".to_string()));
+    assert_eq!(
+        q(&mut db, "SELECT count(*) FROM people WHERE project_id = 3"),
+        [["10"]]
+    );
+
+    // Savepoint rollback discards an index created after it.
+    db.begin().unwrap();
+    db.exec("SAVEPOINT s").unwrap();
+    db.exec("CREATE INDEX people_proj ON people (project_id)")
+        .unwrap();
+    db.exec("ROLLBACK TO SAVEPOINT s").unwrap();
+    db.commit().unwrap();
+    assert!(!index_names(&db).contains(&"people_proj".to_string()));
+
+    db.begin().unwrap();
+    db.exec("CREATE INDEX people_proj ON people (project_id)")
+        .unwrap();
+    db.exec("INSERT INTO people VALUES (1000, 3, 'late', 1)")
+        .unwrap();
+    db.commit().unwrap();
+    db.exec("UPDATE people SET project_id = 4 WHERE id = 3")
+        .unwrap();
+    db.exec("DELETE FROM people WHERE id = 13").unwrap();
+
+    drop(db);
+    let mut db = open(&p);
+    assert!(index_names(&db).contains(&"people_proj".to_string()));
+    assert!(plan(&mut db, "SELECT id FROM people WHERE project_id = 3").contains("people_proj"));
+    assert_eq!(
+        q(&mut db, "SELECT id FROM people WHERE project_id = 3"),
+        q(
+            &mut db,
+            "SELECT id FROM people WHERE NOT NOT (project_id = 3)"
+        )
+    );
+    assert_eq!(
+        q(&mut db, "SELECT count(*) FROM people WHERE project_id = 3"),
+        [["9"]]
+    );
+    let _ = fs::remove_file(&p);
+}
+
+#[test]
+fn indexes_branch_copy_on_write() {
+    let p = db_path("branch");
+    let mut main = open(&p);
+    seed_people(&mut main, 60);
+    main.exec("CREATE INDEX people_proj ON people (project_id)")
+        .unwrap();
+    let mut br = main.branch("b").unwrap();
+    br.exec("INSERT INTO people VALUES (500, 7, 'branchy', 3)")
+        .unwrap();
+    br.exec("CREATE INDEX people_age ON people (age)").unwrap();
+    assert!(plan(&mut br, "SELECT id FROM people WHERE project_id = 7").contains("people_proj"));
+    assert_eq!(
+        q(&mut br, "SELECT count(*) FROM people WHERE project_id = 7"),
+        [["7"]]
+    );
+    assert_eq!(
+        q(
+            &mut main,
+            "SELECT count(*) FROM people WHERE project_id = 7"
+        ),
+        [["6"]]
+    );
+    assert!(!index_names(&main).contains(&"people_age".to_string()));
+    assert!(index_names(&br).contains(&"people_age".to_string()));
+    let _ = fs::remove_file(&p);
+}
+
+#[test]
+fn schema_changes_follow_indexes() {
+    let p = db_path("alter");
+    let mut db = open(&p);
+    seed_people(&mut db, 30);
+    db.exec("CREATE INDEX people_lname ON people ((lower(name)))")
+        .unwrap();
+    db.exec("CREATE INDEX people_age ON people (age)").unwrap();
+    db.exec("ALTER TABLE people RENAME COLUMN name TO full_name")
+        .unwrap();
+    assert!(plan(
+        &mut db,
+        "SELECT id FROM people WHERE lower(full_name) = 'name3'"
+    )
+    .contains("people_lname"));
+    assert_eq!(
+        q(
+            &mut db,
+            "SELECT id FROM people WHERE lower(full_name) = 'name3'"
+        ),
+        [["3"]]
+    );
+    db.exec("ALTER TABLE people ADD COLUMN email TEXT UNIQUE")
+        .unwrap();
+    assert!(index_names(&db).contains(&"people_email_key".to_string()));
+    db.exec("UPDATE people SET email = 'a' WHERE id = 1")
+        .unwrap();
+    assert_eq!(
+        db.exec("UPDATE people SET email = 'a' WHERE id = 2")
+            .unwrap_err()
+            .status,
+        EngineStatus::ErrConstraint
+    );
+    // Dropping a column drops the indexes over it; positions shift for the rest.
+    db.exec("ALTER TABLE people DROP COLUMN project_id")
+        .unwrap();
+    db.exec("ALTER TABLE people DROP COLUMN full_name").unwrap();
+    assert!(!index_names(&db).contains(&"people_lname".to_string()));
+    assert_eq!(q(&mut db, "SELECT id FROM people WHERE age = 4"), [["4"]]);
+    db.exec("ALTER TABLE people RENAME TO folk").unwrap();
+    assert!(plan(&mut db, "SELECT id FROM folk WHERE age = 4").contains("people_age"));
+    drop(db);
+    let mut db = open(&p);
+    assert_eq!(q(&mut db, "SELECT id FROM folk WHERE age = 4"), [["4"]]);
+    assert!(plan(&mut db, "SELECT id FROM folk WHERE age = 4").contains("people_age"));
+    let _ = fs::remove_file(&p);
+}
+
+#[test]
+fn null_and_mixed_type_semantics_match_scan() {
+    let p = db_path("nulls");
+    let mut db = open(&p);
+    db.exec("CREATE TABLE m (id INTEGER PRIMARY KEY, v)")
+        .unwrap();
+    db.exec("CREATE INDEX m_v ON m (v)").unwrap();
+    db.exec("INSERT INTO m VALUES (1, NULL), (2, 1), (3, 1.0), (4, '1'), (5, 2.5), (6, NULL), (7, 'b'), (8, -0.0), (9, 0)")
+        .unwrap();
+    for pred in [
+        "v = 1",
+        "v = '1'",
+        "v IS NULL",
+        "v > 0",
+        "v < 'c'",
+        "v BETWEEN 0 AND 2",
+        "v IN (1, 'b', NULL)",
+        "v = 0",
+        "v = NULL",
+    ] {
+        let a = q(&mut db, &format!("SELECT id FROM m WHERE {pred}"));
+        let b = q(&mut db, &format!("SELECT id FROM m WHERE NOT NOT ({pred})"));
+        assert_eq!(a, b, "{pred}");
+        assert!(
+            plan(&mut db, &format!("SELECT id FROM m WHERE {pred}")).contains("m_v"),
+            "{pred}"
+        );
+    }
+    // Mixed classes in the key: the index is not used for ordering.
+    assert!(plan(&mut db, "SELECT id FROM m ORDER BY v LIMIT 2").contains("Seq Scan"));
+    let _ = fs::remove_file(&p);
+}
+
+/// Minimal deterministic PRNG (xorshift64*), so the property test needs no crate.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+fn rand_a(r: &mut Rng) -> String {
+    if r.below(10) == 0 {
+        "NULL".into()
+    } else {
+        r.below(12).to_string()
+    }
+}
+
+fn rand_b(r: &mut Rng) -> String {
+    ["'Ann'", "'ann'", "'BOB'", "'bob'", "'Cy'", "'dee'", "NULL"][r.below(7) as usize].into()
+}
+
+fn rand_c(r: &mut Rng) -> String {
+    if r.below(12) == 0 {
+        "NULL".into()
+    } else {
+        r.below(100).to_string()
+    }
+}
+
+/// `(indexed form, full-scan reference form)` query pairs for one round.
+fn query_pairs(r: &mut Rng) -> Vec<(String, String)> {
+    let a = r.below(12);
+    let a2 = r.below(12);
+    let b = ["ann", "bob", "cy", "dee"][r.below(4) as usize];
+    let c = r.below(100);
+    let k = 1 + r.below(8);
+    let cols = "id, a, b, c";
+    let mut v = Vec::new();
+    let mut filt = |p: String| {
+        v.push((
+            format!("SELECT {cols} FROM t WHERE {p}"),
+            format!("SELECT {cols} FROM t WHERE NOT NOT ({p})"),
+        ))
+    };
+    filt(format!("a = {a}"));
+    filt(format!("a = {a} AND b = 'Ann'"));
+    filt(format!("a BETWEEN {} AND {}", a.min(a2), a.max(a2)));
+    filt(format!("a > {a}"));
+    filt(format!("a <= {a}"));
+    filt(format!("a IN ({a}, {a2}, 99)"));
+    filt("a IS NULL".to_string());
+    filt(format!("lower(b) = '{b}'"));
+    filt(format!("c > 50 AND a = {a}"));
+    filt(format!("id = {}", 1 + r.below(60)));
+    filt(format!("c < {c}"));
+    v.push((
+        format!("SELECT count(*), sum(c) FROM t WHERE a >= {a}"),
+        format!("SELECT count(*), sum(c) FROM t WHERE NOT NOT (a >= {a})"),
+    ));
+    for (ord, refo) in [
+        ("a", "a + 0"),
+        ("a DESC", "a + 0 DESC"),
+        ("c DESC", "c + 0 DESC"),
+        ("c", "c + 0"),
+        ("id DESC", "id + 0 DESC"),
+    ] {
+        v.push((
+            format!("SELECT {cols} FROM t ORDER BY {ord} LIMIT {k}"),
+            format!("SELECT {cols} FROM t ORDER BY {refo} LIMIT {k}"),
+        ));
+    }
+    v.push((
+        format!("SELECT {cols} FROM t WHERE a = {a} ORDER BY b LIMIT {k} OFFSET 1"),
+        format!("SELECT {cols} FROM t WHERE NOT NOT (a = {a}) ORDER BY b || '' LIMIT {k} OFFSET 1"),
+    ));
+    v.push((
+        format!("SELECT {cols} FROM t WHERE a = {a} ORDER BY b DESC LIMIT {k}"),
+        format!("SELECT {cols} FROM t WHERE NOT NOT (a = {a}) ORDER BY b || '' DESC LIMIT {k}"),
+    ));
+    v
+}
+
+const SCHEMA: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c INTEGER)";
+const INDEXES: [&str; 5] = [
+    "CREATE INDEX t_a ON t (a)",
+    "CREATE INDEX t_ab ON t (a, b)",
+    "CREATE INDEX t_lb ON t ((lower(b)))",
+    "CREATE INDEX t_c ON t (c DESC)",
+    "CREATE INDEX t_a_part ON t (a) WHERE c > 50",
+];
+
+/// Compare every query pair on `db` (and its result against the unindexed
+/// `mirror`, which received the identical statement stream).
+fn check(db: &mut Connection, mirror: &mut Connection, r: &mut Rng, ctx: &str) -> usize {
+    let mut used = 0;
+    for (ix_sql, ref_sql) in query_pairs(r) {
+        let got = q(db, &ix_sql);
+        let want = q(db, &ref_sql);
+        assert_eq!(got, want, "{ctx}: {ix_sql}");
+        assert_eq!(got, q(mirror, &ref_sql), "{ctx} (mirror): {ix_sql}");
+        if plan(db, &ix_sql).contains("Index Scan") {
+            used += 1;
+        }
+    }
+    used
+}
+
+/// The MVCC equivalence property: across random DML (inserts, key-moving
+/// updates, deletes, rollbacks, savepoints) and pinned reader snapshots, every
+/// index-planned query returns exactly what the full-scan form returns — for the
+/// writer (seeing its own pending versions) and for an older-snapshot reader
+/// (seeing deleted-but-visible versions) — and matches an unindexed mirror.
+#[test]
+fn index_scan_equals_full_scan_under_random_dml_and_snapshots() {
+    for seed in [0x9E37_79B9_7F4A_7C15u64, 42, 7_777_777] {
+        let (pa, pb) = (db_path("prop"), db_path("mirror"));
+        let mut w = open(&pa);
+        let mut m = open(&pb);
+        w.exec(SCHEMA).unwrap();
+        m.exec(SCHEMA).unwrap();
+        for ix in INDEXES {
+            w.exec(ix).unwrap();
+        }
+        let mut rd = open(&pa);
+        let mut rdm = open(&pb);
+        let mut r = Rng(seed);
+        let (mut in_txn, mut reader_pinned, mut savepoint) = (false, false, false);
+        let mut used = 0;
+        for step in 0..400 {
+            let stmt = match r.below(20) {
+                0..=7 => format!(
+                    "INSERT INTO t VALUES ({}, {}, {}, {})",
+                    1 + r.below(60),
+                    rand_a(&mut r),
+                    rand_b(&mut r),
+                    rand_c(&mut r)
+                ),
+                8..=9 => format!(
+                    "UPDATE t SET a = {} WHERE id = {}",
+                    rand_a(&mut r),
+                    1 + r.below(60)
+                ),
+                10 => format!(
+                    "UPDATE t SET b = {}, c = {} WHERE a = {}",
+                    rand_b(&mut r),
+                    rand_c(&mut r),
+                    r.below(12)
+                ),
+                11 => format!("UPDATE t SET id = id + 100 WHERE id = {}", 1 + r.below(60)),
+                12..=13 => format!("DELETE FROM t WHERE id = {}", 1 + r.below(60)),
+                14 => format!(
+                    "DELETE FROM t WHERE a BETWEEN {} AND {}",
+                    r.below(12),
+                    r.below(12)
+                ),
+                15 if !in_txn => {
+                    in_txn = true;
+                    "BEGIN".into()
+                }
+                16 if in_txn => {
+                    in_txn = false;
+                    savepoint = false;
+                    if r.below(3) == 0 {
+                        "ROLLBACK"
+                    } else {
+                        "COMMIT"
+                    }
+                    .into()
+                }
+                17 if in_txn && !savepoint => {
+                    savepoint = true;
+                    "SAVEPOINT sp".into()
+                }
+                18 if savepoint => "ROLLBACK TO SAVEPOINT sp".into(),
+                19 => {
+                    // Pin / release an older reader snapshot.
+                    let s = if reader_pinned { "COMMIT" } else { "BEGIN" };
+                    reader_pinned = !reader_pinned;
+                    rd.exec(s).unwrap();
+                    rdm.exec(s).unwrap();
+                    if reader_pinned {
+                        // Taking the snapshot happens at the first read.
+                        let _ = q(&mut rd, "SELECT count(*) FROM t");
+                        let _ = q(&mut rdm, "SELECT count(*) FROM t");
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let a = w.exec(&stmt);
+            let b = m.exec(&stmt);
+            assert_eq!(
+                a.is_ok(),
+                b.is_ok(),
+                "seed {seed} step {step}: {stmt}: {a:?} vs {b:?}"
+            );
+            if let (Err(e1), Err(e2)) = (&a, &b) {
+                assert_eq!(e1.status, e2.status, "{stmt}");
+            }
+            let ctx = format!("seed {seed} step {step} after {stmt}");
+            used += check(&mut w, &mut m, &mut r, &ctx);
+            used += check(&mut rd, &mut rdm, &mut r, &format!("reader {ctx}"));
+        }
+        assert!(used > 1000, "index paths barely exercised: {used}");
+        drop((w, m, rd, rdm));
+        // And after replay, the rebuilt indexes still agree.
+        let mut w = open(&pa);
+        let mut m = open(&pb);
+        let mut r = Rng(seed ^ 1);
+        check(&mut w, &mut m, &mut r, "after reopen");
+        let _ = fs::remove_file(&pa);
+        let _ = fs::remove_file(&pb);
+    }
+}
+
+/// Equi-joins are hash-probed (#134) — results, including order, NULL keys,
+/// duplicates and mixed numeric types, must match the all-pairs nested loop
+/// (forced here by hiding the equality behind `NOT NOT`).
+#[test]
+fn equi_join_probe_matches_nested_loop() {
+    let p = db_path("join");
+    let mut db = open(&p);
+    db.exec("CREATE TABLE proj (id INTEGER PRIMARY KEY, name TEXT, k)")
+        .unwrap();
+    db.exec("CREATE TABLE task (id INTEGER PRIMARY KEY, proj_id INTEGER, title TEXT, k)")
+        .unwrap();
+    db.exec("INSERT INTO proj VALUES (1, 'a', 1), (2, 'b', 2.0), (3, 'c', NULL), (4, 'd', '1')")
+        .unwrap();
+    db.exec("INSERT INTO task VALUES (10, 1, 'x', 1.0), (11, 2, 'y', 2), (12, 1, 'z', NULL), (13, NULL, 'w', '1'), (14, 9, 'v', 1)")
+        .unwrap();
+    for (kind, on) in [
+        ("JOIN", "proj.id = task.proj_id"),
+        ("LEFT JOIN", "task.proj_id = proj.id"),
+        ("RIGHT JOIN", "proj.id = task.proj_id"),
+        ("JOIN", "proj.k = task.k"),
+        ("LEFT JOIN", "proj.k = task.k AND task.title <> 'z'"),
+        ("RIGHT JOIN", "proj.k = task.k"),
+        ("FULL JOIN", "proj.id = task.proj_id"),
+    ] {
+        let fast = format!("SELECT proj.id, task.id FROM proj {kind} task ON {on}");
+        let slow = format!("SELECT proj.id, task.id FROM proj {kind} task ON NOT NOT ({on})");
+        assert_eq!(q(&mut db, &fast), q(&mut db, &slow), "{fast}");
+    }
+    assert_eq!(
+        q(
+            &mut db,
+            "SELECT p.name, t.title FROM proj p JOIN task t USING (k) ORDER BY t.id"
+        ),
+        q(
+            &mut db,
+            "SELECT p.name, t.title FROM proj p JOIN task t ON NOT NOT (p.k = t.k) ORDER BY t.id"
+        )
+    );
+    let _ = fs::remove_file(&p);
+}
