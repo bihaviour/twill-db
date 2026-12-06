@@ -3493,6 +3493,35 @@ fn apply_updates(
     })
 }
 
+/// #133: apply the row rewrites of a foreign-key referential action (`ON …
+/// CASCADE` key updates, `SET NULL`, `SET DEFAULT`) to `table`, validated like
+/// an UPDATE (NOT NULL, CHECK, PRIMARY KEY / UNIQUE). Row-level security is not
+/// applied, as in Postgres, where referential actions run as the table owner.
+/// Returns the emitted `(Delete old, Insert new)` op pairs, in input order.
+pub(crate) fn apply_fk_updates(
+    store: &mut Store,
+    table: &str,
+    updates: Vec<(u64, Vec<Value>)>,
+    wc: &WriteCtx,
+) -> Result<Vec<WalOp>> {
+    let schema = store
+        .table(table)
+        .ok_or_else(|| EngineError::sql(format!("no such table: {table}")))?
+        .schema
+        .clone();
+    let check_exprs: Vec<Expr> = schema
+        .checks
+        .iter()
+        .map(|s| crate::sql::parse_expr(s))
+        .collect::<Result<_>>()?;
+    for (_, nv) in &updates {
+        check_not_null(&schema, nv, table)?;
+        check_row_constraints(&check_exprs, &schema, nv)?;
+    }
+    check_update_uniques(store, &schema, table, &updates, wc.owner)?;
+    Ok(apply_updates(store, &schema, table, updates, None, wc)?.wal)
+}
+
 /// PK keys that would clash with a new value, split into two buckets:
 ///
 /// * `committed` — keys of rows live in the latest committed state (checked at

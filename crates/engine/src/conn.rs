@@ -96,6 +96,11 @@ pub struct CatalogForeignKey {
     pub columns: Vec<String>,
     pub foreign_table: String,
     pub foreign_columns: Vec<String>,
+    /// `ON DELETE` action as SQL (`NO ACTION`, `RESTRICT`, `CASCADE`,
+    /// `SET NULL`, `SET DEFAULT`) — enforced since #133.
+    pub on_delete: String,
+    /// `ON UPDATE` action as SQL (same spellings as `on_delete`).
+    pub on_update: String,
 }
 
 /// A reflected column: its Postgres type name plus key / nullability flags.
@@ -300,6 +305,8 @@ impl Connection {
                         columns: fk.columns,
                         foreign_table: fk.foreign_table,
                         foreign_columns: fk.foreign_columns,
+                        on_delete: fk.on_delete.as_sql().to_string(),
+                        on_update: fk.on_update.as_sql().to_string(),
                     })
                     .collect(),
             })
@@ -862,7 +869,10 @@ impl Connection {
                         &wc,
                     ),
                     _ => unreachable!(),
-                },
+                }
+                // Foreign keys (#133): referential actions + checks run after the
+                // statement applied; on failure the statement is undone in place.
+                .and_then(|mut m| crate::fk::enforce(store, &mut m.wal, &wc).map(|()| m)),
             }
         };
 

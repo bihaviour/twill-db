@@ -696,4 +696,35 @@ impl Store {
             }
         }
     }
+    /// Every table, unordered (read-only; no copy-on-write is triggered).
+    pub fn tables(&self) -> impl Iterator<Item = &Table> {
+        self.tables.values().map(|t| &**t)
+    }
+
+    /// Undo one of `owner`'s statement-local row ops (#133 FK statement
+    /// atomicity, [`crate::fk`]): drop a pending version it created (and its
+    /// index entries), or clear a pending delete it stamped.
+    pub fn undo_pending(&mut self, table: &str, vid: u64, owner: u64, created: bool) {
+        let Some(t) = self.table_mut(table) else {
+            return;
+        };
+        if created {
+            t.rows
+                .retain(|r| !(r.vid == vid && r.owner == owner && r.create_lsn == PENDING));
+            let key = Self::key(table);
+            let tname = key.as_str();
+            for ix in self.indexes.values_mut() {
+                if ix.def.table.eq_ignore_ascii_case(tname) {
+                    Arc::make_mut(ix).remove(vid);
+                }
+            }
+        } else if let Some(r) = t.version_mut(vid) {
+            if r.owner == owner && r.delete_lsn == PENDING {
+                r.delete_lsn = 0;
+                if r.create_lsn != PENDING {
+                    r.owner = 0;
+                }
+            }
+        }
+    }
 }

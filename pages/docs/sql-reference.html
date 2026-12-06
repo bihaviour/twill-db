@@ -90,10 +90,42 @@ CREATE TABLE membership (
 <tr><td><code>DEFAULT expr</code></td><td>Fills an omitted column or a <code>DEFAULT</code> value cell</td></tr>
 <tr><td><code>CHECK (expr)</code> (column or table)</td><td>Row rejected when the predicate is false (NULL passes)</td></tr>
 <tr><td><code>AUTOINCREMENT</code> / <code>SERIAL</code></td><td>Fills an omitted integer column from a monotonic per-table counter</td></tr>
-<tr><td><code>REFERENCES</code> / <code>FOREIGN KEY</code></td><td>Tracked as metadata (reflected to clients); not enforced this phase</td></tr>
+<tr><td><code>REFERENCES</code> / <code>FOREIGN KEY</code></td><td>Enforced (single or composite, MATCH SIMPLE) with <code>ON DELETE</code> / <code>ON UPDATE</code> actions — see <a href="#foreign-keys">Foreign keys</a></td></tr>
 </tbody>
 </table>
 </div>
+
+<h3 id="foreign-keys">Foreign keys</h3>
+<p>A foreign key makes every non-NULL value of the referencing column(s) match a row of the referenced table. Declare it inline or table-level; the referenced columns default to the referenced table's primary key and must be its primary key or a <code>UNIQUE</code> set.</p>
+<pre data-lang="sql"><code>CREATE TABLE invoice (id INTEGER PRIMARY KEY, total INTEGER);
+CREATE TABLE payment (
+  id INTEGER PRIMARY KEY,
+  invoice_id INTEGER NOT NULL REFERENCES invoice (id) ON DELETE CASCADE
+);
+CREATE TABLE entry (
+  id INTEGER PRIMARY KEY, org INTEGER, num INTEGER,
+  CONSTRAINT entry_account_fk FOREIGN KEY (org, num)
+    REFERENCES account (org, num) ON UPDATE CASCADE ON DELETE RESTRICT
+);</code></pre>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Action (<code>ON DELETE</code> / <code>ON UPDATE</code>)</th><th>What happens to referencing rows when the referenced key is deleted / changed</th></tr></thead>
+<tbody>
+<tr><td><code>NO ACTION</code> (default)</td><td>The statement fails if a referencing row still points at a key that no longer exists at the end of the statement</td></tr>
+<tr><td><code>RESTRICT</code></td><td>Same as <code>NO ACTION</code> (constraints are never deferred, so the two coincide)</td></tr>
+<tr><td><code>CASCADE</code></td><td>Deleted with the parent / re-keyed to the parent's new key — recursively (<code>a → b → c</code>, self-references)</td></tr>
+<tr><td><code>SET NULL</code></td><td>All referencing columns set to NULL (fails if one is <code>NOT NULL</code>)</td></tr>
+<tr><td><code>SET DEFAULT</code></td><td>Referencing columns set to their <code>DEFAULT</code>, which must itself reference an existing row</td></tr>
+</tbody>
+</table>
+</div>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> expect a violating <code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code> to fail with <code>ENGINE_ERR_CONSTRAINT</code> — SQLSTATE <code>23503</code> over pgwire, with Postgres' message (<code>insert or update on table "payment" violates foreign key constraint "payment_invoice_id_fkey": Key (invoice_id)=(9) is not present in table "invoice".</code>). The whole statement is undone, including any cascaded effects; inside a transaction, earlier statements are kept.</li>
+<li><span class="req-tag must">MUST</span> know that checks run at the end of each statement: a multi-row insert may list a child before its parent, and a statement may delete a whole self-referencing chain.</li>
+<li><span class="req-tag should">SHOULD</span> retry on <code>ENGINE_ERR_CONFLICT</code> (40001): under snapshot isolation, inserting a child of a parent another transaction is deleting (or deleting a parent another transaction just referenced) is a serialization conflict, so the two can never both commit.</li>
+<li><span class="req-tag may">MAY</span> write <code>MATCH SIMPLE</code> and <code>NOT DEFERRABLE</code> / <code>INITIALLY IMMEDIATE</code>; <code>MATCH FULL</code>/<code>PARTIAL</code> and <code>DEFERRABLE</code> are rejected as not supported. Any NULL in the referencing columns means the row is not checked (MATCH SIMPLE).</li>
+<li><span class="req-tag may">MAY</span> rely on enforcement being in effect for databases created before it existed: their foreign keys default to <code>NO ACTION</code> and are enforced for new writes. Existing orphans are not retro-validated (and an update that leaves a row's key unchanged does not re-check it); <code>ALTER TABLE … ADD FOREIGN KEY</code> does validate every existing row.</li>
+</ul>
 <ul class="reqs">
 <li><span class="req-tag may">MAY</span> omit a column's type name — an untyped column defaults to <code>TEXT</code> affinity.</li>
 <li><span class="req-tag may">MAY</span> write a parenthesised size such as <code>VARCHAR(64)</code> — parsed and ignored; only the storage class matters.</li>
@@ -104,12 +136,17 @@ CREATE TABLE membership (
 <pre data-lang="sql"><code>ALTER TABLE notes ADD COLUMN pinned INTEGER DEFAULT 0;
 ALTER TABLE notes DROP COLUMN data;
 ALTER TABLE notes RENAME COLUMN title TO heading;
-ALTER TABLE notes RENAME TO memos;</code></pre>
+ALTER TABLE notes RENAME TO memos;
+ALTER TABLE payment ADD CONSTRAINT payment_invoice_fk
+  FOREIGN KEY (invoice_id) REFERENCES invoice (id) ON DELETE CASCADE;
+ALTER TABLE payment DROP CONSTRAINT payment_invoice_fk;</code></pre>
+<p><code>ADD [CONSTRAINT name] FOREIGN KEY</code> validates every existing row before it is accepted (and <code>ADD COLUMN … REFERENCES t</code> adds the constraint too); <code>DROP CONSTRAINT [IF EXISTS] name</code> drops a foreign key (other constraints cannot be added or dropped after <code>CREATE TABLE</code>). Renaming a table or column keeps the foreign keys that involve it pointing at the right place; <code>RENAME TO</code> an existing table or view fails (<code>42P07</code>). Dropping a column another table references fails (<code>2BP01</code>); dropping a column of the table's own foreign key drops that constraint with it.</p>
 
 <h3>DROP TABLE</h3>
-<p>Remove a table. <code>IF EXISTS</code> suppresses the error when the table is absent.</p>
+<p>Remove a table. <code>IF EXISTS</code> suppresses the error when the table is absent. A table that other tables reference by foreign key cannot be dropped (<code>2BP01</code>) unless <code>CASCADE</code> is given, which drops those foreign-key constraints (the referencing tables and their rows stay).</p>
 <pre data-lang="sql"><code>DROP TABLE notes;
-DROP TABLE IF EXISTS notes;</code></pre>
+DROP TABLE IF EXISTS notes;
+DROP TABLE invoice CASCADE;</code></pre>
 </section>
 
 <section>

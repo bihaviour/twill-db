@@ -28,6 +28,7 @@ mod ddl;
 mod decimal;
 mod error;
 mod exec;
+mod fk;
 mod group_commit;
 mod json;
 mod lex;

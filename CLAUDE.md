@@ -268,8 +268,12 @@ These are deliberate, not omissions — don't "fix" them without checking the ro
   `json_agg`/`json_build_object` (single-table). The engine also tracks
   **foreign-key metadata** (parsed from inline `REFERENCES` / table-level
   `FOREIGN KEY`, persisted in the `CreateTable` WAL op, exposed via
-  `Connection::catalog`); it is metadata only — the engine does not enforce
-  referential integrity in this phase. The PostgREST-specific glue (version
+  `Connection::catalog`). Since #133 the engine **enforces** them
+  (`crates/engine/src/fk.rs`, a post-statement phase hooked from `conn.rs`):
+  MATCH SIMPLE, composite keys, `ON DELETE`/`ON UPDATE` `NO ACTION`/`RESTRICT`/
+  `CASCADE`/`SET NULL`/`SET DEFAULT`; cascaded effects are ordinary logged row
+  ops (replay never re-runs actions); actions persist in an additive trailing
+  `CreateTable` section + `AddForeignKey`/`DropConstraint` WAL ops. The PostgREST-specific glue (version
   probe, binary catalog reflection — tables *and* FK relationships — and
   data-path rewriting of PostgREST's fixed `pgrst_source` query templates —
   GET/POST/PATCH/DELETE *and* FK-embedding reads — into engine-runnable SQL)
