@@ -83,6 +83,9 @@
 <h3>Single-writer lease heartbeat</h3>
 <p>The writer lease is durable and fenced by a monotonic CAS epoch. The reaper heartbeats it for every warm instance (Active or Idle) by calling <code>Database::renew_lease()</code>; if a renewal fails — the instance has been fenced by a newer writer — the controller treats it as fatal, drops the handle, and returns the instance to Cold. Split-brain is impossible by construction: only one CAS epoch wins each append, so a stalled writer's appends are simply rejected.</p>
 
+<h3>Embedded: lease handoff without a controller (#141)</h3>
+<p>An app that embeds the engine directly (Cloud Run with <code>@twilldb/bun</code>, say) has no controller thread, and the engine core stays thread-free. The lease still works the same way: every write lazily re-stamps it once half its TTL (<code>lease_ttl_ms</code>, default 10 s) has elapsed, <code>renewLease()</code> / <code>keepLeaseAlive()</code> renew it explicitly, and <code>drain()</code> on <code>SIGTERM</code> rejects new writes with the retryable <code>ERR_FENCED</code> (SQLSTATE <code>57T01</code> in server mode), finishes in-flight commits and releases the lease. An opener that finds a live lease waits for that release or the expiry (<code>lease=wait</code>, bounded by <code>lease_wait_ms</code>), takes over (<code>lease=takeover</code>), or fails fast (<code>lease=fail</code>). A crashed holder therefore blocks the next writer for at most one TTL. The full recipe, bounds and the measured cold-start budget are in <a href="deploy-cloud-run.html">Deploy on Cloud Run</a>.</p>
+
 <h3>Keep-warm &amp; thundering-herd admission</h3>
 <p>Two mechanisms bound the cold-start tail under load:</p>
 <ul class="reqs">

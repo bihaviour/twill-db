@@ -153,6 +153,10 @@ impl Storage for BranchStorage {
         self.overlay.release_fence(token).await
     }
 
+    async fn fence_status(&self) -> Result<Option<crate::LeaseInfo>, StorageError> {
+        self.overlay.fence_status().await
+    }
+
     // Sub-branches (branch-of-branch) live in the overlay's own namespace.
     async fn create_branch(&self, name: &str, base_lsn: Lsn) -> Result<BranchId, StorageError> {
         self.overlay

@@ -128,9 +128,9 @@ pub struct Database {
     url: String,
     /// `Some(id)` if this handle is a copy-on-write branch view, else the root.
     branch: Option<BranchId>,
-    /// Set once a lease renewal observes that a newer writer fenced us; commits
-    /// then fail fast (the storage append would reject them anyway).
-    fenced: AtomicBool,
+    /// Writer-lease state (#141): drain flag, fenced mark, lazy renewal. The
+    /// storage above is wrapped in the matching [`crate::lease::LeaseGate`].
+    pub(crate) lease: Arc<crate::lease::LeaseControl>,
     /// Set once this process purged history (#139): the in-memory store may
     /// still hold row versions the purge erased from durable storage, so vector
     /// page checkpoints — which would copy them back out — are suppressed until
@@ -250,7 +250,9 @@ impl Database {
         let key = registry_key(url);
         shared_or_build(&key, || {
             let storage = open_storage(url)?;
-            let token = block_on(storage.acquire_fence(next_writer_id()))?;
+            let opts = crate::lease::LeaseOptions::from_url(url)?;
+            let (storage, token, lease) =
+                crate::lease::acquire_gated(storage, next_writer_id(), &opts)?;
 
             let mut store = Store::default();
             replay(storage.as_ref(), &mut store)?;
@@ -267,7 +269,7 @@ impl Database {
                 key: key.clone(),
                 url: url.to_string(),
                 branch: None,
-                fenced: AtomicBool::new(false),
+                lease,
                 purged: AtomicBool::new(false),
                 index_pages_loaded: AtomicU64::new(loaded),
                 read_only: false,
@@ -283,7 +285,9 @@ impl Database {
         let key = format!("{}#branch={}", registry_key(url), branch.0);
         shared_or_build(&key, || {
             let storage = storage_open_branch(url, branch)?;
-            let token = block_on(storage.acquire_fence(next_writer_id()))?;
+            let opts = crate::lease::LeaseOptions::from_url(url)?;
+            let (storage, token, lease) =
+                crate::lease::acquire_gated(storage, next_writer_id(), &opts)?;
 
             let mut store = Store::default();
             replay(storage.as_ref(), &mut store)?;
@@ -300,12 +304,48 @@ impl Database {
                 key: key.clone(),
                 url: url.to_string(),
                 branch: Some(branch),
-                fenced: AtomicBool::new(false),
+                lease,
                 purged: AtomicBool::new(false),
                 index_pages_loaded: AtomicU64::new(loaded),
                 read_only: false,
             })
         })
+    }
+
+    /// Open a **private** (unregistered) writable database over an explicit
+    /// `storage` backend, acquiring the fence under `opts` (#141). Unlike
+    /// [`Database::open`] the result is never shared through the cross-handle
+    /// registry, so two of these over the same durable data behave like two
+    /// separate processes — the shape of an old/new instance overlap during a
+    /// rollout. Used by the overlap tests and the cold-start bench (which wraps
+    /// the object client in a latency model); embedders should prefer
+    /// [`Database::open`].
+    pub fn open_with_storage(
+        storage: Box<dyn Storage>,
+        opts: &crate::lease::LeaseOptions,
+    ) -> Result<Arc<Database>> {
+        static ISOLATED: AtomicU64 = AtomicU64::new(1);
+        let (storage, token, lease) = crate::lease::acquire_gated(storage, next_writer_id(), opts)?;
+        let mut store = Store::default();
+        replay(storage.as_ref(), &mut store)?;
+        let committed = block_on(storage.get_commit_lsn())?;
+        store.committed_lsn = store.committed_lsn.max(committed.0);
+        let loaded = warm_vector_indexes(storage.as_ref(), &mut store);
+        let key = format!("#isolated-{}", ISOLATED.fetch_add(1, Ordering::Relaxed));
+        Ok(Arc::new(Database {
+            storage,
+            token,
+            store: RwLock::new(store),
+            lane: WriteLane::new(),
+            group_commit: GroupCommit::new(),
+            url: key.clone(),
+            key,
+            branch: None,
+            lease,
+            purged: AtomicBool::new(false),
+            index_pages_loaded: AtomicU64::new(loaded),
+            read_only: false,
+        }))
     }
 
     /// Open the database at `url` as a **read-only snapshot** (#142): replay the
@@ -341,7 +381,7 @@ impl Database {
             key: format!("{}#readonly", registry_key(url)),
             url: url.to_string(),
             branch: None,
-            fenced: AtomicBool::new(false),
+            lease: Arc::new(crate::lease::LeaseControl::read_only()),
             index_pages_loaded: AtomicU64::new(loaded),
             read_only: true,
             purged: AtomicBool::new(false),
@@ -453,20 +493,42 @@ impl Database {
                 "a read-only database holds no writer lease to renew",
             ));
         }
-        match block_on(self.storage.renew_fence(&self.token)) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                if matches!(e, twill_storage::StorageError::Fenced { .. }) {
-                    self.fenced.store(true, Ordering::SeqCst);
-                }
-                Err(commit_error(e))
-            }
-        }
+        // The lease gate records a `Fenced` result (and the new expiry on
+        // success), so later commits fail fast.
+        block_on(self.storage.renew_fence(&self.token))
+            .map(|_| ())
+            .map_err(commit_error)
     }
 
-    /// True once a lease renewal observed this writer was fenced by a newer one.
+    /// True once this writer observed (on a renewal or a write) that a newer
+    /// writer fenced it.
     pub fn is_fenced(&self) -> bool {
-        self.fenced.load(Ordering::SeqCst)
+        self.lease.is_fenced()
+    }
+
+    /// The writer's lease role as this process sees it (#141).
+    pub fn writer_state(&self) -> crate::lease::WriterState {
+        self.lease.state()
+    }
+
+    /// Graceful step-down for a rollout / SIGTERM (#141). Stops accepting
+    /// writes on this database (every handle sharing it): any later commit,
+    /// DDL or checkpoint fails fast with the retryable
+    /// [`EngineStatus::ErrFenced`] and nothing of it is published. Waits for
+    /// every durable append already in flight to finish (those commits are
+    /// acked normally), then releases the writer lease so a waiting instance
+    /// acquires at once instead of after the TTL. Reads keep working on the
+    /// in-memory state. Idempotent; a no-op on a read-only snapshot.
+    pub fn drain(&self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        self.lease.drain();
+        self.group_commit.quiesce();
+        if !self.lease.is_fenced() {
+            block_on(self.storage.release_fence(self.token.clone())).map_err(commit_error)?;
+        }
+        Ok(())
     }
 
     /// Whether branch `id` of this database is open in this process (#139: an
@@ -671,11 +733,25 @@ pub(crate) fn apply_alter(store: &mut Store, op: &WalOp) {
 }
 
 /// Map a storage error during commit to the engine's conflict/storage codes.
+///
+/// `Fenced` maps to the retryable [`EngineStatus::ErrFenced`] (#141). The lease
+/// gate encodes a voluntary step-down (`drain`) as `held == current`.
 pub fn commit_error(e: twill_storage::StorageError) -> EngineError {
     use twill_storage::StorageError::*;
-    let status = match &e {
-        Fenced { .. } | Contended => EngineStatus::ErrConflict,
-        _ => EngineStatus::ErrStorage,
-    };
-    EngineError::new(status, e.to_string())
+    match &e {
+        Fenced { held, current } if held == current => EngineError::new(
+            EngineStatus::ErrFenced,
+            "writer draining: this instance stopped accepting writes and released its lease; \
+             nothing was committed (retryable: close and retry against the current writer)",
+        ),
+        Fenced { current, .. } => EngineError::new(
+            EngineStatus::ErrFenced,
+            format!(
+                "writer fenced: a newer writer (epoch {current}) took over the lease; nothing \
+                 was committed (retryable: close and retry against the current writer)"
+            ),
+        ),
+        Contended => EngineError::new(EngineStatus::ErrConflict, e.to_string()),
+        _ => EngineError::new(EngineStatus::ErrStorage, e.to_string()),
+    }
 }

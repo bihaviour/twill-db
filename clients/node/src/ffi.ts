@@ -130,6 +130,12 @@ export const lib = {
   engine_changes: nativeLib.func("int64_t engine_changes(void *h)"),
   engine_last_lsn: nativeLib.func("int64_t engine_last_lsn(void *h)"),
   engine_abi_version: nativeLib.func("int engine_abi_version()"),
+  // writer-lease handoff (ABI v4, #141)
+  engine_open_status: nativeLib.func("int engine_open_status()"),
+  engine_open_error: nativeLib.func("const char *engine_open_error()"),
+  engine_drain: nativeLib.func("int engine_drain(void *h)"),
+  engine_renew_lease: nativeLib.func("int engine_renew_lease(void *h)"),
+  engine_writer_state: nativeLib.func("int engine_writer_state(void *h)"),
   // freeing
   engine_result_free: nativeLib.func("void engine_result_free(void *r)"),
 };
@@ -137,7 +143,7 @@ export const lib = {
 export const libPath = LIB_PATH;
 
 /** The ABI version the wrapper was written against (mirrors engine.h). */
-export const EXPECTED_ABI_VERSION = 3;
+export const EXPECTED_ABI_VERSION = 4;
 
 // Verify the loaded library matches the wrapper's expected ABI, failing fast
 // rather than calling a stale symbol (undefined behaviour).
@@ -166,4 +172,7 @@ export const STATUS = {
   ERR_TXN: 5,
   ERR_MISUSE: 6,
   ERR_INTERNAL: 7,
+  /** Not (or no longer) the writer: fenced, draining, or lease busy at open.
+   *  Nothing was committed; retryable against the current writer (ABI v4). */
+  ERR_FENCED: 8,
 } as const;

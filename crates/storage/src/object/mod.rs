@@ -75,27 +75,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const FENCE_LEASE: Duration = Duration::from_secs(10);
+/// Lease liveness TTL default (see [`crate::lease`]); per-open via `lease_ttl_ms`.
+const FENCE_LEASE: Duration = crate::lease::DEFAULT_LEASE_TTL;
 
-/// Wall-clock milliseconds since the Unix epoch (lease expiry stamp). Lease
-/// liveness is advisory: fencing correctness rests on the monotonic CAS epoch,
-/// not the clock. The stamp lets a peer observe whether a writer is still alive.
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-/// Lease object payload: `epoch:u64 | owner:u128 | expires_at_ms:u64`. The epoch
-/// stays first so the legacy 8-byte reader (`durable_epoch`) keeps working.
-fn encode_lease(epoch: u64, owner: u128, expires_ms: u64) -> Vec<u8> {
-    let mut b = Vec::with_capacity(32);
-    b.extend_from_slice(&epoch.to_le_bytes());
-    b.extend_from_slice(&owner.to_le_bytes());
-    b.extend_from_slice(&expires_ms.to_le_bytes());
-    b
-}
+use crate::lease::{decode_lease, encode_lease, now_ms};
 
 /// Tunables for the LSM page store and the CAS commit log (spec 04 §Configuration).
 #[derive(Clone, Debug)]
@@ -183,6 +166,9 @@ pub struct ObjectStorage {
     /// because layer objects are write-once (spec 04 "immutability is the safety
     /// property"). This is the local cache that keeps S3 latency off reads.
     cache: Mutex<HashMap<String, Arc<Vec<PageRecord>>>>,
+    /// Writer-lease liveness TTL stamped by acquire/renew (#141; advisory —
+    /// fencing rests on the epoch CAS). Set from the URL's `lease_ttl_ms`.
+    lease_ttl: Duration,
 }
 
 impl ObjectStorage {
@@ -220,6 +206,7 @@ impl ObjectStorage {
                 ckpt: None,
             }),
             cache: Mutex::new(HashMap::new()),
+            lease_ttl: FENCE_LEASE,
         };
         s.recover()?;
         Ok(s)
@@ -237,7 +224,20 @@ impl ObjectStorage {
         let root = base.join(&bucket);
         let store = fs::FsObjectStore::open(&root)
             .map_err(|e| StorageError::Invalid(format!("object root {root:?}: {e}")))?;
-        ObjectStorage::with_store(Arc::new(store), &format!("db/{db_id}/"), Config::default())
+        let ttl = crate::lease::lease_ttl_from_url(url)?;
+        Ok(
+            ObjectStorage::with_store(Arc::new(store), &format!("db/{db_id}/"), Config::default())?
+                .with_lease_ttl(ttl),
+        )
+    }
+
+    /// Override the writer-lease liveness TTL (#141; default
+    /// [`crate::DEFAULT_LEASE_TTL`], or the URL's `lease_ttl_ms`). Advisory: it
+    /// bounds how long a crashed holder blocks a *waiting* opener, never the
+    /// fence itself.
+    pub fn with_lease_ttl(mut self, ttl: Duration) -> ObjectStorage {
+        self.lease_ttl = ttl;
+        self
     }
 
     /// Open a branch's private write overlay: a second `ObjectStorage` rooted at
@@ -253,7 +253,11 @@ impl ObjectStorage {
         let store = fs::FsObjectStore::open(&root)
             .map_err(|e| StorageError::Invalid(format!("object root {root:?}: {e}")))?;
         let prefix = format!("db/{db_id}/branches/{:020}/", branch.0);
-        ObjectStorage::with_store(Arc::new(store), &prefix, Config::default())
+        let ttl = crate::lease::lease_ttl_from_url(url)?;
+        Ok(
+            ObjectStorage::with_store(Arc::new(store), &prefix, Config::default())?
+                .with_lease_ttl(ttl),
+        )
     }
 
     /// Whether nothing durable exists under this prefix: no writer ever took
@@ -356,9 +360,10 @@ impl ObjectStorage {
             match self.obj_put_if_absent(&self.log_key(seq), &bytes) {
                 Ok(()) => break,
                 Err(ObjectError::Precondition(_)) => {
-                    // Slot taken: another writer raced. Refresh our seq from the
-                    // bucket, then re-validate we still hold the lease.
-                    g.next_seq = self.scan_next_seq()?;
+                    // Slot taken: another writer raced. Catch up on the durable
+                    // tail (keeps the LSN stream gap-free, #141), then
+                    // re-validate we still hold the lease.
+                    self.catch_up_locked(&mut g)?;
                     let (current, _) = self.durable_epoch()?;
                     if token.epoch != current {
                         return Err(StorageError::Fenced {
@@ -407,20 +412,143 @@ impl ObjectStorage {
         Ok(Lsn(last))
     }
 
-    /// Highest existing log slot + 1, by listing the log prefix — never below an
-    /// erasure checkpoint's first retained slot (#139), so a purge that deleted
-    /// every slot cannot make the next append reuse an erased slot number.
-    fn scan_next_seq(&self) -> Result<u64, StorageError> {
-        let keys = self.obj_list(&self.log_prefix())?;
-        let mut next = 1u64;
-        for k in &keys {
-            if let Some(seq) = parse_seq_name(k) {
-                next = next.max(seq + 1);
-            } else if let Some((first_seq, _)) = parse_ckpt_name(k) {
-                next = next.max(first_seq);
+    /// Seal the commit-log tail for a freshly acquired fence (#141).
+    ///
+    /// A previous holder may have passed its fence check just before our epoch
+    /// bump and still be about to CAS-claim its next slot. Such a straggler
+    /// segment is a legitimately acked commit, so it must not be missed by the
+    /// replay the new holder runs right after acquiring. Claiming the next slot
+    /// with an empty segment (zero items, consumes no LSN) closes that window:
+    /// once our barrier is durable, any older writer's CAS on a slot at or
+    /// below it fails, and its retry re-reads the lease and is fenced. If the
+    /// barrier itself loses the CAS, the tail grew since we last looked —
+    /// catch up on it (it is part of the durable history) and try the next
+    /// slot. Also brings a long-waiting opener's in-memory state up to date.
+    fn seal_log_tail(&self, epoch: u64) -> Result<(), StorageError> {
+        let mut g = self.inner.lock().unwrap();
+        let barrier = codec::encode_segment(&[]);
+        let mut attempt = 0u32;
+        loop {
+            let seq = g.next_seq;
+            match self.obj_put_if_absent(&self.log_key(seq), &barrier) {
+                Ok(()) => {
+                    g.next_seq = seq + 1;
+                    return Ok(());
+                }
+                Err(ObjectError::Precondition(_)) => {
+                    self.catch_up_locked(&mut g)?;
+                    let (current, _) = self.durable_epoch()?;
+                    if current != epoch {
+                        return Err(StorageError::Fenced {
+                            held: epoch,
+                            current,
+                        });
+                    }
+                    attempt += 1;
+                    if attempt > self.config.cas_max_retries {
+                        return Err(StorageError::Contended);
+                    }
+                }
+                Err(ObjectError::Transient(m)) => return Err(StorageError::Transient(m)),
+                Err(ObjectError::NotFound(m)) => return Err(StorageError::Transient(m)),
             }
         }
-        Ok(next)
+    }
+
+    /// A purge cleanup write (#139) under the fence (#141): an instance that
+    /// lost the lease mid-purge stops before touching another object.
+    pub(super) fn fenced_put(
+        &self,
+        token: &FenceToken,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        self.check_fence(token)?;
+        self.obj_put(key, bytes)
+    }
+
+    /// See [`Self::fenced_put`].
+    pub(super) fn fenced_delete(&self, token: &FenceToken, key: &str) -> Result<(), StorageError> {
+        self.check_fence(token)?;
+        self.obj_delete(key)
+    }
+
+    /// Publish a purge's checkpoint — its commit point — under the fence
+    /// (#141). Object stores offer no conditional write across two keys, so
+    /// the fence is checked before the PUT and verified after it; if a
+    /// take-over landed in between, a checkpoint this call newly created is
+    /// withdrawn (nothing was cleaned up yet, so the pre-purge history is
+    /// intact) and the purge fails `Fenced`. A re-run that replaced its own
+    /// earlier checkpoint at the same key leaves it (it is equally valid).
+    pub(super) fn publish_checkpoint(
+        &self,
+        token: &FenceToken,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        self.check_fence(token)?;
+        let existed = self.obj_get(key)?.is_some();
+        self.obj_put(key, bytes)?;
+        if let Err(e) = self.check_fence(token) {
+            if !existed {
+                let _ = self.obj_delete(key);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Apply every durable log segment from `g.next_seq` onward that another
+    /// writer appended since we last looked (slots are claimed contiguously),
+    /// advancing the LSN stream, the durable/commit marks and the memtable
+    /// exactly as `append_segment` would have.
+    ///
+    /// A purge (#139) by another holder may have rewritten the log since we
+    /// last looked (deleted slots below a new checkpoint's first retained
+    /// slot); then the contiguous walk cannot continue from our slot, so the
+    /// whole state is reloaded from the bucket instead (cheap check: one LIST
+    /// only when the walk stops on a missing slot below the bucket's head).
+    fn catch_up_locked(&self, g: &mut Inner) -> Result<(), StorageError> {
+        self.catch_up_walk(g)?;
+        // One LIST: the bucket's head slot and its newest checkpoint horizon.
+        let (mut head, mut ckpt_h) = (0u64, None);
+        for k in self.obj_list(&self.log_prefix())? {
+            if let Some(seq) = parse_seq_name(&k) {
+                head = head.max(seq + 1);
+            } else if let Some((first_seq, h)) = parse_ckpt_name(&k) {
+                head = head.max(first_seq);
+                ckpt_h = ckpt_h.max(Some(h));
+            }
+        }
+        if head > g.next_seq || ckpt_h != g.ckpt.as_ref().map(|c| c.horizon) {
+            self.reload_locked(g)?;
+        }
+        Ok(())
+    }
+
+    /// The contiguous part of [`Self::catch_up_locked`].
+    fn catch_up_walk(&self, g: &mut Inner) -> Result<(), StorageError> {
+        while let Some(got) = self.obj_get(&self.log_key(g.next_seq))? {
+            let mut has_wal = false;
+            for item in codec::decode_segment(&got.bytes)? {
+                let lsn = g.next_lsn;
+                g.next_lsn += 1;
+                g.durable_lsn = lsn;
+                match item {
+                    LogItem::Wal(_) => has_wal = true,
+                    LogItem::Page { page_id, image } => {
+                        g.memtable_bytes += image.len();
+                        g.memtable.insert((page_id, lsn), image);
+                    }
+                    LogItem::Skip => {}
+                }
+            }
+            if has_wal {
+                g.commit_lsn = g.durable_lsn;
+            }
+            g.next_seq += 1;
+        }
+        Ok(())
     }
 
     /// The newest erasure checkpoint in the bucket (authoritative, not the
@@ -598,6 +726,14 @@ impl ObjectStorage {
     /// high-water), commit-log replay (the LSN stream + unflushed memtable), and
     /// branch loading; then reads the lease epoch and retention floor.
     fn recover(&self) -> Result<(), StorageError> {
+        let mut g = self.inner.lock().unwrap();
+        self.reload_locked(&mut g)
+    }
+
+    /// The body of [`Self::recover`] against an already-held lock: rebuild
+    /// `g` from the durable objects. Also used by catch-up when another holder
+    /// rewrote the log (a #139 purge) since we last looked (#141).
+    fn reload_locked(&self, g: &mut Inner) -> Result<(), StorageError> {
         let ckpt = self.load_checkpoint()?.map(|(m, _)| m);
         let page_floor = ckpt.as_ref().map_or(0, |c| c.page_floor);
         let (deltas, image, flushed_hw) = self.discover_layers(page_floor)?;
@@ -612,7 +748,6 @@ impl ObjectStorage {
         // the floor at the checkpoint horizon.
         let retention_floor = retention_floor.max(ckpt.as_ref().map_or(0, |c| c.horizon));
 
-        let mut g = self.inner.lock().unwrap();
         g.next_seq = (replay.max_seq + 1).max(ckpt.as_ref().map_or(1, |c| c.first_seq));
         g.ckpt = ckpt;
         g.next_lsn = replay.next_lsn;
@@ -939,10 +1074,22 @@ impl Storage for ObjectStorage {
     }
 
     async fn acquire_fence(&self, owner: WriterId) -> Result<FenceToken, StorageError> {
-        let ttl = FENCE_LEASE.as_millis() as u64;
+        let ttl = self.lease_ttl.as_millis() as u64;
         let mut attempt = 0u32;
         loop {
-            let (cur_epoch, etag) = self.durable_epoch()?;
+            // The current lease: its epoch (CAS key) and whether its holder
+            // released it cleanly (`expires_at == 0`, or no lease ever).
+            let (cur_epoch, etag, released) = match self.obj_get(&self.lease_key())? {
+                Some(g) => {
+                    let l = decode_lease(&g.bytes);
+                    (
+                        l.map_or(0, |l| l.epoch),
+                        Some(g.etag),
+                        l.is_none_or(|l| l.expires_at_ms == 0),
+                    )
+                }
+                None => (0, None, true),
+            };
             let new_epoch = cur_epoch + 1;
             // A new holder strictly increases the epoch, fencing every prior
             // token (take-over model). The lease stamp is advisory liveness.
@@ -954,10 +1101,25 @@ impl Storage for ObjectStorage {
             match res {
                 Ok(_) => {
                     self.inner.lock().unwrap().epoch = new_epoch;
+                    if released {
+                        // A clean release is the holder's last act (after its
+                        // drain), so no straggler can follow: just catch up
+                        // on any tail it wrote since we opened.
+                        let mut g = self.inner.lock().unwrap();
+                        self.catch_up_locked(&mut g)?;
+                    } else {
+                        // #141: taking over a live, expired or crashed
+                        // holder — seal the log tail before handing out the
+                        // token, so the opener's replay sees every segment
+                        // that holder could still land (see `seal_log_tail`).
+                        // Only this path adds an (empty) log segment, so
+                        // clean scale-to-zero cycles never grow the log.
+                        self.seal_log_tail(new_epoch)?;
+                    }
                     return Ok(FenceToken {
                         epoch: new_epoch,
                         owner,
-                        lease_until: Instant::now() + FENCE_LEASE,
+                        lease_until: Instant::now() + self.lease_ttl,
                     });
                 }
                 Err(ObjectError::Precondition(_)) => {
@@ -976,7 +1138,7 @@ impl Storage for ObjectStorage {
         // Durably re-stamp the lease under the *same* epoch: heartbeat. Fails
         // `Fenced` if a newer writer has taken over (epoch advanced). This is the
         // liveness signal a peer reads before deciding the writer is dead.
-        let ttl = FENCE_LEASE.as_millis() as u64;
+        let ttl = self.lease_ttl.as_millis() as u64;
         let mut attempt = 0u32;
         loop {
             let (current, etag) = self.durable_epoch()?;
@@ -996,7 +1158,7 @@ impl Storage for ObjectStorage {
                     return Ok(FenceToken {
                         epoch: token.epoch,
                         owner: token.owner,
-                        lease_until: Instant::now() + FENCE_LEASE,
+                        lease_until: Instant::now() + self.lease_ttl,
                     })
                 }
                 Err(ObjectError::Precondition(_)) => {
@@ -1025,6 +1187,12 @@ impl Storage for ObjectStorage {
             let _ = crate::block_on(self.store.put_if_match(&self.lease_key(), &bytes, e));
         }
         Ok(())
+    }
+
+    async fn fence_status(&self) -> Result<Option<crate::LeaseInfo>, StorageError> {
+        Ok(self
+            .obj_get(&self.lease_key())?
+            .and_then(|g| decode_lease(&g.bytes)))
     }
 
     async fn create_branch(&self, _name: &str, base_lsn: Lsn) -> Result<BranchId, StorageError> {
