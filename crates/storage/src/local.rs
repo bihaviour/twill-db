@@ -675,7 +675,24 @@ fn read_log(file: &mut File) -> Result<ParsedLog, StorageError> {
     let mut all = Vec::new();
     file.read_to_end(&mut all)
         .map_err(|e| StorageError::Transient(e.to_string()))?;
+    let fmt = check_header(&all)?;
 
+    let mut frames = Vec::new();
+    let mut pos = HEADER_SIZE as usize;
+    let mut next_lsn: u64 = 1;
+    while let Some((tag, payload, frame_end)) = next_good_frame(&all, pos) {
+        let Some(frame) = parse_frame(tag, payload, &mut next_lsn) else {
+            break; // malformed payload / unknown tag: treat as torn boundary
+        };
+        frames.push(frame);
+        pos = frame_end;
+    }
+
+    Ok((frames, pos as u64, next_lsn, fmt))
+}
+
+/// Validate the 64-byte header, returning its format version.
+fn check_header(all: &[u8]) -> Result<u32, StorageError> {
     if all.len() < HEADER_SIZE as usize {
         return Err(StorageError::Corruption("file shorter than header".into()));
     }
@@ -694,145 +711,126 @@ fn read_log(file: &mut File) -> Result<ParsedLog, StorageError> {
             "page size mismatch: file {ps} vs build {PAGE_SIZE}"
         )));
     }
+    Ok(fmt)
+}
 
-    let mut frames = Vec::new();
-    let mut pos = HEADER_SIZE as usize;
-    let mut next_lsn: u64 = 1;
-    let total = all.len();
-
-    while pos + 4 <= total {
-        let len = u32::from_le_bytes(all[pos..pos + 4].try_into().unwrap()) as usize;
-        let frame_end = pos + 4 + len + 4;
-        if len == 0 || frame_end > total {
-            break; // torn / truncated trailing frame
-        }
-        let body = &all[pos + 4..pos + 4 + len];
-        let crc_stored = u32::from_le_bytes(all[pos + 4 + len..frame_end].try_into().unwrap());
-        if crc32(body) != crc_stored {
-            break; // torn frame; stop here
-        }
-        let tag = body[0];
-        let payload = &body[1..];
-        match tag {
-            T_WAL => {
-                if payload.len() < 4 {
-                    break;
-                }
-                let count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
-                let mut p = 4;
-                let mut records = Vec::with_capacity(count);
-                let mut torn = false;
-                for _ in 0..count {
-                    if p + 4 > payload.len() {
-                        torn = true;
-                        break;
-                    }
-                    let rlen = u32::from_le_bytes(payload[p..p + 4].try_into().unwrap()) as usize;
-                    p += 4;
-                    if p + rlen > payload.len() {
-                        torn = true;
-                        break;
-                    }
-                    let lsn = Lsn(next_lsn);
-                    next_lsn += 1;
-                    records.push((lsn, WalRecord::new(payload[p..p + rlen].to_vec())));
-                    p += rlen;
-                }
-                if torn || records.len() != count {
-                    break;
-                }
-                let commit_lsn = records.last().map(|(l, _)| *l).unwrap_or(Lsn::ZERO);
-                frames.push(Frame::Wal {
-                    records,
-                    commit_lsn,
-                });
-            }
-            T_PAGE => {
-                if payload.len() < 8 {
-                    break;
-                }
-                let page_id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                let image = payload[8..].to_vec();
-                let lsn = Lsn(next_lsn);
-                next_lsn += 1;
-                frames.push(Frame::Page {
-                    lsn,
-                    page_id,
-                    image,
-                });
-            }
-            T_FENCE => {
-                if payload.len() < 8 {
-                    break;
-                }
-                let epoch = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                frames.push(Frame::Fence { epoch });
-            }
-            T_RETENTION => {
-                if payload.len() < 8 {
-                    break;
-                }
-                let floor = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                frames.push(Frame::Retention { floor });
-            }
-            T_BRANCH => {
-                if payload.len() < 24 {
-                    break;
-                }
-                let id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                let base_lsn = u64::from_le_bytes(payload[8..16].try_into().unwrap());
-                let parent = u64::from_le_bytes(payload[16..24].try_into().unwrap());
-                frames.push(Frame::Branch {
-                    id,
-                    base_lsn,
-                    parent,
-                });
-            }
-            T_BRANCH_DEL => {
-                if payload.len() < 8 {
-                    break;
-                }
-                let id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                frames.push(Frame::BranchDel { id });
-            }
-            T_CHECKPOINT => {
-                let Some(f) = parse_checkpoint(payload, next_lsn) else {
-                    break;
-                };
-                if let Frame::Checkpoint { horizon, .. } = &f {
-                    next_lsn = horizon + 1;
-                }
-                frames.push(f);
-            }
-            T_SKIP => {
-                if payload.len() < 8 {
-                    break;
-                }
-                let count = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                if count == 0 {
-                    break;
-                }
-                frames.push(Frame::Skip {
-                    first: next_lsn,
-                    last: next_lsn + count - 1,
-                });
-                next_lsn += count;
-            }
-            T_MARK => {
-                if payload.len() < 16 {
-                    break;
-                }
-                frames.push(Frame::Mark(RetentionMark {
-                    lsn: Lsn(u64::from_le_bytes(payload[0..8].try_into().unwrap())),
-                    unix_ms: u64::from_le_bytes(payload[8..16].try_into().unwrap()),
-                }));
-            }
-            _ => break, // unknown tag: treat as torn boundary
-        }
-        pos = frame_end;
+/// The CRC-valid frame starting at `pos` as `(tag, payload, frame_end)`, or
+/// `None` at the end of the log or a torn / truncated / corrupt trailing frame.
+fn next_good_frame(all: &[u8], pos: usize) -> Option<(u8, &[u8], usize)> {
+    if pos + 4 > all.len() {
+        return None;
     }
+    let len = u32::from_le_bytes(all[pos..pos + 4].try_into().unwrap()) as usize;
+    let frame_end = pos + 4 + len + 4;
+    if len == 0 || frame_end > all.len() {
+        return None; // torn / truncated trailing frame
+    }
+    let body = &all[pos + 4..pos + 4 + len];
+    let crc_stored = u32::from_le_bytes(all[pos + 4 + len..frame_end].try_into().unwrap());
+    if crc32(body) != crc_stored {
+        return None; // torn frame; stop here
+    }
+    Some((body[0], &body[1..], frame_end))
+}
 
-    Ok((frames, pos as u64, next_lsn, fmt))
+/// Little-endian `u64` at `off`, or `None` if the payload is too short.
+fn le_u64(payload: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(
+        payload.get(off..off + 8)?.try_into().unwrap(),
+    ))
+}
+
+/// Parse one frame payload by tag, advancing `next_lsn` for LSN-consuming
+/// frames. `None` = malformed payload or unknown tag (a torn boundary).
+fn parse_frame(tag: u8, payload: &[u8], next_lsn: &mut u64) -> Option<Frame> {
+    match tag {
+        T_WAL => parse_wal(payload, next_lsn),
+        T_PAGE => {
+            let page_id = le_u64(payload, 0)?;
+            let lsn = Lsn(*next_lsn);
+            *next_lsn += 1;
+            Some(Frame::Page {
+                lsn,
+                page_id,
+                image: payload[8..].to_vec(),
+            })
+        }
+        T_FENCE => Some(Frame::Fence {
+            epoch: le_u64(payload, 0)?,
+        }),
+        T_RETENTION => Some(Frame::Retention {
+            floor: le_u64(payload, 0)?,
+        }),
+        T_BRANCH => parse_branch(payload),
+        T_BRANCH_DEL => Some(Frame::BranchDel {
+            id: le_u64(payload, 0)?,
+        }),
+        T_CHECKPOINT => {
+            let f = parse_checkpoint(payload, *next_lsn)?;
+            if let Frame::Checkpoint { horizon, .. } = &f {
+                *next_lsn = horizon + 1;
+            }
+            Some(f)
+        }
+        T_SKIP => parse_skip(payload, next_lsn),
+        T_MARK => Some(Frame::Mark(RetentionMark {
+            lsn: Lsn(le_u64(payload, 0)?),
+            unix_ms: le_u64(payload, 8)?,
+        })),
+        _ => None, // unknown tag: treat as torn boundary
+    }
+}
+
+/// A WAL batch `count | (len | bytes)*`; each record consumes one LSN.
+fn parse_wal(payload: &[u8], next_lsn: &mut u64) -> Option<Frame> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let mut p = 4;
+    let mut records = Vec::with_capacity(count);
+    for _ in 0..count {
+        if p + 4 > payload.len() {
+            return None;
+        }
+        let rlen = u32::from_le_bytes(payload[p..p + 4].try_into().unwrap()) as usize;
+        p += 4;
+        if p + rlen > payload.len() {
+            return None;
+        }
+        let lsn = Lsn(*next_lsn);
+        *next_lsn += 1;
+        records.push((lsn, WalRecord::new(payload[p..p + rlen].to_vec())));
+        p += rlen;
+    }
+    let commit_lsn = records.last().map(|(l, _)| *l).unwrap_or(Lsn::ZERO);
+    Some(Frame::Wal {
+        records,
+        commit_lsn,
+    })
+}
+
+/// A branch pointer `id | base_lsn | parent`.
+fn parse_branch(payload: &[u8]) -> Option<Frame> {
+    Some(Frame::Branch {
+        id: le_u64(payload, 0)?,
+        base_lsn: le_u64(payload, 8)?,
+        parent: le_u64(payload, 16)?,
+    })
+}
+
+/// A run of `count` erased LSNs (#139).
+fn parse_skip(payload: &[u8], next_lsn: &mut u64) -> Option<Frame> {
+    let count = le_u64(payload, 0)?;
+    if count == 0 {
+        return None;
+    }
+    let f = Frame::Skip {
+        first: *next_lsn,
+        last: *next_lsn + count - 1,
+    };
+    *next_lsn += count;
+    Some(f)
 }
 
 /// Parse a checkpoint payload `horizon | next_branch_id | count | (len | bytes)*`.
