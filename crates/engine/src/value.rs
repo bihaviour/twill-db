@@ -278,6 +278,21 @@ impl ColumnType {
     }
 }
 
+/// Decode Postgres hex-format `bytea` text (`\x0aff`, case-insensitive digits)
+/// into bytes (#140, the logical dump's blob literal). `None` if `s` is not in
+/// that format, so the caller can keep the value as text.
+pub fn decode_bytea_hex(s: &str) -> Option<Vec<u8>> {
+    let hex = s.strip_prefix("\\x").or_else(|| s.strip_prefix("\\X"))?;
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let nib = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    hex.as_bytes()
+        .chunks(2)
+        .map(|p| Some(nib(p[0])? << 4 | nib(p[1])?))
+        .collect()
+}
+
 /// Render an `f32` vector as the `[a,b,c]` literal both `SELECT` and the wire
 /// path use. Each component is formatted compactly (no trailing zeros).
 pub fn format_vector(v: &[f32]) -> String {

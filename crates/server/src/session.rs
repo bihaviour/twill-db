@@ -9,9 +9,7 @@ use crate::datapath;
 use crate::introspect::{self, Canned, SERVER_VERSION};
 use crate::protocol::{read_message, read_startup, Frontend, Out, Startup};
 use crate::reflect;
-use crate::types::{
-    column_type_oid, decode_param_typed, encode_value, infer_column_oid, type_len, OID_TEXT,
-};
+use crate::types::{column_type_oid, encode_value, infer_column_oid, type_len, OID_TEXT};
 use engine::{Connection, EngineError, EngineStatus, Value};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -27,6 +25,11 @@ struct Prepared {
     /// Highest `$n` seen — the parameter count reported by `Describe`.
     nparams: usize,
     param_oids: Vec<i32>,
+    /// Per `$n`, the type OID the engine inferred from the statement for an
+    /// undeclared parameter (#132), or `0` where nothing determines it. Used to
+    /// decode a parameter the client left at OID 0 and reported in
+    /// ParameterDescription; a declared OID always wins.
+    inferred_oids: Vec<i32>,
     /// How to shape the engine result before sending it (e.g. wrap a PostgREST
     /// read into its `body`/`page_total` response).
     postprocess: Postprocess,
@@ -361,6 +364,7 @@ impl Session {
                     order: vec![],
                     nparams,
                     param_oids,
+                    inferred_oids: vec![],
                     postprocess,
                 },
             );
@@ -378,6 +382,7 @@ impl Session {
                     order: vec![],
                     nparams,
                     param_oids,
+                    inferred_oids: vec![],
                     postprocess: Postprocess::PgrstEmbed(embed),
                 },
             );
@@ -408,16 +413,23 @@ impl Session {
         }
         let prepared = if to_engine {
             let (rewritten, order) = rewrite_placeholders(&engine_sql);
-            if let Err(e) = self.conn.prepare(&rewritten) {
-                let (code, msg) = describe_error(&e);
-                return self.fail(out, code, &msg);
-            }
+            let engine_types = match self.conn.prepare(&rewritten) {
+                // PostgREST templates keep their own (declared) typing.
+                Ok(st) if matches!(postprocess, Postprocess::None) => st.param_types(),
+                Ok(_) => vec![],
+                Err(e) => {
+                    let (code, msg) = describe_error(&e);
+                    return self.fail(out, code, &msg);
+                }
+            };
             let nparams = order.iter().copied().max().unwrap_or(0);
+            let inferred_oids = crate::params::inferred_oids(&engine_types, &order, nparams);
             Prepared {
                 sql: rewritten,
                 order,
                 nparams,
                 param_oids,
+                inferred_oids,
                 postprocess,
             }
         } else {
@@ -432,6 +444,7 @@ impl Session {
                 order: vec![],
                 nparams,
                 param_oids,
+                inferred_oids: vec![],
                 postprocess: Postprocess::None,
             }
         };
@@ -451,27 +464,28 @@ impl Session {
         if self.skip_until_sync {
             return;
         }
-        if !self.stmts.contains_key(&stmt) {
+        let Some(prep) = self.stmts.get(&stmt) else {
             return self.fail(
                 out,
                 "26000",
                 &format!("unknown prepared statement '{stmt}'"),
             );
-        }
-        // A param the client typed as a date/time OID decodes as such (#137).
-        let oids = self
-            .stmts
-            .get(&stmt)
-            .map(|p| p.param_oids.clone())
-            .unwrap_or_default();
-        let values: Vec<Value> = params
+        };
+        // Decode each parameter as the type the client declared in Parse
+        // (#157); an undeclared one (OID 0) takes the type the engine inferred
+        // from the statement (#132), else keeps the untyped inference.
+        let decoded: Result<Vec<Value>, _> = params
             .iter()
             .enumerate()
             .map(|(i, raw)| {
-                let oid = oids.get(i).copied().unwrap_or(0);
-                decode_param_typed(raw, fmt_at(&param_formats, i), oid)
+                let oid = crate::params::effective_oid(&prep.param_oids, &prep.inferred_oids, i);
+                crate::params::decode_typed(raw, fmt_at(&param_formats, i), oid, i + 1)
             })
             .collect();
+        let values = match decoded {
+            Ok(v) => v,
+            Err((code, msg)) => return self.fail(out, code, &msg),
+        };
         self.portals.insert(
             portal,
             Portal {
@@ -1262,11 +1276,21 @@ fn fmt_at(formats: &[i16], i: usize) -> i16 {
 }
 
 fn param_oids_for(p: &Prepared) -> Vec<i32> {
-    if p.param_oids.len() == p.nparams {
+    let base = if p.param_oids.len() == p.nparams {
         p.param_oids.clone()
     } else {
         vec![crate::types::OID_TEXT; p.nparams]
-    }
+    };
+    // Report what an undeclared parameter resolved to (#132), as Postgres does.
+    base.into_iter()
+        .enumerate()
+        .map(
+            |(i, oid)| match crate::params::effective_oid(&p.param_oids, &p.inferred_oids, i) {
+                0 => oid,
+                resolved => resolved,
+            },
+        )
+        .collect()
 }
 
 /// Whether a statement returns rows (so a statement-`Describe` should emit a

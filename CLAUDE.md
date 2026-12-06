@@ -59,6 +59,18 @@ because the storage seam never moves. See the per-phase implementation maps unde
 SQL gap map in `pages/specs/16-sql-compatibility.html`, and the RLS design in
 `pages/specs/17-row-level-security.html` for the deliberate scope decisions.
 
+**Production readiness (epic #132)** followed, as independently-merged sub-issues
+over the same seam: read-only snapshot opens (`?mode=ro`, #142), exact `NUMERIC`
+(`decimal.rs`, #135), transactional DDL (`ddl.rs`, #136), window functions
+(`window.rs`, #138), enforced foreign keys (`fk.rs`, #133), secondary B-tree
+indexes (`btree.rs`, #134), native date/time types (`temporal.rs`, #137),
+physical erasure + history retention (`purge_history`, #139 —
+`STORAGE_TRAIT_VERSION` 4), logical dump/restore portable to stock PostgreSQL
+(`twilldb dump`/`restore`/`db checksum`, #140), and the Cloud Run lease-handoff
+profile (drain / renew / `fence_status` / `ENGINE_ERR_FENCED`, #141 —
+`STORAGE_TRAIT_VERSION` 5, `ENGINE_ABI_VERSION` 4). Status and the `gs://` go-live
+caveat (no native GCS client yet) are tracked in `pages/specs/13-roadmap.html#production-readiness`.
+
 ## Layout
 
 ```
@@ -126,6 +138,9 @@ cargo run -p twilldb-cli --features manage -- branch create file://./app.db x  #
 cargo run -p twilldb-cli --features manage -- schema dump file://./app.db      # reconstructed CREATE TABLE DDL from catalog()
 cargo run -p twilldb-cli --features manage -- db reset file://./app.db --force # drop -> re-migrate -> seed (safe-by-default)
 cargo run -p twilldb-cli --features manage -- serve file://./app.db            # run the engine behind pgwire (wraps engine-server)
+cargo run -p twilldb-cli --features manage -- dump gs://b/app --out gs://backups/app.sql --verify  # logical backup (#140): schema+data from a read-only snapshot, no lease
+cargo run -p twilldb-cli --features manage -- restore file://./new.db app.sql  # one-txn restore into a fresh db + checksum verify
+cargo run -p twilldb-cli --features manage -- db checksum file://./app.db     # per-table rows + type-aware digest (also stock Postgres over postgres://)
 cargo run -p twilldb-cli --features manage -- sql postgres://u@host:5432/app "SELECT 1"  # same commands over the wire (Milestone 3)
 cargo test -p twilldb-cli --features manage   # management tests (cargo build -p twilldb-cli stays lean — the gate)
 

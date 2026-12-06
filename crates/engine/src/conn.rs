@@ -330,7 +330,7 @@ impl Connection {
 
     /// Every table schema this connection can see: its own uncommitted DDL
     /// overlay inside a DDL transaction (#136), else the shared catalog.
-    fn schemas(&self) -> Vec<crate::catalog::TableSchema> {
+    pub(crate) fn schemas(&self) -> Vec<crate::catalog::TableSchema> {
         match self.txn.as_ref().and_then(|t| t.ddl.as_ref()) {
             Some(ov) => ov.store.table_schemas(),
             None => self.db.catalog(),
@@ -446,7 +446,7 @@ impl Connection {
 
     /// Run `f` over the store this connection reads: its own DDL overlay inside
     /// a DDL transaction (#136), else the shared store.
-    fn with_store<R>(&self, f: impl FnOnce(&crate::store::Store) -> R) -> R {
+    pub(crate) fn with_store<R>(&self, f: impl FnOnce(&crate::store::Store) -> R) -> R {
         match self.txn.as_ref().and_then(|t| t.ddl.as_ref()) {
             Some(ov) => f(&ov.store),
             None => f(&self.db.store.read().unwrap()),
@@ -1163,6 +1163,18 @@ impl Statement {
     /// pgwire server to answer `Describe` (ParameterDescription).
     pub fn param_count(&self) -> usize {
         self.nparams
+    }
+
+    /// The type each parameter (`$1` first) resolves to from its context in
+    /// the statement — an `INSERT`/`UPDATE` target column, the other side of a
+    /// comparison / `IN` / `BETWEEN`, a `::type` cast, `LIMIT`/`OFFSET` — the
+    /// way Postgres types an `unknown` parameter (#132). `None` where nothing
+    /// in the statement determines it. Read-only: binding and execution are
+    /// unchanged. Used by the pgwire server for undeclared (OID 0) parameters.
+    pub fn param_types(&self) -> Vec<Option<crate::value::ColumnType>> {
+        // Safety: the owning handle outlives the statement (caller contract).
+        let conn = unsafe { &*self.conn };
+        crate::params_infer::infer(&self.stmt, self.nparams, &conn.db.catalog())
     }
 
     /// Force execution (idempotent), so column metadata is available before the

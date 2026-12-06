@@ -147,6 +147,10 @@ pub struct Store {
     /// resolves as a derived table when referenced in a `FROM` (deferred 6B item).
     /// Like an index, it is a catalog fact rebuilt from the WAL on replay.
     views: HashMap<String, SelectStmt>,
+    /// Each view's original `CREATE VIEW` statement text, keyed like `views`
+    /// (#140): reflected by [`crate::Connection::views`] so a logical dump can
+    /// re-emit the definition. The same text the `CreateView` WAL op carries.
+    view_sql: HashMap<String, (String, String)>,
     /// Secondary B-tree indexes (#134), keyed by lowercased index name — user
     /// `CREATE INDEX` plus the PRIMARY KEY / UNIQUE constraint indexes derived
     /// from each schema. Derived from the rows like the HNSW indexes (see
@@ -214,7 +218,21 @@ impl Store {
     }
 
     pub fn drop_view(&mut self, name: &str) -> bool {
+        self.view_sql.remove(&Self::key(name));
         self.views.remove(&Self::key(name)).is_some()
+    }
+
+    /// Record view `name`'s original `CREATE VIEW` text (#140 reflection).
+    pub fn set_view_sql(&mut self, name: &str, sql: &str) {
+        self.view_sql
+            .insert(Self::key(name), (name.to_string(), sql.to_string()));
+    }
+
+    /// Every view as `(name, CREATE VIEW text)`, sorted by name (#140).
+    pub fn view_defs(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = self.view_sql.values().cloned().collect();
+        v.sort_by_key(|(n, _)| n.to_ascii_lowercase());
+        v
     }
 
     // ---- vector indexes (spec 12) ---------------------------------------

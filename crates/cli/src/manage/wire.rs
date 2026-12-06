@@ -40,7 +40,9 @@ impl WireConn {
     /// pgwire startup handshake.
     pub fn connect(url: &str) -> Result<WireConn, String> {
         let addr = host_port(url)?;
-        let client = PgClient::connect(&addr).map_err(|e| format!("connecting to {addr}: {e}"))?;
+        let (user, db) = user_db(url);
+        let client = PgClient::connect_as(&addr, &user, &db)
+            .map_err(|e| format!("connecting to {addr}: {e}"))?;
         Ok(WireConn {
             client,
             last_changes: 0,
@@ -305,9 +307,46 @@ fn host_port(url: &str) -> Result<String, String> {
     }
 }
 
+/// The startup `user` / `database` of a `postgres://[user[:pw]@]host[:port][/db]`
+/// URL. `engine-server` ignores both; a stock PostgreSQL (trust auth) honours
+/// them, which is what lets `db checksum` verify a restore there (#140).
+/// Defaults keep the historical `bench` / `bench` startup.
+fn user_db(url: &str) -> (String, String) {
+    let rest = url
+        .strip_prefix("postgres://")
+        .or_else(|| url.strip_prefix("postgresql://"))
+        .unwrap_or(url);
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, p.split(['?', '#']).next().unwrap_or("")),
+        None => (rest.split(['?', '#']).next().unwrap_or(rest), ""),
+    };
+    let user = authority
+        .rsplit_once('@')
+        .map(|(u, _)| u.split(':').next().unwrap_or(u))
+        .filter(|u| !u.is_empty())
+        .unwrap_or("bench");
+    let db = if path.is_empty() { user } else { path };
+    (user.to_string(), db.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_db_parses_the_url() {
+        let ud = |u: &str| user_db(u);
+        assert_eq!(
+            ud("postgres://localhost:5433/app"),
+            ("bench".into(), "app".into())
+        );
+        assert_eq!(
+            ud("postgres://ops:pw@db:5432/restored"),
+            ("ops".into(), "restored".into())
+        );
+        assert_eq!(ud("postgres://ops@db"), ("ops".into(), "ops".into()));
+        assert_eq!(ud("postgres://db"), ("bench".into(), "bench".into()));
+    }
 
     #[test]
     fn host_port_parses_the_authority() {

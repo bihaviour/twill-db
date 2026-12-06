@@ -498,6 +498,10 @@ pub enum CastTarget {
     Bool,
     /// `::numeric` / `::numeric(p,s)` / `::decimal(p,s)` — exact decimal (#135).
     Numeric(Option<(u16, u16)>),
+    /// `::bytea` (#140): Postgres hex-format text (`'\\x0aff'`) decodes to a
+    /// blob, so a logical dump's blob literals restore; other text keeps the
+    /// pre-#140 text pass-through.
+    Bytea,
     /// `::date` / `::timestamp[tz]` / `::time` / `::interval` (#137).
     Temporal(TemporalKind),
     Passthrough,
@@ -512,7 +516,8 @@ impl CastTarget {
             "real" | "float" | "float4" | "float8" | "double" => CastTarget::Real,
             "numeric" | "decimal" | "dec" => CastTarget::Numeric(None),
             "text" | "varchar" | "character" | "char" | "name" | "json" | "jsonb" | "uuid"
-            | "citext" | "bytea" | "bpchar" => CastTarget::Text,
+            | "citext" | "bpchar" => CastTarget::Text,
+            "bytea" => CastTarget::Bytea,
             "bool" | "boolean" => CastTarget::Bool,
             "date" => CastTarget::Temporal(TemporalKind::Date),
             "time" | "timetz" => CastTarget::Temporal(TemporalKind::Time),

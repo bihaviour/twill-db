@@ -987,6 +987,91 @@ fn index_survives_purge_and_reopen() {
     let _ = fs::remove_file(&p);
 }
 
+/// #137: date/time keys order and probe like `Value::sql_cmp` — the headline
+/// `ORDER BY ts DESC LIMIT n` on an indexed timestamptz, text constants read as
+/// the column's type, instants equal across offsets, and a date index.
+#[test]
+fn temporal_indexes_order_and_probe_like_a_scan() {
+    let p = db_path("temporal");
+    let mut db = open(&p);
+    db.exec("CREATE TABLE ev (id INTEGER PRIMARY KEY, at TIMESTAMPTZ, day DATE, dur INTERVAL)")
+        .unwrap();
+    db.exec("CREATE INDEX ev_at ON ev (at)").unwrap();
+    db.exec("CREATE INDEX ev_day ON ev (day DESC)").unwrap();
+    db.exec("CREATE INDEX ev_dur ON ev (dur)").unwrap();
+    for i in 0..40 {
+        db.exec(&format!(
+            "INSERT INTO ev VALUES ({i}, TIMESTAMPTZ '2024-01-01 00:00Z' + INTERVAL '{h} hours', \
+             DATE '2024-01-01' + {d}, INTERVAL '{m} minutes')",
+            h = (i * 7) % 40,
+            d = i % 9,
+            m = (i * 13) % 50
+        ))
+        .unwrap();
+    }
+    let headline = "SELECT id, at FROM ev ORDER BY at DESC LIMIT 5";
+    assert!(
+        plan(&mut db, headline).contains("Index Scan"),
+        "{}",
+        plan(&mut db, headline)
+    );
+    assert_eq!(
+        q(&mut db, headline),
+        q(
+            &mut db,
+            "SELECT id, at FROM ev ORDER BY at + INTERVAL '0' DESC LIMIT 5"
+        )
+    );
+    for (ix, reference) in [
+        (
+            "SELECT id FROM ev WHERE at > '2024-01-02 06:00+07' ORDER BY id",
+            "SELECT id FROM ev WHERE NOT NOT (at > '2024-01-02 06:00+07') ORDER BY id",
+        ),
+        (
+            "SELECT id FROM ev WHERE at = '2024-01-01 14:00+07' ORDER BY id",
+            "SELECT id FROM ev WHERE NOT NOT (at = '2024-01-01 07:00Z') ORDER BY id",
+        ),
+        (
+            "SELECT id FROM ev WHERE day BETWEEN '2024-01-03' AND DATE '2024-01-05' ORDER BY id",
+            "SELECT id FROM ev WHERE NOT NOT (day BETWEEN '2024-01-03' AND '2024-01-05') ORDER BY id",
+        ),
+        (
+            "SELECT id FROM ev WHERE dur = INTERVAL '0.5 hours' ORDER BY id",
+            "SELECT id FROM ev WHERE NOT NOT (dur = '30 minutes') ORDER BY id",
+        ),
+    ] {
+        assert!(plan(&mut db, ix).contains("Index Scan"), "{ix}: {}", plan(&mut db, ix));
+        let got = q(&mut db, ix);
+        assert!(!got.is_empty(), "{ix}");
+        assert_eq!(got, q(&mut db, reference), "{ix}");
+    }
+    // A cross-kind probe (timestamp vs a date column) is left to the scan.
+    let x = "SELECT id FROM ev WHERE day = TIMESTAMP '2024-01-03 00:00' ORDER BY id";
+    assert!(
+        plan(&mut db, x).contains("Seq Scan"),
+        "{}",
+        plan(&mut db, x)
+    );
+    assert_eq!(
+        q(&mut db, x),
+        q(
+            &mut db,
+            "SELECT id FROM ev WHERE day = DATE '2024-01-03' ORDER BY id"
+        )
+    );
+    // Replay rebuilds the index from the temporal rows.
+    drop(db);
+    let mut db = open(&p);
+    assert_eq!(
+        q(&mut db, headline),
+        q(
+            &mut db,
+            "SELECT id, at FROM ev ORDER BY at + INTERVAL '0' DESC LIMIT 5"
+        )
+    );
+    let _ = fs::remove_file(&p);
+}
+
 /// Upserts honour every unique key — column `UNIQUE`, composite `UNIQUE` and a
 /// `CREATE UNIQUE INDEX` — with Postgres / SQLite semantics: a targeted `ON
 /// CONFLICT` arbitrates only its target (another unique clash is 23505), an
@@ -1232,90 +1317,5 @@ fn index_edge_cases_from_review() {
     assert_eq!(def, "CREATE INDEX ev_order ON ev USING btree (\"order\")");
     db.exec("DROP INDEX ev_order").unwrap();
     db.exec(&def).unwrap();
-    let _ = fs::remove_file(&p);
-}
-
-/// #137: date/time keys order and probe like `Value::sql_cmp` — the headline
-/// `ORDER BY ts DESC LIMIT n` on an indexed timestamptz, text constants read as
-/// the column's type, instants equal across offsets, and a date index.
-#[test]
-fn temporal_indexes_order_and_probe_like_a_scan() {
-    let p = db_path("temporal");
-    let mut db = open(&p);
-    db.exec("CREATE TABLE ev (id INTEGER PRIMARY KEY, at TIMESTAMPTZ, day DATE, dur INTERVAL)")
-        .unwrap();
-    db.exec("CREATE INDEX ev_at ON ev (at)").unwrap();
-    db.exec("CREATE INDEX ev_day ON ev (day DESC)").unwrap();
-    db.exec("CREATE INDEX ev_dur ON ev (dur)").unwrap();
-    for i in 0..40 {
-        db.exec(&format!(
-            "INSERT INTO ev VALUES ({i}, TIMESTAMPTZ '2024-01-01 00:00Z' + INTERVAL '{h} hours', \
-             DATE '2024-01-01' + {d}, INTERVAL '{m} minutes')",
-            h = (i * 7) % 40,
-            d = i % 9,
-            m = (i * 13) % 50
-        ))
-        .unwrap();
-    }
-    let headline = "SELECT id, at FROM ev ORDER BY at DESC LIMIT 5";
-    assert!(
-        plan(&mut db, headline).contains("Index Scan"),
-        "{}",
-        plan(&mut db, headline)
-    );
-    assert_eq!(
-        q(&mut db, headline),
-        q(
-            &mut db,
-            "SELECT id, at FROM ev ORDER BY at + INTERVAL '0' DESC LIMIT 5"
-        )
-    );
-    for (ix, reference) in [
-        (
-            "SELECT id FROM ev WHERE at > '2024-01-02 06:00+07' ORDER BY id",
-            "SELECT id FROM ev WHERE NOT NOT (at > '2024-01-02 06:00+07') ORDER BY id",
-        ),
-        (
-            "SELECT id FROM ev WHERE at = '2024-01-01 14:00+07' ORDER BY id",
-            "SELECT id FROM ev WHERE NOT NOT (at = '2024-01-01 07:00Z') ORDER BY id",
-        ),
-        (
-            "SELECT id FROM ev WHERE day BETWEEN '2024-01-03' AND DATE '2024-01-05' ORDER BY id",
-            "SELECT id FROM ev WHERE NOT NOT (day BETWEEN '2024-01-03' AND '2024-01-05') ORDER BY id",
-        ),
-        (
-            "SELECT id FROM ev WHERE dur = INTERVAL '0.5 hours' ORDER BY id",
-            "SELECT id FROM ev WHERE NOT NOT (dur = '30 minutes') ORDER BY id",
-        ),
-    ] {
-        assert!(plan(&mut db, ix).contains("Index Scan"), "{ix}: {}", plan(&mut db, ix));
-        let got = q(&mut db, ix);
-        assert!(!got.is_empty(), "{ix}");
-        assert_eq!(got, q(&mut db, reference), "{ix}");
-    }
-    // A cross-kind probe (timestamp vs a date column) is left to the scan.
-    let x = "SELECT id FROM ev WHERE day = TIMESTAMP '2024-01-03 00:00' ORDER BY id";
-    assert!(
-        plan(&mut db, x).contains("Seq Scan"),
-        "{}",
-        plan(&mut db, x)
-    );
-    assert_eq!(
-        q(&mut db, x),
-        q(
-            &mut db,
-            "SELECT id FROM ev WHERE day = DATE '2024-01-03' ORDER BY id"
-        )
-    );
-    // Replay rebuilds the index from the temporal rows.
-    drop(db);
-    let mut db = open(&p);
-    assert_eq!(
-        q(&mut db, headline),
-        q(
-            &mut db,
-            "SELECT id, at FROM ev ORDER BY at + INTERVAL '0' DESC LIMIT 5"
-        )
-    );
     let _ = fs::remove_file(&p);
 }
