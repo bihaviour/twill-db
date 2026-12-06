@@ -1090,8 +1090,8 @@ impl Parser {
                 while matches!(self.peek(), Tok::Word(_)) {
                     self.bump();
                 }
-                let iv = crate::temporal::parse_interval(&text)?;
-                let off = iv.micros / crate::temporal::USECS_PER_SEC;
+                let ivl = crate::temporal::parse_interval(&text)?;
+                let off = ivl.micros / crate::temporal::USECS_PER_SEC;
                 return Ok(Some(crate::tz::posix_for_iso_offset(off)));
             }
             Tok::Str(s) | Tok::Word(s) => s,
