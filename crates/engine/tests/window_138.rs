@@ -428,3 +428,137 @@ fn running_balance_over_numeric_is_exact() {
     assert_eq!(col(&rs, 3), vec!["0.10", "0.30", "0.15", "19.94", "20.00"]);
     let _ = fs::remove_file(&p);
 }
+
+/// RANGE frames with value offsets: integer, real and descending keys, NULL
+/// keys framing only their peers, and a date key with an interval offset.
+#[test]
+fn range_offset_frames() {
+    let (mut db, p) = open("range");
+    db.exec("CREATE TABLE v (i INTEGER)").unwrap();
+    db.exec("INSERT INTO v VALUES (6),(1),(2),(3),(5),(6),(10)")
+        .unwrap();
+    let rs = db
+        .query(
+            "SELECT i, sum(i) OVER (ORDER BY i RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING), \
+                    sum(i) OVER (ORDER BY i DESC RANGE BETWEEN 1 PRECEDING AND CURRENT ROW), \
+                    sum(i) OVER (ORDER BY i RANGE 1.5 PRECEDING), \
+                    count(*) OVER (ORDER BY i RANGE BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING) \
+             FROM v ORDER BY i",
+        )
+        .unwrap();
+    assert_eq!(col(&rs, 0), vec!["1", "2", "3", "5", "6", "6", "10"]);
+    assert_eq!(col(&rs, 1), vec!["3", "6", "5", "17", "17", "17", "10"]);
+    assert_eq!(col(&rs, 2), vec!["3", "5", "3", "17", "12", "12", "10"]);
+    assert_eq!(col(&rs, 3), vec!["1", "3", "5", "5", "17", "17", "10"]);
+    assert_eq!(col(&rs, 4), vec!["5", "4", "4", "1", "1", "1", "0"]);
+
+    // A NULL key frames only its NULL peers; non-NULL rows never reach NULLs.
+    db.exec("CREATE TABLE w (k INTEGER, amt INTEGER)").unwrap();
+    db.exec("INSERT INTO w VALUES (NULL, 100), (1, 1), (2, 2)")
+        .unwrap();
+    let rs = db
+        .query(
+            "SELECT amt, sum(amt) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) \
+             FROM w ORDER BY amt",
+        )
+        .unwrap();
+    assert_eq!(col(&rs, 1), vec!["1", "3", "100"]);
+
+    // Date key, interval offset: a 3-day trailing window.
+    db.exec("CREATE TABLE e (day DATE, n INTEGER)").unwrap();
+    db.exec(
+        "INSERT INTO e VALUES ('2026-01-01',1),('2026-01-02',2),('2026-01-05',3),('2026-01-08',4)",
+    )
+    .unwrap();
+    let rs = db
+        .query(
+            "SELECT n, sum(n) OVER (ORDER BY day RANGE BETWEEN '3 days'::interval PRECEDING \
+             AND CURRENT ROW) FROM e ORDER BY day",
+        )
+        .unwrap();
+    assert_eq!(col(&rs, 1), vec!["1", "3", "5", "7"]);
+    let _ = fs::remove_file(&p);
+}
+
+#[test]
+fn frame_shape_and_offset_errors() {
+    let (mut db, p) = ledger();
+    for (sql, want) in [
+        (
+            "SELECT sum(amount) OVER (ORDER BY ts, id RANGE 1 PRECEDING) FROM tx",
+            "requires exactly one ORDER BY column",
+        ),
+        (
+            "SELECT sum(amount) OVER (RANGE 1 PRECEDING) FROM tx",
+            "requires exactly one ORDER BY column",
+        ),
+        (
+            "SELECT sum(amount) OVER (ORDER BY account RANGE 1 PRECEDING) FROM tx",
+            "non-numeric",
+        ),
+        (
+            "SELECT sum(amount) OVER (ORDER BY ts RANGE -1 PRECEDING) FROM tx",
+            "invalid preceding or following size",
+        ),
+        (
+            "SELECT sum(amount) OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM tx",
+            "cannot have preceding rows",
+        ),
+        (
+            "SELECT sum(amount) OVER (ORDER BY ts ROWS BETWEEN 1 FOLLOWING AND CURRENT ROW) FROM tx",
+            "cannot have preceding rows",
+        ),
+        (
+            "SELECT sum(amount) OVER (ORDER BY ts ROWS -1 PRECEDING) FROM tx",
+            "must not be negative",
+        ),
+        (
+            "SELECT nth_value(amount, 0) OVER (ORDER BY ts) FROM tx",
+            "nth_value must be greater than zero",
+        ),
+    ] {
+        let e = db.query(sql).unwrap_err();
+        assert!(e.message.contains(want), "{sql}: {e}");
+    }
+    let _ = fs::remove_file(&p);
+}
+
+#[test]
+fn nth_value_and_parameter_offsets() {
+    let (mut db, p) = open("nth");
+    db.exec("CREATE TABLE v (i INTEGER)").unwrap();
+    db.exec("INSERT INTO v VALUES (1),(2),(3),(4),(5)").unwrap();
+    let rs = db
+        .query(
+            "SELECT i, nth_value(i, 2) OVER (ORDER BY i), \
+                    nth_value(i, 3) OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING \
+                                          AND UNBOUNDED FOLLOWING), \
+                    nth_value(i, 9) OVER () \
+             FROM v ORDER BY i",
+        )
+        .unwrap();
+    assert_eq!(rs.columns[1], "nth_value");
+    assert_eq!(col(&rs, 1), vec!["NULL", "2", "2", "2", "2"]);
+    assert_eq!(col(&rs, 2), vec!["3"; 5]);
+    assert_eq!(col(&rs, 3), vec!["NULL"; 5]);
+
+    // Frame offsets may be bound parameters (ROWS and RANGE alike).
+    let mut st = db
+        .prepare(
+            "SELECT sum(i) OVER (ORDER BY i ROWS BETWEEN $1 PRECEDING AND CURRENT ROW), \
+                    sum(i) OVER (ORDER BY i RANGE BETWEEN CURRENT ROW AND $2 FOLLOWING) \
+             FROM v ORDER BY i",
+        )
+        .unwrap();
+    st.bind(1, engine::Value::Int(1)).unwrap();
+    st.bind(2, engine::Value::Int(1)).unwrap();
+    let mut got = Vec::new();
+    while st.step().unwrap() {
+        let a = st.column_value(0).unwrap().render().unwrap();
+        let b = st.column_value(1).unwrap().render().unwrap();
+        got.push(format!("{a}/{b}"));
+    }
+    assert_eq!(got, vec!["1/3", "3/5", "5/7", "7/9", "9/5"]);
+    drop(st);
+    let _ = fs::remove_file(&p);
+}

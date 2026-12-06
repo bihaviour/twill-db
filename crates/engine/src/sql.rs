@@ -3070,14 +3070,9 @@ impl Parser {
             self.expect_kw("row")?;
             return Ok(Bound::CurrentRow);
         }
-        let n = match self.bump() {
-            Tok::Int(n) if n >= 0 => n as u64,
-            other => {
-                return Err(EngineError::sql(format!(
-                    "frame offset must be a non-negative integer literal, got {other:?}"
-                )))
-            }
-        };
+        // `<offset> PRECEDING|FOLLOWING`: an expression (literal, parameter,
+        // `'1 day'::interval`, …), checked per row at evaluation.
+        let n = Box::new(self.expr()?);
         if self.eat_kw("preceding") {
             Ok(Bound::Preceding(n))
         } else {
