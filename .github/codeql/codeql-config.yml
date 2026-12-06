@@ -1,0 +1,18 @@
+# CodeQL configuration for twill-db (referenced from .github/workflows/codeql.yml).
+#
+# Test code is excluded from analysis: its assertion messages print engine
+# errors and generated values (e.g. `gen_random_uuid()` output), which the
+# "cleartext logging of sensitive information" query reports as secrets
+# written to a log. That is test-failure output, not a log, and no secret is
+# involved. Library, server, CLI and client source stay fully analyzed.
+name: twill-db CodeQL config
+
+queries:
+  - uses: security-extended
+
+paths-ignore:
+  - "crates/*/tests/**"
+  - "crates/controller/src/tests.rs"
+  - "clients/bun/test/**"
+  - "clients/node/test/**"
+  - "clients/php/test/**"

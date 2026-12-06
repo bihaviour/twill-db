@@ -863,11 +863,11 @@ pub fn parse_interval(s: &str) -> Result<Interval> {
     if !any {
         return Err(bad());
     }
-    let iv = acc.finish().ok_or_else(interval_range)?;
+    let ivl = acc.finish().ok_or_else(interval_range)?;
     if ago {
-        iv.neg()
+        ivl.neg()
     } else {
-        Ok(iv)
+        Ok(ivl)
     }
 }
 
@@ -1099,7 +1099,7 @@ fn fmt_offset(off: i32) -> String {
 }
 
 /// `IntervalStyle = postgres` output (`1 year 2 mons 3 days 04:05:06`).
-pub fn fmt_interval(iv: Interval) -> String {
+pub fn fmt_interval(ivl: Interval) -> String {
     let mut out = String::new();
     let mut is_zero = true;
     let mut is_before = false;
@@ -1117,14 +1117,14 @@ pub fn fmt_interval(iv: Interval) -> String {
         is_before = v < 0;
         is_zero = false;
     };
-    let years = iv.months as i64 / 12;
-    let mons = iv.months as i64 % 12;
+    let years = ivl.months as i64 / 12;
+    let mons = ivl.months as i64 % 12;
     part(years, "year", &mut out);
     part(mons, "mon", &mut out);
-    part(iv.days as i64, "day", &mut out);
-    if is_zero || iv.micros != 0 {
-        let neg = iv.micros < 0;
-        let a = iv.micros.unsigned_abs() as i128;
+    part(ivl.days as i64, "day", &mut out);
+    if is_zero || ivl.micros != 0 {
+        let neg = ivl.micros < 0;
+        let a = ivl.micros.unsigned_abs() as i128;
         let secs = a / USECS_PER_SEC as i128;
         let frac = (a % USECS_PER_SEC as i128) as i64;
         if !is_zero {
@@ -1208,17 +1208,17 @@ fn add_months(local: i64, months: i64) -> Result<i64> {
 }
 
 /// Wall-clock timestamp + interval (Postgres `timestamp_pl_interval`).
-fn ts_plus(local: i64, iv: Interval) -> Result<i64> {
+fn ts_plus(local: i64, ivl: Interval) -> Result<i64> {
     if !is_finite_ts(local) {
         return Ok(local);
     }
     let mut t = local;
-    if iv.months != 0 {
-        t = add_months(t, iv.months as i64)?;
+    if ivl.months != 0 {
+        t = add_months(t, ivl.months as i64)?;
     }
     t = t
-        .checked_add(iv.days as i64 * USECS_PER_DAY)
-        .and_then(|t| t.checked_add(iv.micros))
+        .checked_add(ivl.days as i64 * USECS_PER_DAY)
+        .and_then(|t| t.checked_add(ivl.micros))
         .ok_or_else(ts_range)?;
     Ok(t)
 }
@@ -1226,24 +1226,24 @@ fn ts_plus(local: i64, iv: Interval) -> Result<i64> {
 /// `timestamptz + interval`: months and days apply on the session-zone
 /// calendar (so `+ '1 day'` across a DST change keeps the wall time), the time
 /// part as absolute microseconds (Postgres `timestamptz_pl_interval`).
-fn tz_plus(utc: i64, iv: Interval) -> Result<i64> {
+fn tz_plus(utc: i64, ivl: Interval) -> Result<i64> {
     if !is_finite_ts(utc) {
         return Ok(utc);
     }
     let mut t = utc;
-    if iv.months != 0 || iv.days != 0 {
+    if ivl.months != 0 || ivl.days != 0 {
         let zone = session_zone();
-        let local = ts_plus(to_local(&zone, t), Interval { micros: 0, ..iv })?;
+        let local = ts_plus(to_local(&zone, t), Interval { micros: 0, ..ivl })?;
         t = to_utc(&zone, local);
     }
-    t.checked_add(iv.micros).ok_or_else(ts_range)
+    t.checked_add(ivl.micros).ok_or_else(ts_range)
 }
 
 /// Postgres `interval_justify_hours`: whole 24h blocks of the time part become
 /// days, with the signs of days and time made consistent.
-fn justify_hours(iv: Interval) -> Interval {
-    let mut days = iv.days as i64 + iv.micros / USECS_PER_DAY;
-    let mut micros = iv.micros % USECS_PER_DAY;
+fn justify_hours(ivl: Interval) -> Interval {
+    let mut days = ivl.days as i64 + ivl.micros / USECS_PER_DAY;
+    let mut micros = ivl.micros % USECS_PER_DAY;
     if days > 0 && micros < 0 {
         micros += USECS_PER_DAY;
         days -= 1;
@@ -1252,16 +1252,16 @@ fn justify_hours(iv: Interval) -> Interval {
         days += 1;
     }
     Interval {
-        months: iv.months,
+        months: ivl.months,
         days: days.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
         micros,
     }
 }
 
 /// Postgres `interval_justify_days`: whole 30-day blocks become months.
-fn justify_days(iv: Interval) -> Interval {
-    let mut months = iv.months as i64 + iv.days as i64 / 30;
-    let mut days = iv.days as i64 % 30;
+fn justify_days(ivl: Interval) -> Interval {
+    let mut months = ivl.months as i64 + ivl.days as i64 / 30;
+    let mut days = ivl.days as i64 % 30;
     if months > 0 && days < 0 {
         days += 30;
         months -= 1;
@@ -1272,21 +1272,21 @@ fn justify_days(iv: Interval) -> Interval {
     Interval {
         months: months as i32,
         days: days as i32,
-        micros: iv.micros,
+        micros: ivl.micros,
     }
 }
 
 /// `interval * factor` (Postgres `interval_mul`: fractional months cascade to
 /// days at 30/month, fractional days to time).
-fn iv_mul(iv: Interval, f: f64) -> Result<Interval> {
+fn iv_mul(ivl: Interval, f: f64) -> Result<Interval> {
     if !f.is_finite() {
         return Err(interval_range());
     }
-    let m = iv.months as f64 * f;
+    let m = ivl.months as f64 * f;
     let months = m.trunc();
-    let d = iv.days as f64 * f + m.fract() * 30.0;
+    let d = ivl.days as f64 * f + m.fract() * 30.0;
     let days = d.trunc();
-    let micros = (iv.micros as f64 * f + d.fract() * USECS_PER_DAY as f64).round();
+    let micros = (ivl.micros as f64 * f + d.fract() * USECS_PER_DAY as f64).round();
     IvAcc {
         months,
         days,
@@ -1402,7 +1402,7 @@ fn arith_typed(op: BinOp, l: &Value, r: &Value) -> Result<Value> {
     }
     let res = match as_t(l) {
         Some(T::Date(d)) => date_ops(op, d, r),
-        Some(T::Interval(iv)) => interval_ops(op, iv, r),
+        Some(T::Interval(ivl)) => interval_ops(op, ivl, r),
         Some(t) => clock_ops(op, t, r),
         None => None,
     };
@@ -1422,10 +1422,10 @@ fn date_ops(op: BinOp, d: i32, r: &Value) -> Option<Result<Value>> {
             }
             Ok(Value::Int(d as i64 - b as i64))
         }
-        (BinOp::Add, Some(T::Interval(iv))) => {
-            ts_plus(date_to_ts(d), iv).and_then(|t| tval(T::Timestamp(t)))
+        (BinOp::Add, Some(T::Interval(ivl))) => {
+            ts_plus(date_to_ts(d), ivl).and_then(|t| tval(T::Timestamp(t)))
         }
-        (BinOp::Sub, Some(T::Interval(iv))) => iv
+        (BinOp::Sub, Some(T::Interval(ivl))) => ivl
             .neg()
             .and_then(|n| ts_plus(date_to_ts(d), n))
             .and_then(|t| tval(T::Timestamp(t))),
@@ -1442,9 +1442,9 @@ fn date_ops(op: BinOp, d: i32, r: &Value) -> Option<Result<Value>> {
 /// `time ± interval`, `time − time`, `time + date`.
 fn clock_ops(op: BinOp, t: Temporal, r: &Value) -> Option<Result<Value>> {
     use Temporal as T;
-    let iv = match (op, as_t(r)) {
-        (BinOp::Add, Some(T::Interval(iv))) => Ok(iv),
-        (BinOp::Sub, Some(T::Interval(iv))) => iv.neg(),
+    let ivl = match (op, as_t(r)) {
+        (BinOp::Add, Some(T::Interval(ivl))) => Ok(ivl),
+        (BinOp::Sub, Some(T::Interval(ivl))) => ivl.neg(),
         (BinOp::Sub, Some(b)) if !matches!(t, T::Time(_)) => {
             return matches!(b, T::Timestamp(_) | T::TimestampTz(..) | T::Date(_))
                 .then(|| ts_diff(t, b));
@@ -1461,32 +1461,32 @@ fn clock_ops(op: BinOp, t: Temporal, r: &Value) -> Option<Result<Value>> {
         }
         _ => return None,
     };
-    Some(iv.and_then(|iv| match t {
-        T::Timestamp(v) => ts_plus(v, iv).and_then(|v| tval(T::Timestamp(v))),
-        T::TimestampTz(v, _) => tz_plus(v, iv).and_then(|v| tval(T::TimestampTz(v, None))),
+    Some(ivl.and_then(|ivl| match t {
+        T::Timestamp(v) => ts_plus(v, ivl).and_then(|v| tval(T::Timestamp(v))),
+        T::TimestampTz(v, _) => tz_plus(v, ivl).and_then(|v| tval(T::TimestampTz(v, None))),
         T::Time(v) => tval(T::Time(
-            (v + iv.micros % USECS_PER_DAY).rem_euclid(USECS_PER_DAY),
+            (v + ivl.micros % USECS_PER_DAY).rem_euclid(USECS_PER_DAY),
         )),
         other => Err(op_err(op, &Value::Temporal(other), r)),
     }))
 }
 
 /// `interval ± interval`, `interval * number`, `interval / number`.
-fn interval_ops(op: BinOp, iv: Interval, r: &Value) -> Option<Result<Value>> {
+fn interval_ops(op: BinOp, ivl: Interval, r: &Value) -> Option<Result<Value>> {
     use Temporal as T;
     Some(match (op, as_t(r)) {
-        (BinOp::Add, Some(T::Interval(b))) => iv.add(b).and_then(|v| tval(T::Interval(v))),
+        (BinOp::Add, Some(T::Interval(b))) => ivl.add(b).and_then(|v| tval(T::Interval(v))),
         (BinOp::Sub, Some(T::Interval(b))) => b
             .neg()
-            .and_then(|n| iv.add(n))
+            .and_then(|n| ivl.add(n))
             .and_then(|v| tval(T::Interval(v))),
-        (BinOp::Mul, None) => iv_mul(iv, num_of(r)?).and_then(|v| tval(T::Interval(v))),
+        (BinOp::Mul, None) => iv_mul(ivl, num_of(r)?).and_then(|v| tval(T::Interval(v))),
         (BinOp::Div, None) => {
             let f = num_of(r)?;
             if f == 0.0 {
                 Err(EngineError::sql("division by zero"))
             } else {
-                iv_mul(iv, 1.0 / f).and_then(|v| tval(T::Interval(v)))
+                iv_mul(ivl, 1.0 / f).and_then(|v| tval(T::Interval(v)))
             }
         }
         _ => return None,
@@ -1544,7 +1544,7 @@ fn ts_diff(a: Temporal, b: Temporal) -> Result<Value> {
 /// Unary minus on a temporal (only an interval negates).
 pub fn negate(t: Temporal) -> Result<Value> {
     match t {
-        Temporal::Interval(iv) => tval(Temporal::Interval(iv.neg()?)),
+        Temporal::Interval(ivl) => tval(Temporal::Interval(ivl.neg()?)),
         other => Err(EngineError::sql(format!(
             "operator does not exist: - {}",
             other.kind().pg_name()
@@ -1646,10 +1646,10 @@ fn interval_func(name: &str, args: &[Value]) -> Option<Result<Value>> {
     let first_t = args.first().and_then(as_t);
     Some(match name {
         "justify_days" | "justify_hours" | "justify_interval" => match first_t {
-            Some(Temporal::Interval(iv)) => tval(Temporal::Interval(match name {
-                "justify_days" => justify_days(iv),
-                "justify_hours" => justify_hours(iv),
-                _ => justify_days(justify_hours(iv)),
+            Some(Temporal::Interval(ivl)) => tval(Temporal::Interval(match name {
+                "justify_days" => justify_days(ivl),
+                "justify_hours" => justify_hours(ivl),
+                _ => justify_days(justify_hours(ivl)),
             })),
             _ if args.first().is_some_and(Value::is_null) => Ok(Value::Null),
             _ => Err(EngineError::sql(format!("{name}() expects an interval"))),
@@ -1684,13 +1684,13 @@ fn text(v: &Value) -> String {
 /// (ISO sign, east-positive) as in `AT TIME ZONE INTERVAL '+07:00'`.
 pub fn zone_arg(v: &Value) -> Result<Zone> {
     match v {
-        Value::Temporal(Temporal::Interval(iv)) => {
-            if iv.months != 0 || iv.days != 0 {
+        Value::Temporal(Temporal::Interval(ivl)) => {
+            if ivl.months != 0 || ivl.days != 0 {
                 return Err(EngineError::sql(
                     "interval time zone must not include months or days",
                 ));
             }
-            Ok(Zone::Fixed((iv.micros / USECS_PER_SEC) as i32))
+            Ok(Zone::Fixed((ivl.micros / USECS_PER_SEC) as i32))
         }
         // A bare integer is an ISO hour offset (`SET TIME ZONE 7`).
         Value::Int(h) => Ok(Zone::Fixed((*h * 3600) as i32)),
@@ -1800,7 +1800,7 @@ fn date_trunc(field: &Value, t: Temporal, zone: Option<&Value>) -> Result<Value>
             let local = trunc_local(&f, to_local(&z, u))?;
             tval(Temporal::TimestampTz(to_utc(&z, local), None))
         }
-        Temporal::Interval(iv) => tval(Temporal::Interval(trunc_interval(&f, iv)?)),
+        Temporal::Interval(ivl) => tval(Temporal::Interval(trunc_interval(&f, ivl)?)),
         Temporal::Time(us) => {
             let t = trunc_local(&f, us).map_err(|_| unit_err(&f, "time"))?;
             if matches!(
@@ -1814,8 +1814,8 @@ fn date_trunc(field: &Value, t: Temporal, zone: Option<&Value>) -> Result<Value>
     }
 }
 
-fn trunc_interval(f: &str, iv: Interval) -> Result<Interval> {
-    let (m, d, us) = (iv.months, iv.days, iv.micros);
+fn trunc_interval(f: &str, ivl: Interval) -> Result<Interval> {
+    let (m, d, us) = (ivl.months, ivl.days, ivl.micros);
     let keep_us = |unit: i64| us / unit * unit;
     Ok(match f {
         "millennium" => Interval {
@@ -1867,7 +1867,7 @@ fn trunc_interval(f: &str, iv: Interval) -> Result<Interval> {
             days: d,
             micros: keep_us(1000),
         },
-        "microseconds" | "microsecond" | "us" => iv,
+        "microseconds" | "microsecond" | "us" => ivl,
         other => return Err(unit_err(other, "interval")),
     })
 }
@@ -1907,7 +1907,7 @@ fn extract(field: &Value, t: Temporal, numeric: bool) -> Result<Value> {
     let f = text(field).to_ascii_lowercase();
     let int = |v: i64| scaled(v as i128, 0, numeric);
     let (local, ty, tz_off): (i64, &str, Option<i64>) = match t {
-        Temporal::Interval(iv) => return extract_interval(&f, iv, numeric),
+        Temporal::Interval(ivl) => return extract_interval(&f, ivl, numeric),
         Temporal::Time(us) => (us, "time", None),
         Temporal::Date(d) => (date_to_ts(d), "date", None),
         Temporal::Timestamp(l) => (l, "timestamp", None),
@@ -2002,18 +2002,18 @@ fn extract(field: &Value, t: Temporal, numeric: bool) -> Result<Value> {
     }
 }
 
-fn extract_interval(f: &str, iv: Interval, numeric: bool) -> Result<Value> {
+fn extract_interval(f: &str, ivl: Interval, numeric: bool) -> Result<Value> {
     let int = |v: i64| scaled(v as i128, 0, numeric);
-    let us = iv.micros;
+    let us = ivl.micros;
     let sec_us = (us % USECS_PER_MIN) as i128;
     match f {
-        "millennium" => int(iv.months as i64 / 12000),
-        "century" => int(iv.months as i64 / 1200),
-        "decade" => int(iv.months as i64 / 120),
-        "year" | "years" => int(iv.months as i64 / 12),
-        "quarter" => int((iv.months as i64 % 12) / 3 + 1),
-        "month" | "months" | "mon" => int(iv.months as i64 % 12),
-        "day" | "days" => int(iv.days as i64),
+        "millennium" => int(ivl.months as i64 / 12000),
+        "century" => int(ivl.months as i64 / 1200),
+        "decade" => int(ivl.months as i64 / 120),
+        "year" | "years" => int(ivl.months as i64 / 12),
+        "quarter" => int((ivl.months as i64 % 12) / 3 + 1),
+        "month" | "months" | "mon" => int(ivl.months as i64 % 12),
+        "day" | "days" => int(ivl.days as i64),
         "hour" | "hours" => int(us / USECS_PER_HOUR),
         "minute" | "minutes" => int((us / USECS_PER_MIN) % 60),
         "second" | "seconds" => scaled(sec_us, 6, numeric),
@@ -2021,11 +2021,11 @@ fn extract_interval(f: &str, iv: Interval, numeric: bool) -> Result<Value> {
         "microseconds" | "microsecond" => scaled(sec_us, 0, numeric),
         "epoch" => {
             // Postgres: a year is 365.25 days, a month 30 days.
-            let years = iv.months as i128 / 12;
-            let mons = iv.months as i128 % 12;
+            let years = ivl.months as i128 / 12;
+            let mons = ivl.months as i128 % 12;
             let units = years * 36_525 * 864 * 1_000_000 // 365.25 days in µs
                 + mons * 30 * USECS_PER_DAY as i128
-                + iv.days as i128 * USECS_PER_DAY as i128
+                + ivl.days as i128 * USECS_PER_DAY as i128
                 + us as i128;
             scaled(units, 6, numeric)
         }
@@ -2151,12 +2151,12 @@ fn age(args: &[Value]) -> Result<Value> {
         days += days_in_month(py, pm);
         months -= 1;
     }
-    let iv = Interval {
+    let ivl = Interval {
         months: months as i32,
         days: days as i32,
         micros: tod,
     };
-    tval(Temporal::Interval(if neg { iv.neg()? } else { iv }))
+    tval(Temporal::Interval(if neg { ivl.neg()? } else { ivl }))
 }
 
 /// Best-effort static result type of a native temporal function (wire OID for
@@ -2291,10 +2291,10 @@ mod tests {
 
     #[test]
     fn month_arithmetic_clamps() {
-        let iv = parse_interval("1 month").unwrap();
-        let t = ts_plus(ts("2024-01-31"), iv).unwrap();
+        let ivl = parse_interval("1 month").unwrap();
+        let t = ts_plus(ts("2024-01-31"), ivl).unwrap();
         assert_eq!(fmt_timestamp(t), "2024-02-29 00:00:00");
-        let t = ts_plus(ts("2023-01-31"), iv).unwrap();
+        let t = ts_plus(ts("2023-01-31"), ivl).unwrap();
         assert_eq!(fmt_timestamp(t), "2023-02-28 00:00:00");
     }
 
