@@ -1404,9 +1404,29 @@ fn describe_error(e: &EngineError) -> (&'static str, String) {
         // nested inside another window (#138).
         EngineStatus::ErrSql
             if msg.starts_with("window functions are not allowed")
-                || msg.starts_with("window function calls cannot be nested") =>
+                || msg.starts_with("window function calls cannot be nested")
+                || msg.starts_with("frame start")
+                || msg.starts_with("frame end")
+                || msg.starts_with("frame starting from")
+                || msg.contains("requires exactly one ORDER BY column") =>
         {
             "42P20"
+        }
+        // Window frame / argument value errors (#138), as Postgres classifies them.
+        EngineStatus::ErrSql
+            if msg.starts_with("invalid preceding or following size")
+                || msg.starts_with("frame offset must not be negative") =>
+        {
+            "22013" // invalid_preceding_or_following_size
+        }
+        EngineStatus::ErrSql if msg.starts_with("frame offset must not be null") => {
+            "22004" // null_value_not_allowed
+        }
+        EngineStatus::ErrSql if msg.starts_with("argument of nth_value") => {
+            "22016" // invalid_argument_for_nth_value
+        }
+        EngineStatus::ErrSql if msg.starts_with("argument of ntile") => {
+            "22014" // invalid_argument_for_ntile
         }
         // grouping_error: an aggregate wrapping a window call.
         EngineStatus::ErrSql

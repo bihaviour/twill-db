@@ -578,7 +578,7 @@ fn cast_err(v: &Value, ty: &str) -> EngineError {
     EngineError::sql(format!("cannot cast {} to {ty}", v.type_name()))
 }
 
-fn eval_binary(op: BinOp, l: Value, r: Value) -> Result<Value> {
+pub(crate) fn eval_binary(op: BinOp, l: Value, r: Value) -> Result<Value> {
     use BinOp::*;
     match op {
         Eq | Ne | Lt | Le | Gt | Ge => {

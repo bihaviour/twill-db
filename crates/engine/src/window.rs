@@ -20,12 +20,15 @@
 //! Frames follow PostgreSQL: the default is `RANGE BETWEEN UNBOUNDED PRECEDING
 //! AND CURRENT ROW` (peers of the current row included; with no `ORDER BY` every
 //! row is a peer, so the frame is the whole partition). Explicit `ROWS BETWEEN …`
-//! frames take offsets; `RANGE` supports the unbounded / `CURRENT ROW` bounds.
+//! frames take row-count offsets; `RANGE BETWEEN v PRECEDING AND v FOLLOWING`
+//! takes value offsets over a single numeric or date/time ORDER BY key (bounds
+//! found by binary search over the sorted partition). Offsets are expressions,
+//! evaluated as helper columns, so bound parameters work.
 
 use crate::decimal::Decimal;
 use crate::error::{EngineError, Result};
 use crate::exec::{column_name, ResultSet};
-use crate::sql::{AggArg, AggFunc, Expr, FromClause, OrderKey, SelItem, SelectStmt};
+use crate::sql::{AggArg, AggFunc, BinOp, Expr, FromClause, OrderKey, SelItem, SelectStmt};
 use crate::value::{ColumnType, Value};
 use std::cmp::Ordering;
 
@@ -52,20 +55,41 @@ pub struct WindowSpec {
 }
 
 /// An explicit frame clause. `rows == false` means `RANGE`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Frame {
     pub rows: bool,
     pub start: Bound,
     pub end: Bound,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A frame bound. Offsets are expressions: a non-negative integer for `ROWS`;
+/// for `RANGE`, a value of the ORDER BY key's type (`5`, `2.5`, or an interval
+/// such as `'7 days'::interval` over a date/time key).
+#[derive(Debug, Clone)]
 pub enum Bound {
     UnboundedPreceding,
-    Preceding(u64),
+    Preceding(Box<Expr>),
     CurrentRow,
-    Following(u64),
+    Following(Box<Expr>),
     UnboundedFollowing,
+}
+
+/// A planned frame bound: offsets become helper-column indices.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RtBound {
+    UnboundedPreceding,
+    Preceding(usize),
+    CurrentRow,
+    Following(usize),
+    UnboundedFollowing,
+}
+
+/// A planned frame (see [`Frame`]).
+#[derive(Debug, Clone, Copy)]
+struct RtFrame {
+    rows: bool,
+    start: RtBound,
+    end: RtBound,
 }
 
 /// The functions usable with `OVER`.
@@ -81,6 +105,7 @@ pub enum WinFunc {
     Lead,
     FirstValue,
     LastValue,
+    NthValue,
     /// An aggregate used as a window (`count`/`sum`/`avg`/`min`/`max`).
     Agg(AggFunc),
 }
@@ -99,6 +124,7 @@ impl WinFunc {
             "lead" => WinFunc::Lead,
             "first_value" => WinFunc::FirstValue,
             "last_value" => WinFunc::LastValue,
+            "nth_value" => WinFunc::NthValue,
             _ => return None,
         })
     }
@@ -116,6 +142,7 @@ impl WinFunc {
             WinFunc::Lead => "lead",
             WinFunc::FirstValue => "first_value",
             WinFunc::LastValue => "last_value",
+            WinFunc::NthValue => "nth_value",
             WinFunc::Agg(AggFunc::Count) => "count",
             WinFunc::Agg(AggFunc::Sum) => "sum",
             WinFunc::Agg(AggFunc::Avg) => "avg",
@@ -130,6 +157,7 @@ impl WinFunc {
         match self {
             WinFunc::Ntile => (1, 1),
             WinFunc::Lag | WinFunc::Lead => (1, 3),
+            WinFunc::NthValue => (2, 2),
             WinFunc::FirstValue | WinFunc::LastValue | WinFunc::Agg(_) => (1, 1),
             _ => (0, 0),
         }
@@ -341,7 +369,7 @@ fn merge_spec(spec: &WindowSpec, defs: &[(String, WindowSpec)]) -> Result<Window
         } else {
             spec.order_by.clone()
         },
-        frame: spec.frame.or(base.frame),
+        frame: spec.frame.clone().or_else(|| base.frame.clone()),
     })
 }
 
@@ -390,7 +418,7 @@ struct Spec {
     args: Vec<usize>,
     partition: Vec<usize>,
     order: Vec<(usize, bool, bool)>,
-    frame: Frame,
+    frame: RtFrame,
 }
 
 /// An output slot of the original select list.
@@ -477,12 +505,17 @@ impl Rewriter {
         if w.spec.base.is_some() {
             return Err(EngineError::internal("unresolved named window"));
         }
-        let frame = w.spec.frame.unwrap_or(Frame {
+        let frame = w.spec.frame.clone().unwrap_or(Frame {
             rows: false,
             start: Bound::UnboundedPreceding,
             end: Bound::CurrentRow,
         });
-        validate_frame(&frame)?;
+        validate_frame(&frame, w.spec.order_by.len())?;
+        let frame = RtFrame {
+            rows: frame.rows,
+            start: self.bound(&frame.start)?,
+            end: self.bound(&frame.end)?,
+        };
         let args = w
             .args
             .iter()
@@ -509,25 +542,37 @@ impl Rewriter {
         });
         Ok(Expr::Column(window_name(self.specs.len() - 1)))
     }
+
+    /// Plan a frame bound; an offset expression becomes a helper column.
+    fn bound(&mut self, b: &Bound) -> Result<RtBound> {
+        Ok(match b {
+            Bound::UnboundedPreceding => RtBound::UnboundedPreceding,
+            Bound::Preceding(e) => RtBound::Preceding(self.input(e)?),
+            Bound::CurrentRow => RtBound::CurrentRow,
+            Bound::Following(e) => RtBound::Following(self.input(e)?),
+            Bound::UnboundedFollowing => RtBound::UnboundedFollowing,
+        })
+    }
 }
 
-fn validate_frame(f: &Frame) -> Result<()> {
-    if f.start == Bound::UnboundedFollowing {
-        return Err(EngineError::sql(
-            "frame start cannot be UNBOUNDED FOLLOWING",
-        ));
+/// Postgres' frame-shape rules (all `windowing_error`, 42P20).
+fn validate_frame(f: &Frame, order_keys: usize) -> Result<()> {
+    use Bound::*;
+    let err = |m: &str| Err(EngineError::sql(m.to_string()));
+    match (&f.start, &f.end) {
+        (UnboundedFollowing, _) => return err("frame start cannot be UNBOUNDED FOLLOWING"),
+        (_, UnboundedPreceding) => return err("frame end cannot be UNBOUNDED PRECEDING"),
+        (CurrentRow, Preceding(_)) => {
+            return err("frame starting from current row cannot have preceding rows")
+        }
+        (Following(_), Preceding(_) | CurrentRow) => {
+            return err("frame starting from following row cannot have preceding rows")
+        }
+        _ => {}
     }
-    if f.end == Bound::UnboundedPreceding {
-        return Err(EngineError::sql("frame end cannot be UNBOUNDED PRECEDING"));
-    }
-    if !f.rows
-        && [f.start, f.end]
-            .iter()
-            .any(|b| matches!(b, Bound::Preceding(_) | Bound::Following(_)))
-    {
-        return Err(EngineError::sql(
-            "RANGE with offset PRECEDING/FOLLOWING is not supported (use ROWS)",
-        ));
+    let offset = |b: &Bound| matches!(b, Preceding(_) | Following(_));
+    if !f.rows && (offset(&f.start) || offset(&f.end)) && order_keys != 1 {
+        return err("RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column");
     }
     Ok(())
 }
@@ -830,26 +875,113 @@ impl Part<'_> {
         }
     }
 
+    fn value(&self, pos: usize, h: usize) -> &Value {
+        &self.rows[self.part[pos]][self.hb + h]
+    }
+
     /// The frame `[s, e)` for partition position `i`.
-    fn frame(&self, f: &Frame, i: usize) -> (usize, usize) {
+    fn frame(&self, spec: &Spec, i: usize) -> Result<(usize, usize)> {
+        let f = &spec.frame;
         let len = self.part.len();
         let s = match f.start {
-            Bound::UnboundedPreceding => 0,
-            Bound::Preceding(k) => i.saturating_sub(k as usize),
-            Bound::CurrentRow if f.rows => i,
-            Bound::CurrentRow => self.gs[i],
-            Bound::Following(k) => i.saturating_add(k as usize).min(len),
-            Bound::UnboundedFollowing => len,
+            RtBound::UnboundedPreceding => 0,
+            RtBound::CurrentRow if f.rows => i,
+            RtBound::CurrentRow => self.gs[i],
+            RtBound::UnboundedFollowing => len,
+            RtBound::Preceding(h) if f.rows => i.saturating_sub(self.row_offset(i, h)?),
+            RtBound::Following(h) if f.rows => i.saturating_add(self.row_offset(i, h)?).min(len),
+            RtBound::Preceding(h) => self.range_bound(spec, i, h, true, true)?,
+            RtBound::Following(h) => self.range_bound(spec, i, h, false, true)?,
         };
         let e = match f.end {
-            Bound::UnboundedPreceding => 0,
-            Bound::Preceding(k) => (i + 1).saturating_sub(k as usize),
-            Bound::CurrentRow if f.rows => i + 1,
-            Bound::CurrentRow => self.ge[i],
-            Bound::Following(k) => i.saturating_add(k as usize).saturating_add(1).min(len),
-            Bound::UnboundedFollowing => len,
+            RtBound::UnboundedPreceding => 0,
+            RtBound::CurrentRow if f.rows => i + 1,
+            RtBound::CurrentRow => self.ge[i],
+            RtBound::UnboundedFollowing => len,
+            RtBound::Preceding(h) if f.rows => (i + 1).saturating_sub(self.row_offset(i, h)?),
+            RtBound::Following(h) if f.rows => i
+                .saturating_add(self.row_offset(i, h)?)
+                .saturating_add(1)
+                .min(len),
+            RtBound::Preceding(h) => self.range_bound(spec, i, h, true, false)?,
+            RtBound::Following(h) => self.range_bound(spec, i, h, false, false)?,
         };
-        (s, e.max(s))
+        Ok((s, e.max(s)))
+    }
+
+    /// A `ROWS` offset: a non-NULL, non-negative integer.
+    fn row_offset(&self, i: usize, h: usize) -> Result<usize> {
+        match self.value(i, h) {
+            Value::Null => Err(EngineError::sql("frame offset must not be null")),
+            v => {
+                let k = int_of(v)?;
+                if k < 0 {
+                    return Err(EngineError::sql("frame offset must not be negative"));
+                }
+                Ok(k as usize)
+            }
+        }
+    }
+
+    /// A `RANGE` offset bound for position `i`: the partition position where
+    /// rows whose (single) ORDER BY key lies within `offset` of the current
+    /// row's key begin (`is_start`) or end. The partition is sorted on that key,
+    /// so this is a binary search. A NULL current key frames its NULL peers.
+    fn range_bound(
+        &self,
+        spec: &Spec,
+        i: usize,
+        h: usize,
+        preceding: bool,
+        is_start: bool,
+    ) -> Result<usize> {
+        let (o, asc, nf) = spec.order[0];
+        let cur = self.value(i, o);
+        if cur.is_null() {
+            return Ok(if is_start { self.gs[i] } else { self.ge[i] });
+        }
+        if matches!(cur, Value::Text(_) | Value::Blob(_) | Value::Vector(_)) {
+            return Err(EngineError::sql(
+                "RANGE with offset PRECEDING/FOLLOWING is not supported for a non-numeric, \
+                 non-date/time ORDER BY column",
+            ));
+        }
+        let off = self.value(i, h);
+        if off.is_null() {
+            return Err(EngineError::sql("frame offset must not be null"));
+        }
+        if off.sql_cmp(&Value::Int(0)) == Some(Ordering::Less) {
+            return Err(EngineError::sql(
+                "invalid preceding or following size in window function",
+            ));
+        }
+        // "Preceding" moves against the sort direction.
+        let op = if preceding == asc {
+            BinOp::Sub
+        } else {
+            BinOp::Add
+        };
+        let bound = crate::exec::eval_binary(op, cur.clone(), off.clone())?;
+        if bound.is_null() {
+            return Err(EngineError::sql("frame offset must not be null"));
+        }
+        let key = |pos: usize| key_cmp(self.value(pos, o), &bound, asc, nf);
+        // First position not before the bound (start) / after it (end).
+        let (mut lo, mut hi) = (0, self.part.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let before = if is_start {
+                key(mid) == Ordering::Less
+            } else {
+                key(mid) != Ordering::Greater
+            };
+            if before {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(lo)
     }
 }
 
@@ -917,9 +1049,30 @@ fn eval_partition(spec: &Spec, p: &Part) -> Result<Vec<Value>> {
                 });
             }
         }
+        WinFunc::NthValue => {
+            for i in 0..len {
+                let (s, e) = p.frame(spec, i)?;
+                let v = match p.arg(i, spec, 1) {
+                    Value::Null => Value::Null,
+                    n => {
+                        let n = int_of(n)?;
+                        if n <= 0 {
+                            return Err(EngineError::sql(
+                                "argument of nth_value must be greater than zero",
+                            ));
+                        }
+                        match s.checked_add(n as usize - 1) {
+                            Some(pos) if pos < e => p.arg(pos, spec, 0).clone(),
+                            _ => Value::Null,
+                        }
+                    }
+                };
+                out.push(v);
+            }
+        }
         WinFunc::FirstValue | WinFunc::LastValue => {
             for i in 0..len {
-                let (s, e) = p.frame(&spec.frame, i);
+                let (s, e) = p.frame(spec, i)?;
                 out.push(if s >= e {
                     Value::Null
                 } else if spec.func == WinFunc::FirstValue {
@@ -966,11 +1119,16 @@ fn int_of(v: &Value) -> Result<i64> {
 fn aggregate(func: AggFunc, spec: &Spec, p: &Part, out: &mut Vec<Value>) -> Result<()> {
     let len = p.part.len();
     let star = spec.args.is_empty();
-    if spec.frame.start == Bound::UnboundedPreceding {
+    if spec.frame.start == RtBound::UnboundedPreceding {
         let mut acc = Acc::new(func, star);
         let mut upto = 0;
         for i in 0..len {
-            let (_, e) = p.frame(&spec.frame, i);
+            let (_, e) = p.frame(spec, i)?;
+            if e < upto {
+                // A per-row offset moved the end backwards: restart.
+                acc = Acc::new(func, star);
+                upto = 0;
+            }
             while upto < e {
                 acc.add(p.arg(upto, spec, 0))?;
                 upto += 1;
@@ -979,7 +1137,7 @@ fn aggregate(func: AggFunc, spec: &Spec, p: &Part, out: &mut Vec<Value>) -> Resu
         }
     } else {
         for i in 0..len {
-            let (s, e) = p.frame(&spec.frame, i);
+            let (s, e) = p.frame(spec, i)?;
             let mut acc = Acc::new(func, star);
             for pos in s..e {
                 acc.add(p.arg(pos, spec, 0))?;
