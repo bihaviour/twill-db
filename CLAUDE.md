@@ -65,16 +65,16 @@ over the same seam: read-only snapshot opens (`?mode=ro`, #142), exact `NUMERIC`
 (`window.rs`, #138), enforced foreign keys (`fk.rs`, #133), secondary B-tree
 indexes (`btree.rs`, #134), native date/time types (`temporal.rs`, #137),
 physical erasure + history retention (`purge_history`, #139 —
-`STORAGE_TRAIT_VERSION` 4), logical dump/restore portable to stock PostgreSQL
+`STORAGE_TRAIT_VERSION` 4, gated by the new conformance test C9), logical dump/restore portable to stock PostgreSQL
 (`twilldb dump`/`restore`/`db checksum`, #140), and the Cloud Run lease-handoff
 profile (drain / renew / `fence_status` / `ENGINE_ERR_FENCED`, #141 —
-`STORAGE_TRAIT_VERSION` 5, `ENGINE_ABI_VERSION` 4). Status and the `gs://` go-live
+`STORAGE_TRAIT_VERSION` 5, `ENGINE_ABI_VERSION` 4). All of #133–#142 have landed; status and the `gs://` go-live
 caveat (no native GCS client yet) are tracked in `pages/specs/13-roadmap.html#production-readiness`.
 
 ## Layout
 
 ```
-crates/storage    # the pluggable `Storage` trait (the seam) + LocalFileStorage + ObjectStorage (LSM+CAS over the object/ client seam) + BranchStorage (copy-on-write) + C1–C8 conformance suite
+crates/storage    # the pluggable `Storage` trait (the seam) + LocalFileStorage + ObjectStorage (LSM+CAS over the object/ client seam) + BranchStorage (copy-on-write) + C1–C9 conformance suite
 crates/engine     # libengine: SQL → MVCC → WAL, plus the stable C ABI (include/engine.h)
 crates/server     # engine-server: the engine behind a Postgres-wire listener (pgwire subset); links the engine unchanged
 crates/controller # lifecycle controller: scale-to-zero instances, lease heartbeat, keep-warm + thundering-herd admission (Phase 4)
@@ -173,7 +173,8 @@ intact, because every later phase depends on them:
 - **The `Storage` trait is `async` and signature-stable.** It is async (even
   though `LocalFileStorage` is synchronous) so Phase 2's network-bound
   `ObjectStorage` drops in with no signature change — and it did: `ObjectStorage`
-  is additive, `STORAGE_TRAIT_VERSION` stays `1`. The synchronous C ABI bridges
+  was additive, `STORAGE_TRAIT_VERSION` stayed `1` (it is `5` today, after
+  #139/#141). The synchronous C ABI bridges
   to it with a tiny dependency-free `block_on` in `crates/storage/src/lib.rs`. Do
   not make the trait sync or add backend-specific concepts to it.
 - **Backend is chosen by URL scheme** in `open_storage` (`file://` →
@@ -183,7 +184,7 @@ intact, because every later phase depends on them:
   returns the commit LSN — never ack from a buffer. `LocalFileStorage`
   (`crates/storage/src/local.rs`) writes CRC-checked, length-prefixed frames and
   recovers by discarding a torn trailing frame, so every acked commit survives a
-  crash. This is gated by the C1–C8 conformance suite (`crates/storage/src/conformance.rs`).
+  crash. This is gated by the C1–C9 conformance suite (`crates/storage/src/conformance.rs`).
 - **The C ABI (`crates/engine/include/engine.h`) is frozen** and hand-written to
   match `crates/engine/src/ffi.rs`. Every export is wrapped in `catch_unwind`
   (no Rust panic crosses FFI → `ENGINE_ERR_INTERNAL`); null handles →
@@ -312,7 +313,7 @@ These are deliberate, not omissions — don't "fix" them without checking the ro
   relevant spec page and keep the matching `pages/specs/phase-*.html` implementation
   map accurate. User-facing behaviour changes should also be reflected in the docs
   under `pages/docs/`.
-- Storage-trait changes must keep all C1–C8 conformance tests green (and the
+- Storage-trait changes must keep all C1–C9 conformance tests green (and the
   Phase-4 branching battery, `crates/storage/tests/branching.rs`) and bump
   `STORAGE_TRAIT_VERSION` per the trait's versioning policy (currently `5` — v4 is
   #139 physical erasure: `purge_history` / `scan_for_bytes` / retention marks, gated
