@@ -784,9 +784,14 @@ fn run_experiment(exp: Experiment, opts: &Opts) -> Result<Report, BenchError> {
     // multi-thousand-× spike, far above the worst real tail a loaded host
     // produces, so the negative test stays well separated from clean-run jitter.
     // Off in every real run (no `--inject-fault stall`).
+    // Inject enough spikes to own the top 0.1% (one sample per ~500 commits, at
+    // least one): a single spike only reaches p999 while the run has <= ~1000
+    // samples, so a fast host would otherwise hide it and the gate would not fire.
     if matches!(exp, Experiment::LatencyFloor) && opts.inject_fault == Some(Fault::Stall) {
         let p50 = merged.value_at_quantile(0.50).max(1);
-        merged.record(p50.saturating_mul(5000));
+        for _ in 0..=merged.count() / 500 {
+            merged.record(p50.saturating_mul(5000));
+        }
     }
 
     let commits = merged.count();
