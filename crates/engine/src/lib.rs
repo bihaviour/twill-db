@@ -35,6 +35,7 @@ mod group_commit;
 mod json;
 mod lease;
 mod lex;
+mod params_infer;
 mod readonly;
 mod reflect;
 mod session;

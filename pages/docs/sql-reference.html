@@ -535,6 +535,7 @@ SELECT * FROM notes WHERE author = :who;</code></pre>
 <p class="callout-title">The wrapper does the tagging for you</p>
 <p>The <code>@twilldb/bun</code> client encodes these typed literals from native JS/TS values, so you bind ordinary numbers, strings, and <code>Uint8Array</code>. The raw tags matter only when calling <a href="c-abi.html">the C ABI</a> directly. See <a href="connect-bun.html">Connect from Bun</a>.</p>
 </div>
+<p><strong>Over the wire (server mode),</strong> a parameter the client sends untyped (OID 0, as <code>pg</code> and <code>Bun.sql</code> strings do) is typed from the statement the way Postgres types it: the target column of an <code>INSERT</code>/<code>UPDATE</code>, the other side of a comparison, <code>IN</code> or <code>BETWEEN</code>, a <code>$1::type</code> cast, or <code>LIMIT</code>/<code>OFFSET</code>. A string <code>'007'</code> bound to a <code>TEXT</code> column stays text; a value an inferred <code>INTEGER</code> cannot hold is rejected with <code>22P02</code>. See <a href="connect-server-node.html">Node / Bun over pgwire</a>.</p>
 </section>
 
 <section>

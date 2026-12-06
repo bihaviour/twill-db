@@ -15,7 +15,7 @@
 use crate::types::{
     decode_param_typed, OID_BOOL, OID_BYTEA, OID_FLOAT8, OID_INT4, OID_INT8, OID_NUMERIC, OID_TEXT,
 };
-use engine::{Decimal, Value};
+use engine::{ColumnType, Decimal, Value};
 
 const OID_NAME: i32 = 19;
 const OID_INT2: i32 = 21;
@@ -25,6 +25,63 @@ const OID_BPCHAR: i32 = 1042;
 const OID_VARCHAR: i32 = 1043;
 const OID_UUID: i32 = 2950;
 const OID_JSONB: i32 = 3802;
+
+/// The `unknown` pseudo-type: an untyped literal / parameter, same as OID 0.
+const OID_UNKNOWN: i32 = 705;
+
+/// Whether a declared OID leaves the parameter's type to the server.
+fn undeclared(oid: i32) -> bool {
+    oid == 0 || oid == OID_UNKNOWN
+}
+
+/// The OID parameter `i` (0-based) is decoded as: the client's declared OID,
+/// else the type the engine inferred from the statement (#132), else `0`
+/// (the untyped heuristic).
+pub fn effective_oid(declared: &[i32], inferred: &[i32], i: usize) -> i32 {
+    let d = declared.get(i).copied().unwrap_or(0);
+    if !undeclared(d) {
+        return d;
+    }
+    match inferred.get(i).copied().unwrap_or(0) {
+        0 => d,
+        oid => oid,
+    }
+}
+
+/// Fold the engine's per-placeholder inferred types (one per `?`, in text
+/// order) onto the wire's `$n` numbering via `order` (the `$n` each `?` came
+/// from), mapping each to its OID; `0` where nothing was inferred. A `$n`
+/// used more than once takes the first resolved occurrence.
+pub fn inferred_oids(engine: &[Option<ColumnType>], order: &[usize], nparams: usize) -> Vec<i32> {
+    let mut out = vec![0; nparams];
+    for (ty, &n) in engine.iter().zip(order) {
+        if let (Some(slot), Some(oid)) = (
+            n.checked_sub(1).and_then(|i| out.get_mut(i)),
+            ty.and_then(param_type_oid),
+        ) {
+            if *slot == 0 {
+                *slot = oid;
+            }
+        }
+    }
+    out
+}
+
+/// The OID an inferred column type decodes a parameter as. A vector has no
+/// core Postgres type; its `[1,2,3]` text keeps the untyped path.
+fn param_type_oid(ty: ColumnType) -> Option<i32> {
+    match ty {
+        ColumnType::Integer => Some(OID_INT8),
+        ColumnType::Real => Some(OID_FLOAT8),
+        ColumnType::Numeric(_) => Some(OID_NUMERIC),
+        ColumnType::Text => Some(OID_TEXT),
+        ColumnType::Blob => Some(OID_BYTEA),
+        // A date/time column (#137): its OID routes through the temporal
+        // decoder (`types::decode_param_typed`), text or binary.
+        ColumnType::Temporal(_) => Some(crate::types::column_type_oid(ty)),
+        ColumnType::Vector(_) => None,
+    }
+}
 
 /// A parameter that does not decode as its declared type: `(SQLSTATE, message)`.
 pub type ParamError = (&'static str, String);

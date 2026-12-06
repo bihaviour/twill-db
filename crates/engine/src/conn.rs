@@ -1165,6 +1165,18 @@ impl Statement {
         self.nparams
     }
 
+    /// The type each parameter (`$1` first) resolves to from its context in
+    /// the statement — an `INSERT`/`UPDATE` target column, the other side of a
+    /// comparison / `IN` / `BETWEEN`, a `::type` cast, `LIMIT`/`OFFSET` — the
+    /// way Postgres types an `unknown` parameter (#132). `None` where nothing
+    /// in the statement determines it. Read-only: binding and execution are
+    /// unchanged. Used by the pgwire server for undeclared (OID 0) parameters.
+    pub fn param_types(&self) -> Vec<Option<crate::value::ColumnType>> {
+        // Safety: the owning handle outlives the statement (caller contract).
+        let conn = unsafe { &*self.conn };
+        crate::params_infer::infer(&self.stmt, self.nparams, &conn.db.catalog())
+    }
+
     /// Force execution (idempotent), so column metadata is available before the
     /// first `step` — the pgwire server needs it to emit `RowDescription`.
     pub fn execute(&mut self) -> Result<()> {
