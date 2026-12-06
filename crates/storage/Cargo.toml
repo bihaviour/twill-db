@@ -5,7 +5,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-rust-version.workspace = true
+# #141: the cross-process lease / CAS lock uses std `File::lock` (stable 1.89).
+# Everything that links this crate therefore needs >= 1.89 too; the workspace
+# `rust-version` bump (and the MSRV-gated clippy lints it enables elsewhere) is
+# left to a follow-up so parallel branches do not collide on those files.
+rust-version = "1.89"
 
 [lib]
 name = "twill_storage"

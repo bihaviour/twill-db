@@ -44,6 +44,7 @@
 pub mod analysis;
 pub mod boundary;
 pub mod burst;
+pub mod coldstart;
 pub mod compare;
 pub mod correctness;
 pub mod hist;
@@ -152,6 +153,9 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
     if cmd == "boundary" {
         return boundary::run(rest);
+    }
+    if cmd == "coldstart" {
+        return coldstart::run(rest);
     }
     if matches!(cmd, "help" | "-h" | "--help") {
         print_help();
@@ -1540,6 +1544,9 @@ fn print_help() {
          \x20                 cold boots; reports the spin-up saturation knee\n\
          \x20 boundary        build the W1/W2 boundary tables from archived records (V-5):\n\
          \x20                 boundary --dir <DIR> | --record <FILE>… [--out <FILE>] [--gate]\n\
+         \x20 coldstart       cold-open first-query latency (p50/p95) per DB size on the object\n\
+         \x20                 seam (#141): [--sizes-mb 1,10,100] [--trials N] [--model gcs|none]\n\
+         \x20                 [--store mem|fs --root DIR] [--sleep] [--json]\n\
          \n\
          REQUEST-MIX SCENARIOS (ratio-controlled SELECT/INSERT/UPDATE/DELETE):\n\
          \x20 read-heavy      90%% read / 10%% insert\n\

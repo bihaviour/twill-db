@@ -206,6 +206,24 @@ impl Connection {
         })
     }
 
+    /// Wrap an already-open database (used by [`crate::lease`]'s entry points).
+    pub(crate) fn from_database(db: Arc<Database>) -> Connection {
+        Connection {
+            db,
+            txn: None,
+            last_error: CString::default(),
+            last_changes: 0,
+            last_lsn: 0,
+            vector_ef_search: None,
+            session: SessionContext::default(),
+        }
+    }
+
+    /// The shared database behind this connection.
+    pub(crate) fn database(&self) -> &Arc<Database> {
+        &self.db
+    }
+
     /// Open `url` as a **read-only snapshot** (#142) — the reusable entry point
     /// for operator tooling (ad-hoc SQL, `twilldb dump`, backups) against a live
     /// database. No writer fence is acquired and no mutating storage call is

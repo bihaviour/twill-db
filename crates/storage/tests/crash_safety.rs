@@ -267,3 +267,109 @@ fn exp4b_acked_commit_survives_crash_before_flush() {
     }
     assert!(block_on(s.durable_lsn()).unwrap().0 >= acked.last().unwrap().1);
 }
+
+// ---- #141: crash during a writer-lease handoff -----------------------------
+
+/// A seeded sweep over the rollout handoff: an old writer acks some commits; a
+/// new writer takes over (its acquire seals the log tail with a barrier
+/// segment) and acks more; a deterministic fault crashes the *new* writer at a
+/// chosen CAS — the barrier itself or one of its commits, before or after
+/// durability. The old writer's post-take-over append must be fenced. A third
+/// instance then recovers the same durable store and the oracle requires: every
+/// commit acked by either writer is present and byte-intact, no fenced write is
+/// present, LSNs are gap-free, and the recovering writer continues the stream.
+#[test]
+fn exp4c_crash_during_lease_handoff_mem_and_fs() {
+    for seed in 1..=120u64 {
+        let fs_root = unique_root("handoff");
+        let store: Arc<dyn ObjectStore> = if seed % 3 == 0 {
+            Arc::new(FsObjectStore::open(&fs_root).expect("fs root"))
+        } else {
+            Arc::new(MemObjectStore::new())
+        };
+        let open = |s: Arc<dyn ObjectStore>| {
+            ObjectStorage::with_store(s, PREFIX, ObjectConfig::default()).expect("open")
+        };
+        let mode = if seed % 2 == 0 {
+            FaultMode::AfterOp
+        } else {
+            FaultMode::BeforeOp
+        };
+        let label = format!("handoff seed={seed} {mode:?}");
+        let mut acked: Vec<(String, u64)> = Vec::new();
+
+        // Old writer: acks 1..=4 commits.
+        let old = open(store.clone());
+        let t_old = block_on(old.acquire_fence(WriterId(1))).unwrap();
+        for i in 0..(seed % 4 + 1) {
+            let p = format!("old-{i}");
+            let l = block_on(old.append_wal(&t_old, &[WalRecord::new(p.clone().into_bytes())]));
+            acked.push((p, l.unwrap().0));
+        }
+
+        // New writer over a fault wrapper; the fault fires at its N-th
+        // put-if-absent: #1 is the acquire barrier, #2.. are its commits.
+        let fault = FaultObjectStore::new(store.clone());
+        fault.arm(FaultPlan {
+            kind: FaultKind::PutIfAbsent,
+            fire_at: seed % 5 + 1,
+            mode,
+        });
+        let new = open(fault.clone() as Arc<dyn ObjectStore>);
+        if let Ok(t_new) = block_on(new.acquire_fence(WriterId(2))) {
+            for i in 0..6 {
+                let p = format!("new-{i}");
+                match block_on(new.append_wal(&t_new, &[WalRecord::new(p.clone().into_bytes())])) {
+                    Ok(l) => acked.push((p, l.0)),
+                    Err(_) => break, // the crash
+                }
+            }
+        }
+        // The old writer, still running, must be fenced if the epoch moved.
+        let late = block_on(old.append_wal(&t_old, &[WalRecord::new(b"old-late".to_vec())]));
+        let epoch_moved = block_on(old.fence_status())
+            .unwrap()
+            .is_some_and(|l| l.epoch > t_old.epoch);
+        if epoch_moved {
+            assert!(late.is_err(), "{label}: fenced writer appended");
+        } else if let Ok(l) = late {
+            acked.push(("old-late".into(), l.0));
+        }
+        drop(new);
+        drop(old);
+
+        // Recovery: a third instance over the same durable store.
+        let rec = open(store.clone());
+        let t = block_on(rec.acquire_fence(WriterId(3))).unwrap();
+        let entries = block_on(rec.scan_wal(Lsn(0))).unwrap();
+        let by_lsn: HashMap<u64, &[u8]> = entries
+            .iter()
+            .map(|e| (e.lsn.0, e.record.bytes.as_slice()))
+            .collect();
+        for (p, lsn) in &acked {
+            assert_eq!(
+                by_lsn.get(lsn).copied(),
+                Some(p.as_bytes()),
+                "{label}: acked {p} (lsn {lsn}) lost or torn"
+            );
+        }
+        if epoch_moved {
+            assert!(
+                entries.iter().all(|e| e.record.bytes != b"old-late"),
+                "{label}: a fenced write became durable"
+            );
+        }
+        let mut prev = 0;
+        for e in &entries {
+            assert_eq!(e.lsn.0, prev + 1, "{label}: gappy recovery");
+            prev = e.lsn.0;
+        }
+        let next = block_on(rec.append_wal(&t, &[WalRecord::new(b"after".to_vec())])).unwrap();
+        assert_eq!(
+            next.0,
+            prev + 1,
+            "{label}: recovering writer continues the stream"
+        );
+        let _ = std::fs::remove_dir_all(&fs_root);
+    }
+}

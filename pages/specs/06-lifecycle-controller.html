@@ -265,6 +265,31 @@ W1 (current writer)            commit log (S3-CAS)            W2 (new writer)
 </section>
 
 <section>
+<h2>Embedded lease handoff (Cloud Run profile, #141)</h2>
+<p>An app that embeds the engine (Cloud Run, max instances = 1, <code>@twilldb/bun</code>) has no controller: the engine core must stay thread-free, and during a revision rollout the old and new instances overlap while a crashed instance may still look like the holder. The handoff is built from the seam's <code>fence_status</code> (spec <a href="03-storage-interface.html">03</a>, trait v4) plus an engine-side <strong>lease gate</strong> (<code>crates/engine/src/lease.rs</code>) — a <code>Storage</code> decorator every writable <code>Database</code> talks through, so group commit, DDL and checkpoints are all covered without touching them.</p>
+<h3>Acquire policy (per open, URL parameter)</h3>
+<table>
+<thead><tr><th><code>lease=</code></th><th>Behaviour when another owner holds a live lease</th></tr></thead>
+<tbody>
+<tr><td><code>wait</code> (default)</td><td>Poll (100 ms) until it is released or expires, at most <code>lease_wait_ms</code> (default 10 000), then take over. Safe default for Cloud Run: never fences a holder that is about to drain, never stuck behind a crashed one.</td></tr>
+<tr><td><code>takeover</code></td><td>Bump the epoch immediately (the pre-#141 behaviour). The fence makes it safe; it only costs the old side retryable errors.</td></tr>
+<tr><td><code>fail</code></td><td>Fail the open with the retryable <code>ENGINE_ERR_FENCED</code> ("lease busy") so an event-loop host can poll asynchronously (<code>openWhenWritable()</code> in the Bun client).</td></tr>
+</tbody>
+</table>
+<p>Why wait-with-timeout rather than immediate take-over as the default: take-over is always <em>safe</em>, so the choice is purely liveness. Waiting lets a draining old instance finish its acknowledged in-flight commits and its last requests without a burst of fenced errors, and the bound (one TTL by default) guarantees progress when it has crashed.</p>
+<h3>Fenced-out and draining writers</h3>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> after <code>drain()</code>, reject every new durable write (commit, DDL, checkpoint) at the gate with <code>ENGINE_ERR_FENCED</code> before any storage call; wait for writes already admitted (their append returns, acked or failed); then release the lease (stamped free, epoch kept) so a waiter acquires within one poll.</li>
+<li><span class="req-tag must">MUST</span> once any append or renewal returns <code>Fenced</code>, mark the database fenced; later writes fail fast with <code>ENGINE_ERR_FENCED</code> and <code>engine_writer_state</code> reports <code>2</code> (close and reopen).</li>
+<li><span class="req-tag must">MUST</span> never publish a commit that was not durably appended: a rejected or fenced group-commit batch rolls back every member's pending versions and fails them all — no follower is acked.</li>
+<li><span class="req-tag must">MUST</span> surface the condition as a distinct, retryable status: <code>ENGINE_ERR_FENCED = 8</code> (ABI v4), SQLSTATE <code>57T01</code> in server mode (vs <code>40001</code> for an ordinary conflict, which is re-run on the same handle).</li>
+</ul>
+<h3>Heartbeat without threads</h3>
+<p>The gate renews lazily: before a durable write, if less than half the TTL remains it re-stamps the lease first. Explicit <code>engine_renew_lease</code> / <code>renewLease()</code> (and the Bun client's unref'd <code>keepLeaseAlive()</code> timer) cover read-mostly periods. Bounds, with TTL = <code>lease_ttl_ms</code> (default 10 s): a busy writer's lease never lapses; an idle one lapses within one TTL (harmless — the next write re-stamps it if no one took over); a crashed holder blocks a waiting opener for at most one TTL after its last renewal; a waiting opener is writable within <code>min(lease_wait_ms, remaining TTL) + poll</code>, and within one poll after a clean drain. The controller's own heartbeat (above) is unchanged and simply goes through the same gate.</p>
+<p>Verified on both <code>file://</code> and the object-store backend by <code>crates/engine/tests/lease_handoff.rs</code> (commit storm across a take-over, drain handoff, crash expiry, bounded wait, <code>fail</code> policy, lazy renewal), <code>crates/storage/tests/lease_handoff.rs</code> (catch-up, a straggler CAS racing a take-over, torn foreign tail, cross-process floor CAS), the crash gate's <code>exp4c</code> handoff sweep, and a real two-process Bun test. User guide: <a href="../docs/deploy-cloud-run.html">Deploy on Cloud Run</a>.</p>
+</section>
+
+<section>
 <h2>Thundering herd &amp; N concurrent cold starts</h2>
 <p>Scale-to-zero produces a cold cache after every idle period (source §3, §8 Exp 5). The dangerous shape is many simultaneous first-connections — either N clients hitting one cold database, or N distinct databases waking at once (the §10 "scale to ~1,000 at peak" case, where 1,000 simultaneous cold starts is the named risk). This forwards to <a href="09-benchmark-plan.html">09</a> as an extension of Experiment 5: <em>"N concurrent cold starts → find the spin-up saturation point."</em></p>
 

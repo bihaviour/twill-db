@@ -24,6 +24,7 @@
 //!   single monotonic LSN counter with `append_wal`, so LSN order is total.
 
 mod branch;
+mod lease;
 mod readonly;
 mod types;
 
@@ -32,6 +33,10 @@ pub mod local;
 pub mod object;
 
 pub use branch::BranchStorage;
+pub use lease::{
+    lease_ttl_from_url, now_ms, query_param, LeaseInfo, DEFAULT_LEASE_TTL, MAX_LEASE_TTL,
+    MIN_LEASE_TTL,
+};
 pub use readonly::{open_storage_read_only, ReadOnlyStorage};
 pub use types::{
     BranchId, BranchRef, FenceToken, LogEntry, Lsn, Page, PageId, StorageError, StorageStats,
@@ -58,7 +63,14 @@ use async_trait::async_trait;
 /// [`Storage::stats`] returning a [`StorageStats`] snapshot of backend-neutral
 /// counters. Additive (default impl returns zeros), so every existing backend
 /// and the C1–C8 conformance suite stay green; only the surface grew.
-pub const STORAGE_TRAIT_VERSION: u32 = 3;
+///
+/// v4 (#141): the writer-lease liveness surface — the trait gains
+/// [`Storage::fence_status`] returning the durable lease's epoch, owner and
+/// expiry so an opener can *wait* for a live holder to drain and release
+/// instead of always taking over. Additive (default `Ok(None)` = "liveness not
+/// published", which degrades the engine's wait policy to take-over); the
+/// fence/commit contract is unchanged.
+pub const STORAGE_TRAIT_VERSION: u32 = 4;
 
 /// The one seam. The engine calls this; it never touches disk directly.
 ///
@@ -138,6 +150,16 @@ pub trait Storage: Send + Sync + 'static {
 
     /// Voluntarily relinquish the token so the next writer can acquire fast.
     async fn release_fence(&self, token: FenceToken) -> Result<(), StorageError>;
+
+    /// Observe the durable writer lease without acquiring it (#141): the
+    /// current epoch, its owner, and its wall-clock expiry. `Ok(None)` means no
+    /// writer ever held the lease — or that the backend does not publish
+    /// liveness (the default), in which case an opener cannot wait and simply
+    /// takes over. Read-only and advisory: fencing still rests on the epoch
+    /// CAS, so a stale answer can delay a take-over but never break the fence.
+    async fn fence_status(&self) -> Result<Option<LeaseInfo>, StorageError> {
+        Ok(None)
+    }
 
     // ---- Snapshot / branch (copy-on-write) ------------------------------
     /// Create a branch as a new LSN pointer over shared immutable layers.

@@ -19,7 +19,7 @@
 - The C ABI in `include/engine.h` is hand-maintained to mirror `ffi.rs`. If you
   change a signature, the status enum, or an exported symbol's behavioural
   contract, update the header and bump `ENGINE_ABI_VERSION` in both the header and
-  `lib.rs` (currently `3`) — and the Bun wrapper's pinned `EXPECTED_ABI_VERSION`
+  `lib.rs` (currently `4` — #141 added `ENGINE_ERR_FENCED` + the lease exports) — and the Bun wrapper's pinned `EXPECTED_ABI_VERSION`
   in `clients/bun/src/ffi.ts`.
 - Keep the embedded engine core thread-free: background loops (e.g. the lifecycle
   heartbeat/reaper) belong in `crates/controller`, not in `crates/engine`.

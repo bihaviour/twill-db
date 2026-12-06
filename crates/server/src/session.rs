@@ -1342,6 +1342,12 @@ fn describe_error(e: &EngineError) -> (&'static str, String) {
         // serialization_failure: first-committer-wins conflict or a fenced
         // writer. A retry-able class — clients (pgbench --max-tries) may retry.
         EngineStatus::ErrConflict => "40001",
+        // #141: this server's engine is no longer the writer — fenced by a
+        // newer instance or draining for a rollout. Nothing was committed;
+        // retry on a fresh connection to the current writer. Class 57
+        // (operator intervention) with a Twill-specific subcode, distinct from
+        // 40001 so clients can tell "reconnect" from "re-run here".
+        EngineStatus::ErrFenced => "57T01",
         EngineStatus::ErrConstraint => constraint_sqlstate(msg),
         EngineStatus::ErrTxn => "25000", // invalid_transaction_state
         // A lost-writer step-down whose durability is unconfirmed: retry-able.
@@ -1518,4 +1524,17 @@ fn split_statements(sql: &str) -> Vec<String> {
         out.push(cur.trim().to_string());
     }
     out
+}
+
+#[cfg(test)]
+mod lease_sqlstate_tests {
+    use super::*;
+
+    #[test]
+    fn fenced_writer_maps_to_a_distinct_retryable_sqlstate() {
+        let e = EngineError::new(EngineStatus::ErrFenced, "writer fenced: ...");
+        assert_eq!(describe_error(&e).0, "57T01");
+        let c = EngineError::new(EngineStatus::ErrConflict, "conflict");
+        assert_eq!(describe_error(&c).0, "40001");
+    }
 }

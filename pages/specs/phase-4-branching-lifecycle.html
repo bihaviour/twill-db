@@ -51,6 +51,7 @@
 <li>The active heartbeat <em>loop</em> lives in the controller (below), not the embedded engine core, so embedders pay for no background thread.</li>
 <li><strong>Tests:</strong> conformance C4 strengthened (renew keeps the holder committing; release then a fresh acquire fences the released token) on both backends; a new object test asserts the durable acquire/renew/release lease lifecycle.</li>
 </ul>
+<p><strong>Extended by #141 (Cloud Run embedded profile):</strong> the lease became <em>usable</em> for a handoff — <code>Storage::fence_status</code> (trait v4) exposes it to an opener; <code>file://</code> gained the same durable lease record (sidecar <code>&lt;db&gt;.lease</code>) and a cross-handle append lock with tail catch-up, so its fence now holds across processes; an object-store take-over of an unreleased lease seals the log tail with a barrier segment; and the engine's lease gate adds the <code>lease=wait|takeover|fail</code> acquire policy, lazy renewal, <code>drain()</code>, and the retryable <code>ENGINE_ERR_FENCED</code> (ABI v4). See <a href="06-lifecycle-controller.html">06 — Embedded lease handoff</a>.</p>
 </section>
 
 <section>

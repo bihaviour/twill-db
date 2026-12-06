@@ -175,8 +175,8 @@ fn returning_flows_through_query_abi() {
     assert_eq!(rd(engine_result_value(out, 1, 1)).as_deref(), Some("20"));
     engine_result_free(out);
 
-    // The ABI version is unchanged by the new statement shapes.
-    assert_eq!(engine_abi_version(), 3);
+    // The ABI version reported matches the crate constant (v4 since #141).
+    assert_eq!(engine_abi_version(), engine::ENGINE_ABI_VERSION as i32);
 
     engine_close(h);
     let _ = std::fs::remove_file(&p);

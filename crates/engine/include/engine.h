@@ -21,7 +21,7 @@ extern "C" {
 
 #include <stdint.h>
 
-#define ENGINE_ABI_VERSION 3
+#define ENGINE_ABI_VERSION 4
 
 typedef struct EngineHandle EngineHandle; /* a connection */
 typedef struct EngineResult EngineResult; /* a buffered query result */
@@ -35,7 +35,12 @@ typedef enum {
     ENGINE_ERR_STORAGE    = 4, /* backend I/O, CAS rejected, S3 fault */
     ENGINE_ERR_TXN        = 5, /* illegal state-machine transition */
     ENGINE_ERR_MISUSE     = 6, /* null handle, use-after-free, bad arg */
-    ENGINE_ERR_INTERNAL   = 7  /* bug; engine remains defined, never UB */
+    ENGINE_ERR_INTERNAL   = 7, /* bug; engine remains defined, never UB */
+    ENGINE_ERR_FENCED     = 8  /* v4 (#141): not (or no longer) the writer —
+                                  fenced by a newer writer, draining, or (at
+                                  open) another instance holds a live lease.
+                                  Nothing was committed. RETRYABLE: close the
+                                  handle and retry against the current writer. */
 } EngineStatus;
 
 /* ---- lifecycle ------------------------------------------------------ */
@@ -44,7 +49,18 @@ typedef enum {
    Returns NULL on failure; the caller then has no handle to query.
    A "mode=ro" query parameter ("file://./local.db?mode=ro") opens a read-only
    snapshot without taking the writer fence; writes on it return
-   ENGINE_ERR_TXN (#142, no symbol change). */
+   ENGINE_ERR_TXN (#142, no symbol change).
+   Writer-lease policy (v4, #141), URL parameters, backend-agnostic:
+     lease=wait (default) | takeover | fail
+       wait:     if another instance holds a LIVE lease, wait for it to be
+                 released (drained) or expire, at most lease_wait_ms, then
+                 take over;
+       takeover: fence the current holder immediately;
+       fail:     return NULL with engine_open_status() == ENGINE_ERR_FENCED.
+     lease_wait_ms=N  (default 10000)   upper bound for lease=wait
+     lease_ttl_ms=N   (default 10000)   lease liveness TTL; writes renew it
+                                        lazily, engine_renew_lease explicitly.
+   On NULL, engine_open_status()/engine_open_error() report why. */
 EngineHandle* engine_open(const char* url);
 void          engine_close(EngineHandle* h); /* idempotent on NULL */
 
@@ -82,6 +98,26 @@ EngineStatus  engine_rollback(EngineHandle* h);
    Returns NULL on failure (e.g. inside an active transaction or branch-of-
    branch); the reason is available via engine_last_error(h). */
 EngineHandle* engine_branch(EngineHandle* h, const char* name);
+
+/* ---- writer lease handoff (v4, #141) --------------------------------- */
+/* Status of the last engine_open on the calling thread (ENGINE_OK after a
+   success; ENGINE_ERR_FENCED = lease busy, retryable) and its message
+   (borrowed; valid until the next engine_open on this thread). */
+EngineStatus  engine_open_status(void);
+const char*   engine_open_error(void);
+/* Graceful step-down (SIGTERM / rollout): stop accepting writes on the
+   database h is connected to (all handles sharing it), wait for in-flight
+   commits to become durable, then release the writer lease so a waiting
+   instance acquires at once. Later writes return ENGINE_ERR_FENCED; reads
+   keep working. Idempotent. */
+EngineStatus  engine_drain(EngineHandle* h);
+/* Durably re-stamp the writer lease now (explicit heartbeat; writes also
+   renew lazily once half the TTL has elapsed). ENGINE_ERR_FENCED if a newer
+   writer took over; ENGINE_ERR_MISUSE on a read-only handle. */
+EngineStatus  engine_renew_lease(EngineHandle* h);
+/* 0 = writer, 1 = draining, 2 = fenced (close + reopen), 3 = read-only;
+   -1 for a NULL handle. */
+int           engine_writer_state(EngineHandle* h);
 
 /* ---- result / row access (borrowed pointers into the result) -------- */
 int           engine_result_rows(const EngineResult* r);

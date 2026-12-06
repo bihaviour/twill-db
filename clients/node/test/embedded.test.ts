@@ -145,3 +145,19 @@ test("read-only snapshot beside a live writer (#142)", () => {
     }
   });
 });
+
+test("drain stops writes with a retryable ERR_FENCED error (#141)", () => {
+  withDb((db) => {
+    db.exec("CREATE TABLE ledger (id INTEGER PRIMARY KEY, amount INTEGER)");
+    db.exec("INSERT INTO ledger VALUES (1, 10)");
+    assert.equal(db.writerState, "writer");
+    db.renewLease();
+    db.drain();
+    assert.equal(db.writerState, "draining");
+    assert.throws(
+      () => db.exec("INSERT INTO ledger VALUES (2, 10)"),
+      (e: unknown) => e instanceof EngineError && e.fenced && e.retryable && e.status === 8,
+    );
+    assert.equal(db.query("SELECT count(*) AS n FROM ledger")[0].n, "1");
+  });
+});

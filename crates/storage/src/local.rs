@@ -21,7 +21,21 @@
 //! of N records consumes N consecutive LSNs (the last is the commit boundary); a
 //! page image consumes one. Metadata frames (fence/retention/branch) consume
 //! none, keeping the data LSN sequence gap-free.
+//!
+//! ## Several handles on one file (#141)
+//!
+//! Two processes (or two isolated handles in one process — an old and a new
+//! instance overlapping during a rollout) may open the same `.db` file. Each
+//! keeps a private append offset, so every mutating call runs under an OS-level
+//! exclusive lock on the sidecar `<db>.lease` file and first *catches up* on any
+//! frames another handle appended (re-reading the durable log, healing a torn
+//! foreign tail). That makes the fence real across handles: a stale writer sees
+//! the newer `Fence` frame and fails `Fenced` before writing a byte, and no two
+//! handles ever write at the same offset. The same sidecar carries the advisory
+//! lease liveness record (`epoch | owner | expires_at_ms`, see
+//! [`crate::lease`]) that [`Storage::fence_status`] reports.
 
+use crate::lease::now_ms;
 use crate::types::*;
 use crate::Storage;
 use async_trait::async_trait;
@@ -35,7 +49,7 @@ use std::time::{Duration, Instant};
 const MAGIC: &[u8; 8] = b"BYDESIGN";
 const FORMAT_VERSION: u32 = 1;
 const HEADER_SIZE: u64 = 64;
-const FENCE_LEASE: Duration = Duration::from_secs(10);
+const FENCE_LEASE: Duration = crate::lease::DEFAULT_LEASE_TTL;
 
 /// A page's version chain: `(version_lsn, image)` entries in ascending LSN.
 type PageChain = Vec<(u64, Box<[u8; PAGE_SIZE]>)>;
@@ -99,18 +113,58 @@ struct Inner {
 pub struct LocalFileStorage {
     path: PathBuf,
     inner: Mutex<Inner>,
+    /// The `<db>.lease` sidecar (#141): the cross-handle append lock and the
+    /// lease liveness record. `None` for a read-only open (which never writes).
+    lease_file: Option<File>,
+    /// Lease liveness TTL stamped by acquire/renew (URL `lease_ttl_ms`).
+    lease_ttl: Duration,
 }
 
 impl LocalFileStorage {
     /// Open (creating if absent) the `.db` file named by a `file://` URL.
     pub fn open(url: &str) -> Result<LocalFileStorage, StorageError> {
         let path = parse_file_url(url)?;
+        let lease_ttl = crate::lease::lease_ttl_from_url(url)?;
+        let lease_path = lease_sidecar(&path);
+        let lease_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lease_path)
+            .map_err(|e| StorageError::Invalid(format!("cannot open {lease_path:?}: {e}")))?;
+        // Header creation, recovery and torn-tail healing all run under the
+        // cross-handle lock: healing must never truncate another live handle's
+        // in-flight frame.
+        lease_file
+            .lock()
+            .map_err(|e| StorageError::Transient(format!("lock {lease_path:?}: {e}")))?;
+        let opened = Self::open_locked(&path);
+        let _ = lease_file.unlock();
+        let inner = opened?;
+        Ok(LocalFileStorage {
+            path,
+            inner: Mutex::new(inner),
+            lease_file: Some(lease_file),
+            lease_ttl,
+        })
+    }
+
+    /// Override the lease liveness TTL (#141; default
+    /// [`crate::DEFAULT_LEASE_TTL`], or the URL's `lease_ttl_ms`).
+    pub fn with_lease_ttl(mut self, ttl: Duration) -> LocalFileStorage {
+        self.lease_ttl = ttl;
+        self
+    }
+
+    /// The body of [`LocalFileStorage::open`], run under the sidecar lock.
+    fn open_locked(path: &std::path::Path) -> Result<Inner, StorageError> {
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false) // never truncate: the file is our durable log
-            .open(&path)
+            .open(path)
             .map_err(|e| StorageError::Invalid(format!("cannot open {path:?}: {e}")))?;
 
         let file_len = file
@@ -153,11 +207,7 @@ impl LocalFileStorage {
                 .sync_all()
                 .map_err(|e| StorageError::DurabilityUnconfirmed(e.to_string()))?;
         }
-
-        Ok(LocalFileStorage {
-            path,
-            inner: Mutex::new(inner),
-        })
+        Ok(inner)
     }
 
     /// Open an **existing** `.db` file for reading only (#142). Unlike
@@ -202,6 +252,8 @@ impl LocalFileStorage {
         Ok(LocalFileStorage {
             path,
             inner: Mutex::new(inner),
+            lease_file: None,
+            lease_ttl: FENCE_LEASE,
         })
     }
 
@@ -209,6 +261,89 @@ impl LocalFileStorage {
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
+
+    /// Run a mutation under the cross-handle lock (#141), after catching up on
+    /// any frames another handle appended. See the module docs.
+    fn locked<T>(
+        &self,
+        f: impl FnOnce(&mut Inner) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let mut g = self.inner.lock().unwrap();
+        let Some(lf) = &self.lease_file else {
+            return Err(StorageError::Invalid(
+                "storage was opened read-only (no writer fence is held)".into(),
+            ));
+        };
+        lf.lock()
+            .map_err(|e| StorageError::Transient(format!("lease lock: {e}")))?;
+        let r = catch_up(&mut g).and_then(|()| f(&mut g));
+        let _ = lf.unlock();
+        r
+    }
+
+    /// Overwrite the lease liveness record (caller holds the sidecar lock).
+    /// Advisory, so it is not fsync'd: a lost stamp only shortens a wait.
+    fn write_lease(&self, epoch: u64, owner: u128, expires_ms: u64) -> Result<(), StorageError> {
+        let Some(mut lf) = self.lease_file.as_ref() else {
+            return Ok(());
+        };
+        let bytes = crate::lease::encode_lease(epoch, owner, expires_ms);
+        lf.seek(SeekFrom::Start(0))
+            .and_then(|_| lf.write_all(&bytes))
+            .map_err(|e| StorageError::Transient(format!("lease write: {e}")))
+    }
+
+    /// Read the lease liveness record (caller holds the sidecar lock).
+    fn read_lease(&self) -> Option<crate::LeaseInfo> {
+        let mut lf = self.lease_file.as_ref()?;
+        let mut buf = [0u8; 32];
+        lf.seek(SeekFrom::Start(0)).ok()?;
+        let n = lf.read(&mut buf).ok()?;
+        crate::lease::decode_lease(&buf[..n])
+    }
+}
+
+/// The `<db>.lease` sidecar path for a database file.
+fn lease_sidecar(path: &std::path::Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".lease");
+    PathBuf::from(p)
+}
+
+/// Bring `g` up to date with frames another handle appended to the shared
+/// file since `g` last looked (#141). Cheap when nothing changed (one `fstat`);
+/// otherwise re-reads the durable log and heals a torn foreign tail. Caller
+/// holds the sidecar lock, so no other handle is mid-append.
+fn catch_up(g: &mut Inner) -> Result<(), StorageError> {
+    let len = g
+        .file
+        .metadata()
+        .map_err(|e| StorageError::Transient(e.to_string()))?
+        .len();
+    if len == g.end {
+        return Ok(());
+    }
+    let file = g
+        .file
+        .try_clone()
+        .map_err(|e| StorageError::Transient(e.to_string()))?;
+    let stats = g.stats;
+    let mut fresh = recover(file)?;
+    fresh.stats = stats;
+    if len > fresh.end {
+        // A torn trailing frame left by a crashed handle: heal it so the next
+        // catch-up is a no-op and our next frame lands on a clean boundary.
+        fresh
+            .file
+            .set_len(fresh.end)
+            .map_err(|e| StorageError::Transient(e.to_string()))?;
+        fresh
+            .file
+            .sync_all()
+            .map_err(|e| StorageError::DurabilityUnconfirmed(e.to_string()))?;
+    }
+    *g = fresh;
+    Ok(())
 }
 
 impl Inner {
@@ -280,9 +415,6 @@ impl Storage for LocalFileStorage {
         if records.is_empty() {
             return Err(StorageError::Invalid("append_wal: empty batch".into()));
         }
-        let mut g = self.inner.lock().unwrap();
-        check_fence(&g, token)?;
-
         // payload: count:u32 | (len:u32 | bytes)*
         let mut payload = Vec::new();
         payload.extend_from_slice(&(records.len() as u32).to_le_bytes());
@@ -291,16 +423,19 @@ impl Storage for LocalFileStorage {
             payload.extend_from_slice(&r.bytes);
         }
         let wal_bytes = payload.len() as u64;
-        g.append_frame(T_WAL, &payload)?;
+        self.locked(|g| {
+            check_fence(g, token)?;
+            g.append_frame(T_WAL, &payload)?;
 
-        let first = g.next_lsn;
-        let last = first + records.len() as u64 - 1;
-        g.next_lsn = last + 1;
-        g.durable_lsn = last;
-        g.commit_lsn = last;
-        g.stats.wal_appends += 1;
-        g.stats.wal_bytes += wal_bytes;
-        Ok(Lsn(last))
+            let first = g.next_lsn;
+            let last = first + records.len() as u64 - 1;
+            g.next_lsn = last + 1;
+            g.durable_lsn = last;
+            g.commit_lsn = last;
+            g.stats.wal_appends += 1;
+            g.stats.wal_bytes += wal_bytes;
+            Ok(Lsn(last))
+        })
     }
 
     async fn put_page(
@@ -316,21 +451,21 @@ impl Storage for LocalFileStorage {
                 PAGE_SIZE
             )));
         }
-        let mut g = self.inner.lock().unwrap();
-        check_fence(&g, token)?;
-
         let mut payload = Vec::with_capacity(8 + PAGE_SIZE);
         payload.extend_from_slice(&page_id.0.to_le_bytes());
         payload.extend_from_slice(image);
-        g.append_frame(T_PAGE, &payload)?;
+        self.locked(|g| {
+            check_fence(g, token)?;
+            g.append_frame(T_PAGE, &payload)?;
 
-        let lsn = g.next_lsn;
-        g.next_lsn = lsn + 1;
-        g.durable_lsn = lsn;
-        let mut boxed = Box::new([0u8; PAGE_SIZE]);
-        boxed[..image.len()].copy_from_slice(image);
-        g.pages.entry(page_id.0).or_default().push((lsn, boxed));
-        Ok(Lsn(lsn))
+            let lsn = g.next_lsn;
+            g.next_lsn = lsn + 1;
+            g.durable_lsn = lsn;
+            let mut boxed = Box::new([0u8; PAGE_SIZE]);
+            boxed[..image.len()].copy_from_slice(image);
+            g.pages.entry(page_id.0).or_default().push((lsn, boxed));
+            Ok(Lsn(lsn))
+        })
     }
 
     async fn scan_wal(&self, after: Lsn) -> Result<Vec<LogEntry>, StorageError> {
@@ -378,62 +513,101 @@ impl Storage for LocalFileStorage {
     }
 
     async fn acquire_fence(&self, owner: WriterId) -> Result<FenceToken, StorageError> {
-        let mut g = self.inner.lock().unwrap();
-        let new_epoch = g.epoch + 1;
-        g.append_frame(T_FENCE, &new_epoch.to_le_bytes())?;
-        g.epoch = new_epoch;
-        Ok(FenceToken {
-            epoch: new_epoch,
-            owner,
-            lease_until: Instant::now() + FENCE_LEASE,
+        let ttl = self.lease_ttl;
+        self.locked(|g| {
+            // Caught up under the lock, so `g.epoch` is the durable epoch: the
+            // bump fences every prior holder, in this process or another.
+            let new_epoch = g.epoch + 1;
+            g.append_frame(T_FENCE, &new_epoch.to_le_bytes())?;
+            g.epoch = new_epoch;
+            let _ = self.write_lease(new_epoch, owner.0, now_ms() + ttl.as_millis() as u64);
+            Ok(FenceToken {
+                epoch: new_epoch,
+                owner,
+                lease_until: Instant::now() + ttl,
+            })
         })
     }
 
     async fn renew_fence(&self, token: &FenceToken) -> Result<FenceToken, StorageError> {
-        let g = self.inner.lock().unwrap();
-        if token.epoch != g.epoch {
-            return Err(StorageError::Fenced {
-                held: token.epoch,
-                current: g.epoch,
-            });
-        }
-        Ok(FenceToken {
-            epoch: token.epoch,
-            owner: token.owner,
-            lease_until: Instant::now() + FENCE_LEASE,
+        let ttl = self.lease_ttl;
+        self.locked(|g| {
+            check_fence(g, token)?;
+            self.write_lease(
+                token.epoch,
+                token.owner.0,
+                now_ms() + ttl.as_millis() as u64,
+            )?;
+            Ok(FenceToken {
+                epoch: token.epoch,
+                owner: token.owner,
+                lease_until: Instant::now() + ttl,
+            })
         })
     }
 
-    async fn release_fence(&self, _token: FenceToken) -> Result<(), StorageError> {
-        // The next acquire bumps the epoch regardless, so release is a no-op here
-        // (idempotent). A future revision MAY persist a release marker.
-        Ok(())
+    async fn release_fence(&self, token: FenceToken) -> Result<(), StorageError> {
+        // Clean handoff: stamp the lease expired while KEEPING the epoch, so a
+        // waiting peer sees the slot free immediately; the released token can
+        // never re-pass the fence (a fresh acquire still bumps the epoch).
+        // Best-effort and idempotent: if we've been fenced, nothing to do.
+        if self.lease_file.is_none() {
+            return Ok(());
+        }
+        self.locked(|g| {
+            if token.epoch == g.epoch {
+                let _ = self.write_lease(token.epoch, token.owner.0, 0);
+            }
+            Ok(())
+        })
+    }
+
+    async fn fence_status(&self) -> Result<Option<crate::LeaseInfo>, StorageError> {
+        if self.lease_file.is_none() {
+            return Ok(None);
+        }
+        self.locked(|g| {
+            if g.epoch == 0 {
+                return Ok(None);
+            }
+            Ok(Some(match self.read_lease() {
+                Some(l) if l.epoch == g.epoch => l,
+                // No (or a stale) liveness stamp for the current epoch — e.g. a
+                // file written before #141: liveness unknown, so not live.
+                _ => crate::LeaseInfo {
+                    epoch: g.epoch,
+                    owner: WriterId(0),
+                    expires_at_ms: 0,
+                },
+            }))
+        })
     }
 
     async fn create_branch(&self, _name: &str, base_lsn: Lsn) -> Result<BranchId, StorageError> {
-        let mut g = self.inner.lock().unwrap();
-        if base_lsn.0 < g.retention_floor {
-            return Err(StorageError::NotFound(format!(
-                "base lsn {} below PITR floor {}",
-                base_lsn.0, g.retention_floor
-            )));
-        }
-        let id = g.next_branch_id;
-        // Pointer frame: id | base_lsn | parent (ROOT for branches off this line).
-        let mut payload = Vec::with_capacity(24);
-        payload.extend_from_slice(&id.to_le_bytes());
-        payload.extend_from_slice(&base_lsn.0.to_le_bytes());
-        payload.extend_from_slice(&BranchId::ROOT.0.to_le_bytes());
-        g.append_frame(T_BRANCH, &payload)?;
-        g.next_branch_id += 1;
-        let bref = BranchRef {
-            id: BranchId(id),
-            parent: BranchId::ROOT,
-            base_lsn,
-            head_lsn: base_lsn,
-        };
-        g.branches.insert(id, bref);
-        Ok(BranchId(id))
+        self.locked(|g| {
+            if base_lsn.0 < g.retention_floor {
+                return Err(StorageError::NotFound(format!(
+                    "base lsn {} below PITR floor {}",
+                    base_lsn.0, g.retention_floor
+                )));
+            }
+            let id = g.next_branch_id;
+            // Pointer frame: id | base_lsn | parent (ROOT for branches off this line).
+            let mut payload = Vec::with_capacity(24);
+            payload.extend_from_slice(&id.to_le_bytes());
+            payload.extend_from_slice(&base_lsn.0.to_le_bytes());
+            payload.extend_from_slice(&BranchId::ROOT.0.to_le_bytes());
+            g.append_frame(T_BRANCH, &payload)?;
+            g.next_branch_id += 1;
+            let bref = BranchRef {
+                id: BranchId(id),
+                parent: BranchId::ROOT,
+                base_lsn,
+                head_lsn: base_lsn,
+            };
+            g.branches.insert(id, bref);
+            Ok(BranchId(id))
+        })
     }
 
     async fn resolve_branch(&self, branch: BranchId) -> Result<BranchRef, StorageError> {
@@ -460,8 +634,7 @@ impl Storage for LocalFileStorage {
     }
 
     async fn delete_branch(&self, branch: BranchId) -> Result<(), StorageError> {
-        {
-            let mut g = self.inner.lock().unwrap();
+        self.locked(|g| {
             if !g.branches.contains_key(&branch.0) {
                 return Err(StorageError::NotFound(format!("branch {}", branch.0)));
             }
@@ -474,25 +647,30 @@ impl Storage for LocalFileStorage {
             // Append a tombstone (the log is append-only) and drop from the map.
             g.append_frame(T_BRANCH_DEL, &branch.0.to_le_bytes())?;
             g.branches.remove(&branch.0);
-        }
-        // Reclaim the branch's diverged data: its single sibling overlay file.
+            Ok(())
+        })?;
+        // Reclaim the branch's diverged data: its sibling overlay file (and the
+        // overlay's lease sidecar, #141).
         let mut p = self.path.clone().into_os_string();
         p.push(format!(".branch-{}", branch.0));
-        let _ = std::fs::remove_file(std::path::PathBuf::from(p));
+        let overlay = std::path::PathBuf::from(p);
+        let _ = std::fs::remove_file(lease_sidecar(&overlay));
+        let _ = std::fs::remove_file(overlay);
         Ok(())
     }
 
     async fn set_retention_floor(&self, lsn: Lsn) -> Result<(), StorageError> {
-        let mut g = self.inner.lock().unwrap();
-        if lsn.0 < g.retention_floor {
-            return Err(StorageError::Invalid(format!(
-                "retention floor must move forward: {} < {}",
-                lsn.0, g.retention_floor
-            )));
-        }
-        g.append_frame(T_RETENTION, &lsn.0.to_le_bytes())?;
-        g.retention_floor = lsn.0;
-        Ok(())
+        self.locked(|g| {
+            if lsn.0 < g.retention_floor {
+                return Err(StorageError::Invalid(format!(
+                    "retention floor must move forward: {} < {}",
+                    lsn.0, g.retention_floor
+                )));
+            }
+            g.append_frame(T_RETENTION, &lsn.0.to_le_bytes())?;
+            g.retention_floor = lsn.0;
+            Ok(())
+        })
     }
 
     async fn pitr_floor(&self) -> Result<Lsn, StorageError> {
