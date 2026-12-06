@@ -34,6 +34,7 @@ mod group_commit;
 mod json;
 mod lex;
 mod readonly;
+mod reflect;
 mod session;
 mod sql;
 mod store;
@@ -53,6 +54,7 @@ pub use decimal::Decimal;
 pub use erasure::{ExpiredBranches, PurgeHorizon, PurgeOptions, PurgeReport};
 pub use error::{EngineError, EngineStatus, Result};
 pub use exec::ResultSet;
+pub use reflect::{CatalogConstraints, CatalogIndex, CatalogView};
 pub use value::{ColumnType, Value};
 pub use vector::{IndexParams, Metric};
 

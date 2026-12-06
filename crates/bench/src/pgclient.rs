@@ -64,21 +64,28 @@ impl PgClient {
     /// Connect to `addr` (`host:port`) and complete the protocol-3.0 startup
     /// handshake (cleartext, trust auth — the server's supported subset).
     pub fn connect(addr: &str) -> io::Result<PgClient> {
+        PgClient::connect_as(addr, "bench", "bench")
+    }
+
+    /// [`PgClient::connect`] with an explicit startup `user` / `database` (trust
+    /// auth only) — so the management CLI can also read a stock PostgreSQL, e.g.
+    /// `twilldb db checksum postgres://app@host/db` to verify a restore (#140).
+    pub fn connect_as(addr: &str, user: &str, database: &str) -> io::Result<PgClient> {
         let stream = TcpStream::connect(addr)?;
         stream.set_nodelay(true).ok();
         // A generous read timeout so a wedged server fails the run loudly rather
         // than hanging the benchmark forever.
         stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
         let mut c = PgClient { stream };
-        c.startup()?;
+        c.startup(user, database)?;
         Ok(c)
     }
 
-    fn startup(&mut self) -> io::Result<()> {
+    fn startup(&mut self, user: &str, database: &str) -> io::Result<()> {
         // StartupMessage: protocol 3.0, then NUL-terminated key/value pairs.
         let mut body = Vec::new();
         body.extend_from_slice(&196608i32.to_be_bytes());
-        for (k, v) in [("user", "bench"), ("database", "bench")] {
+        for (k, v) in [("user", user), ("database", database)] {
             body.extend_from_slice(k.as_bytes());
             body.push(0);
             body.extend_from_slice(v.as_bytes());

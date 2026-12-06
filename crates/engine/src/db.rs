@@ -402,6 +402,11 @@ impl Database {
         self.store.read().unwrap().table_schemas()
     }
 
+    /// Run `f` under a read lock of the shared store (#140 dump reflection).
+    pub(crate) fn with_store<R>(&self, f: impl FnOnce(&Store) -> R) -> R {
+        f(&self.store.read().unwrap())
+    }
+
     /// Group-commit counters `(durable_appends, commits)`. Under concurrency
     /// `commits > durable_appends` means transactions coalesced into shared
     /// durable appends (the W1 lever; spec 09 Experiment 2). An observability
@@ -613,6 +618,7 @@ pub(crate) fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
         // than aborting recovery).
         WalOp::CreateView { name, sql } => {
             if let Ok((crate::sql::Stmt::CreateView { query, .. }, _)) = crate::sql::parse(&sql) {
+                store.set_view_sql(&name, &sql);
                 store.replay_create_view(name, *query);
             }
         }

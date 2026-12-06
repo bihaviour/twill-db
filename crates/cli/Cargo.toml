@@ -34,12 +34,16 @@ path = "src/lib.rs"
 # Milestone 3 adds the `postgres://` transport, which reuses `twill-bench`'s
 # hand-rolled, dependency-free pgwire client (`pgclient`) rather than adding a new
 # third-party dependency — so the `manage` build stays as auditable as before.
-manage = ["dep:engine", "dep:twill-server", "dep:twill-bench"]
+# `dump --out gs://…` / `restore … gs://…` (#140) write and read the backup
+# through the storage crate's object client seam (a workspace crate the engine
+# already links — no new third-party dependency).
+manage = ["dep:engine", "dep:twill-server", "dep:twill-bench", "dep:twill-storage"]
 
 [dependencies]
 # Only pulled in by the `manage` feature; the default scaffolder links nothing.
 engine = { package = "twill-engine", path = "../engine", optional = true }
 twill-server = { path = "../server", optional = true }
+twill-storage = { path = "../storage", optional = true }
 # Reused for its `pgclient` (the pgwire transport) only; no new third-party dep.
 twill-bench = { path = "../bench", optional = true }
 
@@ -53,4 +57,9 @@ twill-server = { path = "../server" }
 [[test]]
 name = "manage"
 path = "tests/manage.rs"
+required-features = ["manage"]
+
+[[test]]
+name = "dump"
+path = "tests/dump.rs"
 required-features = ["manage"]

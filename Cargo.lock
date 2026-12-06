@@ -120,6 +120,7 @@ dependencies = [
  "twill-bench",
  "twill-engine",
  "twill-server",
+ "twill-storage",
 ]
 
 [[package]]

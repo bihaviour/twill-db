@@ -265,10 +265,20 @@ impl Connection {
 
     /// Every table schema this connection can see: its own uncommitted DDL
     /// overlay inside a DDL transaction (#136), else the shared catalog.
-    fn schemas(&self) -> Vec<crate::catalog::TableSchema> {
+    pub(crate) fn schemas(&self) -> Vec<crate::catalog::TableSchema> {
         match self.txn.as_ref().and_then(|t| t.ddl.as_ref()) {
             Some(ov) => ov.store.table_schemas(),
             None => self.db.catalog(),
+        }
+    }
+
+    /// Run `f` over the store this connection's catalog reads see: its own DDL
+    /// overlay inside a DDL transaction (#136), else the shared store. Used by
+    /// the #140 dump reflection (`reflect.rs`) for views and indexes.
+    pub(crate) fn with_visible_store<R>(&self, f: impl FnOnce(&crate::store::Store) -> R) -> R {
+        match self.txn.as_ref().and_then(|t| t.ddl.as_ref()) {
+            Some(ov) => f(&ov.store),
+            None => self.db.with_store(f),
         }
     }
 
