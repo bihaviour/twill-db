@@ -71,12 +71,14 @@ impl WireConn {
     }
 
     /// Reflect the index list over the wire (`twill.indexes`, #134). A server
-    /// predating the surface errors; that reads as "no indexes" so `schema
-    /// dump` still emits the tables.
+    /// predating the surface answers it like any unknown `SHOW` (one empty
+    /// setting column), which reads as "no indexes" so `schema dump` still emits
+    /// the tables; a real error (connection, auth) is reported, never hidden.
     pub fn indexes(&mut self) -> Result<Vec<engine::CatalogIndex>, String> {
-        let Ok(r) = self.run("SHOW twill.indexes") else {
+        let r = self.run("SHOW twill.indexes")?;
+        if r.columns.len() < 7 {
             return Ok(Vec::new());
-        };
+        }
         Ok(r.rows
             .iter()
             .map(|row| engine::CatalogIndex {

@@ -175,16 +175,32 @@ pub enum InsertSource {
 pub enum OnConflict {
     /// Default: a clash is a `UNIQUE` constraint violation.
     Error,
-    /// `ON CONFLICT … DO NOTHING` / `INSERT OR IGNORE`: skip the clashing row.
-    Nothing,
-    /// `ON CONFLICT … DO UPDATE SET …`: update the existing row. `excluded.<col>`
-    /// in an assignment refers to the row proposed for insertion.
+    /// `ON CONFLICT [target] DO NOTHING` / `INSERT OR IGNORE`: skip a row that
+    /// clashes on the target's unique key (any unique key when untargeted).
+    Nothing { target: ConflictTarget },
+    /// `ON CONFLICT [target] DO UPDATE SET …`: update the row holding the
+    /// target's key (the primary key when untargeted). `excluded.<col>` in an
+    /// assignment refers to the row proposed for insertion.
     Update {
+        target: ConflictTarget,
         sets: Vec<(String, Expr)>,
         filter: Option<Expr>,
     },
     /// `INSERT OR REPLACE`: replace the existing row wholesale with the new one.
     Replace,
+}
+
+/// The arbiter named by `ON CONFLICT …` (#134): which unique key's clash the
+/// action resolves. A clash on any *other* unique key is still a 23505 error.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConflictTarget {
+    /// No target: `DO NOTHING` arbitrates every unique key (and `INSERT OR
+    /// IGNORE` maps here); `DO UPDATE` keys on the primary key.
+    Any,
+    /// `ON CONFLICT (col, …)`: the unique key over exactly these columns.
+    Columns(Vec<String>),
+    /// `ON CONFLICT ON CONSTRAINT name`: a constraint (or unique index) by name.
+    Constraint(String),
 }
 
 #[derive(Debug)]
@@ -1917,7 +1933,9 @@ impl Parser {
             if self.eat_kw("replace") {
                 on_conflict = OnConflict::Replace;
             } else if self.eat_kw("ignore") {
-                on_conflict = OnConflict::Nothing;
+                on_conflict = OnConflict::Nothing {
+                    target: ConflictTarget::Any,
+                };
             } else {
                 let _ = self.eat_kw("abort") || self.eat_kw("fail") || self.eat_kw("rollback");
             }
@@ -1979,20 +1997,21 @@ impl Parser {
         Ok(InsertSource::Values(rows))
     }
 
-    /// Parse the action after `ON CONFLICT`: an optional conflict target
-    /// `(col, …)` (accepted, not used — the engine keys on the primary key),
-    /// then `DO NOTHING` or `DO UPDATE SET … [WHERE …]`.
+    /// Parse the action after `ON CONFLICT`: an optional conflict target —
+    /// `(col, …)` or `ON CONSTRAINT name`, the arbiter the action resolves
+    /// (#134) — then `DO NOTHING` or `DO UPDATE SET … [WHERE …]`.
     fn on_conflict_action(&mut self) -> Result<OnConflict> {
-        if self.peek() == &Tok::LParen {
-            let _ = self.paren_ident_list()?; // conflict target columns
+        let target = if self.peek() == &Tok::LParen {
+            ConflictTarget::Columns(self.paren_ident_list()?)
         } else if self.eat_kw("on") {
-            // `ON CONSTRAINT <name>` target form.
             self.expect_kw("constraint")?;
-            let _ = self.ident()?;
-        }
+            ConflictTarget::Constraint(self.ident()?)
+        } else {
+            ConflictTarget::Any
+        };
         self.expect_kw("do")?;
         if self.eat_kw("nothing") {
-            return Ok(OnConflict::Nothing);
+            return Ok(OnConflict::Nothing { target });
         }
         self.expect_kw("update")?;
         self.expect_kw("set")?;
@@ -2002,7 +2021,11 @@ impl Parser {
         } else {
             None
         };
-        Ok(OnConflict::Update { sets, filter })
+        Ok(OnConflict::Update {
+            target,
+            sets,
+            filter,
+        })
     }
 
     /// A comma-separated `col = expr` assignment list (shared by `UPDATE SET`

@@ -489,6 +489,11 @@ impl BtreeIndex {
         off
     }
 
+    /// Column positions of the key parts when every part is a plain column.
+    pub(crate) fn plain_cols(&self) -> Option<Vec<usize>> {
+        self.cols.iter().copied().collect()
+    }
+
     /// `CREATE INDEX` text reconstructed from the (possibly renamed) definition,
     /// falling back to the original text if an expression cannot be rendered.
     pub fn ddl(&self) -> String {
@@ -540,6 +545,11 @@ fn is_volatile(name: &str) -> bool {
         )
 }
 
+/// A `'now'` string argument (the SQLite date functions' "current time").
+fn is_now_literal(e: &Expr) -> bool {
+    matches!(e, Expr::Str(s) if s.trim().eq_ignore_ascii_case("now"))
+}
+
 /// Validate an index key / predicate expression against the table schema.
 fn validate_expr(e: &Expr, schema: &TableSchema, what: &str) -> Result<()> {
     let mut err: Option<EngineError> = None;
@@ -554,6 +564,10 @@ fn validate_expr(e: &Expr, schema: &TableSchema, what: &str) -> Result<()> {
                 .then(|| format!("no such column: {}.{c}", schema.name)),
             Expr::Func { name, .. } if is_volatile(name) => Some(format!(
                 "functions in an index {what} must be immutable; {name}() is not"
+            )),
+            // SQLite-style `date('now')` / `datetime('now', …)` read the clock.
+            Expr::Func { name, args } if args.iter().any(is_now_literal) => Some(format!(
+                "functions in an index {what} must be immutable; {name}('now') reads the clock"
             )),
             Expr::Param(_) => Some(format!("an index {what} cannot contain a parameter")),
             Expr::Aggregate { .. }
@@ -1036,6 +1050,61 @@ fn key_holders(
     (live, pending)
 }
 
+/// Every live version (visible to `owner`, not in `exclude`) holding one of
+/// `row`'s keys in a user `CREATE UNIQUE INDEX` on `table`, as `(index name,
+/// vid)` — the upsert arbiter lookup (#134). Another in-flight writer's pending
+/// insert of such a key is a retryable conflict.
+pub(crate) fn unique_index_holders(
+    store: &Store,
+    table: &str,
+    row: &[Value],
+    exclude: &HashSet<u64>,
+    owner: u64,
+) -> Result<Vec<(String, u64)>> {
+    let mut out = Vec::new();
+    let Some(t) = store.table(table) else {
+        return Ok(out);
+    };
+    for ix in store.btrees_on(table) {
+        if !ix.def.unique || ix.def.origin != BtreeOrigin::User {
+            continue;
+        }
+        let bytes = match ix.row_key(&t.schema, row) {
+            RowKey::Key {
+                bytes,
+                has_null: false,
+                ..
+            } => bytes,
+            RowKey::Unkeyed => return Err(unkeyable(ix)),
+            _ => continue,
+        };
+        for vid in ix.exact(&bytes) {
+            let Some(v) = t.version(vid).filter(|_| !exclude.contains(&vid)) else {
+                continue;
+            };
+            if !matches!(ix.row_key(&t.schema, &v.values), RowKey::Key { bytes: b, .. } if b == bytes)
+            {
+                continue;
+            }
+            if v.visible_to_writer(store.committed_lsn, owner) {
+                out.push((ix.def.name.clone(), vid));
+            } else if v.create_lsn == PENDING && v.owner != owner && v.delete_lsn == 0 {
+                return Err(unique_race(table, &ix.def.name));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A row whose unique-index key (or partial predicate) fails to evaluate cannot
+/// be checked for uniqueness, so the write is refused (as Postgres errors).
+fn unkeyable(ix: &BtreeIndex) -> EngineError {
+    EngineError::sql(format!(
+        "cannot evaluate the key of unique index {} on {} for this row",
+        ix.def.name, ix.def.table
+    ))
+}
+
 /// The retryable conflict for a unique key a concurrent writer is inserting.
 pub(crate) fn unique_race(table: &str, what: &str) -> EngineError {
     EngineError::new(
@@ -1067,13 +1136,14 @@ pub(crate) fn check_unique_indexes(
         }
         let mut batch: HashSet<Vec<u8>> = HashSet::new();
         for row in new_rows {
-            let RowKey::Key {
-                bytes,
-                has_null: false,
-                ..
-            } = ix.row_key(&t.schema, row)
-            else {
-                continue;
+            let bytes = match ix.row_key(&t.schema, row) {
+                RowKey::Key {
+                    bytes,
+                    has_null: false,
+                    ..
+                } => bytes,
+                RowKey::Unkeyed => return Err(unkeyable(ix)),
+                _ => continue,
             };
             let (live, pending) = key_holders(store, t, ix, &bytes, exclude, owner);
             if pending {
@@ -1886,6 +1956,79 @@ fn references_column(e: &Expr, col: &str) -> bool {
     hit
 }
 
+/// Words the parser treats as keywords somewhere an identifier can appear; a
+/// rendered name equal to one is quoted. Over-quoting is harmless.
+fn is_keyword(s: &str) -> bool {
+    const KW: &[&str] = &[
+        "all",
+        "and",
+        "as",
+        "asc",
+        "between",
+        "by",
+        "case",
+        "check",
+        "constraint",
+        "create",
+        "cross",
+        "default",
+        "delete",
+        "desc",
+        "distinct",
+        "do",
+        "else",
+        "end",
+        "except",
+        "exists",
+        "false",
+        "foreign",
+        "from",
+        "full",
+        "group",
+        "having",
+        "ilike",
+        "in",
+        "index",
+        "inner",
+        "insert",
+        "intersect",
+        "into",
+        "is",
+        "join",
+        "key",
+        "left",
+        "like",
+        "limit",
+        "not",
+        "null",
+        "nulls",
+        "offset",
+        "on",
+        "or",
+        "order",
+        "outer",
+        "primary",
+        "references",
+        "returning",
+        "right",
+        "select",
+        "set",
+        "table",
+        "then",
+        "true",
+        "union",
+        "unique",
+        "update",
+        "using",
+        "values",
+        "when",
+        "where",
+        "window",
+        "with",
+    ];
+    KW.contains(&s)
+}
+
 /// Quote an identifier when it would not survive the lexer unquoted.
 fn ident(s: &str) -> String {
     let plain = s
@@ -1894,7 +2037,7 @@ fn ident(s: &str) -> String {
         .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
         && s.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if plain {
+    if plain && !is_keyword(s) {
         s.to_string()
     } else {
         format!("\"{}\"", s.replace('"', "\"\""))

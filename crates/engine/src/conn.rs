@@ -188,30 +188,8 @@ fn explain_result(stmt: &Stmt, access: Option<String>) -> ResultSet {
 
 /// The single-table access path line for `EXPLAIN` (`None` for other shapes).
 fn explain_access(store: &crate::store::Store, stmt: &Stmt, params: &[Value]) -> Option<String> {
-    use crate::sql::FromClause;
     let (table, filter, order, has_limit) = match stmt {
-        Stmt::Select(sel) => match &sel.from {
-            Some(FromClause::Table { name, .. })
-                if store.table(name).is_some()
-                    && sel.set_ops.is_empty()
-                    && sel.with.is_empty()
-                    && !sel.distinct =>
-            {
-                let aggregated = !sel.group_by.is_empty() || sel.having.is_some();
-                let order = if aggregated {
-                    Vec::new()
-                } else {
-                    sel.order_by.clone()
-                };
-                (
-                    name.as_str(),
-                    sel.filter.as_ref(),
-                    order,
-                    sel.limit.is_some(),
-                )
-            }
-            _ => return None,
-        },
+        Stmt::Select(sel) => crate::exec::select_access_inputs(store, sel)?,
         Stmt::Update {
             table,
             filter,
