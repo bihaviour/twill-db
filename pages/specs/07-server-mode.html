@@ -141,7 +141,7 @@ S: ReadyForQuery    'T'    (still in a transaction)</code></pre>
 <dt>Parse</dt>
 <dd>Compile SQL text into a named or unnamed prepared statement; optionally declare parameter OID types. Maps to engine parse/plan, cached by statement name for the connection lifetime.</dd>
 <dt>Bind</dt>
-<dd>Bind parameter values (text or binary format) to a prepared statement, producing a portal; specify per-column result formats (text/binary).</dd>
+<dd>Bind parameter values (text or binary format) to a prepared statement, producing a portal; specify per-column result formats (text/binary). A parameter whose type the client declared in <code>Parse</code> is decoded <em>as that type</em> (<code>bool</code>, <code>int2/4/8</code>, <code>float4/8</code>, exact <code>numeric</code>, <code>text</code>/<code>varchar</code>/<code>bpchar</code>/<code>name</code>, <code>json</code>/<code>jsonb</code>, <code>uuid</code>, <code>bytea</code>), with Postgres' errors when it does not fit: <code>22P03</code> for a malformed binary payload, <code>22P02</code>/<code>22003</code> for bad or out-of-range text. An undeclared parameter (OID 0) keeps the untyped inference: integer, then real/exact numeric, else text (<code>crates/server/src/params.rs</code>, #157).</dd>
 <dt>Describe</dt>
 <dd>Request the <code>RowDescription</code> (for a portal) or <code>ParameterDescription</code>+<code>RowDescription</code> (for a statement) without executing.</dd>
 <dt>Execute</dt>

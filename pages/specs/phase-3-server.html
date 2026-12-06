@@ -42,7 +42,7 @@
 <tr><td>Protocol 3.0 startup, SSL/GSS probe handling, trust auth</td><td><code>session.rs::serve</code></td></tr>
 <tr><td>Simple query protocol (<code>Query</code>)</td><td><code>session.rs::simple_query</code></td></tr>
 <tr><td>Extended query protocol (<code>Parse</code>/<code>Bind</code>/<code>Describe</code>/<code>Execute</code>/<code>Sync</code>/<code>Close</code>)</td><td><code>session.rs</code></td></tr>
-<tr><td>Text <strong>and</strong> binary parameter/result formats</td><td><code>types.rs</code> (<code>encode_value</code>/<code>decode_param</code>)</td></tr>
+<tr><td>Text <strong>and</strong> binary parameter/result formats</td><td><code>types.rs</code> (<code>encode_value</code>/<code>decode_param</code>); declared-OID parameter decoding in <code>params.rs</code> (#157)</td></tr>
 <tr><td>Field-tagged <code>ErrorResponse</code> with SQLSTATEs (incl. a defined code for fenced/serialization)</td><td><code>session.rs::describe_error</code></td></tr>
 <tr><td>Connect-time introspection answers (<code>version()</code>, <code>SHOW</code>, <code>current_*</code>, <code>SET</code>)</td><td><code>introspect.rs</code></td></tr>
 <tr><td>Hand-rolled wire codec (no new dependencies)</td><td><code>protocol.rs</code></td></tr>
