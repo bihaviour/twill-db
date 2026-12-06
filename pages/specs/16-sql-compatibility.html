@@ -54,7 +54,7 @@
 <tr><td><strong>✅ Supported</strong></td><td>Parses and executes today, with the documented semantics.</td></tr>
 <tr><td><strong>◑ Partial</strong></td><td>A subset works; notable limits called out.</td></tr>
 <tr><td><strong>↻ Map by rewrite</strong></td><td>Not native, but expressible in the supported subset by a mechanical client- or shim-side rewrite (no engine change required).</td></tr>
-<tr><td><strong>⊕ Proposed</strong></td><td>Out today; targeted by a named Phase&nbsp;6 stage below.</td></tr>
+<tr><td><strong>⊕ Proposed</strong></td><td>Out today; targeted by a named Phase&nbsp;6 stage below, or by a tracked issue (for example the <a href="#drop-in">Postgres drop-in epic #164</a>).</td></tr>
 <tr><td><strong>✗ Out of scope</strong></td><td>Deliberately excluded (OLAP-shaped, server-admin, or extensibility surface that conflicts with the engine's design); kept rejected.</td></tr>
 </tbody>
 </table>
@@ -201,12 +201,16 @@
 <tr><td><code>BEGIN [TRANSACTION|WORK|DEFERRED]</code>, <code>START TRANSACTION</code></td><td>✅</td><td>—</td></tr>
 <tr><td><code>COMMIT</code>, <code>ROLLBACK</code> (<code>[TRANSACTION|WORK]</code>)</td><td>✅</td><td>—</td></tr>
 <tr><td>Snapshot isolation (the only level)</td><td>✅</td><td>Single-writer, first-committer-wins; equivalent to PG <code>REPEATABLE READ</code>/SI.</td></tr>
-<tr><td><code>SET TRANSACTION ISOLATION LEVEL …</code></td><td>✅ (6E)</td><td>Accepted no-op (the engine runs one snapshot-isolation mode).</td></tr>
+<tr><td><code>SET TRANSACTION ISOLATION LEVEL …</code>, <code>BEGIN ISOLATION LEVEL …</code></td><td>◑ (6E) → ⊕ (#171)</td><td>Today an accepted no-op pinned to SI. <strong>Decided (#171):</strong> <code>REPEATABLE READ</code> = SI; <code>SERIALIZABLE</code> becomes true serializability (commit-time read-set validation, <code>40001</code> on conflict) and is never silently downgraded; <code>READ COMMITTED</code> runs as SI, a documented difference. See <a href="02-engine-core.html#isolation-levels">spec 02 §Isolation levels</a>.</td></tr>
+<tr><td><code>READ ONLY</code> / <code>READ WRITE</code> transaction modes, <code>default_transaction_read_only</code></td><td>◑ → ⊕ (#171)</td><td>Today parsed and ignored. <strong>Decided:</strong> enforced — any write or DDL inside a read-only transaction fails with <code>25006</code>.</td></tr>
+<tr><td><code>SELECT … FOR UPDATE</code> / <code>FOR NO KEY UPDATE</code> / <code>FOR SHARE</code> / <code>FOR KEY SHARE</code> [<code>NOWAIT</code> | <code>SKIP LOCKED</code>]</td><td>⊕ (#170)</td><td><strong>Decided:</strong> Postgres semantics. A conflicting locker <em>waits</em> for the holder (bounded by <code>lock_timeout</code> → <code>55P03</code>; a deadlock → <code>40P01</code>), then fails with <code>40001</code> only if the holder committed a change its snapshot cannot see — exactly PG <code>REPEATABLE READ</code>. <code>NOWAIT</code> → <code>55P03</code> at once; <code>SKIP LOCKED</code> omits locked rows. See <a href="02-engine-core.html#row-locks">spec 02 §Row locks</a>.</td></tr>
+<tr><td>Advisory locks (<code>pg_advisory_lock</code>, <code>pg_try_advisory_lock</code>, <code>pg_advisory_xact_lock</code>, <code>pg_advisory_unlock[_all]</code>), <code>LOCK TABLE</code></td><td>⊕ (#170)</td><td>Session- and transaction-scoped, in memory on the shared <code>Database</code>, using the same wait / timeout / deadlock machinery as row locks. Migration tools (Prisma Migrate, Flyway, golang-migrate) take one before migrating.</td></tr>
+<tr><td>Query cancel (<code>CancelRequest</code>), <code>statement_timeout</code>, <code>idle_in_transaction_session_timeout</code></td><td>⊕ (#171)</td><td>Today <code>CancelRequest</code> is dropped and the timeouts are accepted no-ops. Planned: a per-connection cancel flag checked in executor loops → <code>57014</code>, with no thread in the engine core.</td></tr>
 <tr><td><code>SAVEPOINT</code> / <code>RELEASE</code> / <code>ROLLBACK TO</code></td><td>✅ (6D)</td><td>Partial rollback over the in-flight writer's pending set (and buffered WAL); no durable change. After DDL (#136) a savepoint also snapshots the transaction's copy-on-write catalog overlay, so <code>ROLLBACK TO</code> undoes later DDL too.</td></tr>
 <tr><td>DDL inside <code>BEGIN … COMMIT</code> (transactional DDL)</td><td>✅ (#136)</td><td>All DDL kinds; private until commit, one WAL batch + one commit marker, rolls back with DML. Schema first-committer-wins → <code>40001</code>. Over pgwire, psql-style <code>BEGIN; CREATE …; COMMIT;</code> works.</td></tr>
 <tr><td><code>SET</code>/<code>SHOW</code> (GUCs), <code>SET search_path</code>, <code>PRAGMA</code> (SQLite)</td><td>✅ (6E)</td><td><code>SET</code>/<code>PRAGMA</code> accepted no-ops; <code>SHOW name</code> returns a one-row result.</td></tr>
 <tr><td><code>EXPLAIN</code> / <code>EXPLAIN ANALYZE</code></td><td>✅ (6E)</td><td>Returns a single-line plan description (one strategy per shape).</td></tr>
-<tr><td><code>VACUUM</code>, <code>ANALYZE</code>, <code>ATTACH</code>/<code>DETACH</code> (SQLite), <code>LISTEN</code>/<code>NOTIFY</code> (PG)</td><td>✅ / ✗</td><td><code>VACUUM</code>/<code>ANALYZE</code> accepted no-ops (6E). <code>ATTACH</code> conflicts with the URL-scheme backend model; <code>LISTEN/NOTIFY</code> out of scope.</td></tr>
+<tr><td><code>VACUUM</code>, <code>ANALYZE</code>, <code>ATTACH</code>/<code>DETACH</code> (SQLite), <code>LISTEN</code>/<code>NOTIFY</code> (PG)</td><td>✅ / ✗</td><td><code>VACUUM</code>/<code>ANALYZE</code> accepted no-ops (6E). <code>ATTACH</code> conflicts with the URL-scheme backend model; <code>LISTEN/NOTIFY</code> out of scope. Server mode currently acks <code>LISTEN</code> without ever delivering; #171 replaces that with a clear <code>0A000</code> (or real in-process delivery), per this spec's never-silently-swallow rule.</td></tr>
 </tbody>
 </table>
 </div>
@@ -320,6 +324,44 @@
 <li><code>RANGE</code> value-offset frames resolve each bound by binary search over the partition (sorted on its single key): the bound value is the current key ∓ the offset (direction-aware for <code>DESC</code>), computed with the engine's own arithmetic, so integer, real, <code>NUMERIC</code> and date/time + interval keys all work; a NULL key frames only its NULL peers. Frame-shape errors are <code>42P20</code>; a negative offset is <code>22013</code>; <code>nth_value(x, n ≤ 0)</code> is <code>22016</code>.</li>
 <li>Follow-ups: <code>GROUPS</code> frames, <code>EXCLUDE</code>, <code>FILTER (WHERE …)</code> on window aggregates, <code>string_agg</code>/<code>json_agg</code> as windows, and a shared-sort optimisation when several windows use the same spec.</li>
 </ul>
+</section>
+
+<section id="drop-in">
+<h2>Postgres drop-in compatibility — epic #164 <span class="badge badge-status status-draft">Planned</span></h2>
+<p><span class="pill blue">frontend + server boundary</span> <span class="pill green">seam unchanged</span> The goal is that an app running on Cloud SQL for PostgreSQL moves to Twill DB with its existing driver, ORM, migrations and <code>pg_dump</code> export, and no code changes for the common OLTP surface. Phase&nbsp;6 and epic #132 built the SQL surface; this epic closes what a Postgres user hits in the first hour — restoring a dump, running <code>prisma migrate</code>, getting correctly typed values back — measured by a real-client harness (#165) rather than claimed.</p>
+<p><strong>Strategy: accept-and-map, not "become Postgres".</strong> The deliberate non-goals below stay. The epic accepts the patterns Postgres tools actually emit and maps them onto Twill's model (<code>public.t</code> → <code>t</code>; a sequence owned by a column → that column's AUTOINCREMENT counter), and rejects everything else with a clear SQLSTATE — the same never-silently-swallow rule 6E follows.</p>
+
+<h3>Design decisions</h3>
+<div class="table-wrap">
+<table>
+<thead><tr><th>#</th><th>Decision</th><th>Status</th><th>Rule</th></tr></thead>
+<tbody>
+<tr><td>D1</td><td>Schemas</td><td>Proposed (#167)</td><td><code>public</code> only: qualified names and <code>search_path</code> accepted and mapped; any other schema fails with <code>3F000</code>. <code>CREATE SCHEMA</code> stays out except the <code>public</code> no-op.</td></tr>
+<tr><td>D2</td><td>Sequences</td><td>Proposed (#168)</td><td><code>IDENTITY</code> columns and sequences <code>OWNED BY</code> (or defaulted into) a column bind to that column's AUTOINCREMENT counter; <code>nextval</code>/<code>currval</code>/<code>setval</code> operate on it and are WAL-logged. Standalone sequences stay ✗ unless the harness shows real apps need them.</td></tr>
+<tr><td>D3</td><td>Arrays</td><td>Proposed (#173)</td><td>Array <em>parameters and literals</em> in <code>= ANY(…)</code> / <code>&lt;&gt; ALL(…)</code> only. Array <em>columns</em> stay ✗.</td></tr>
+<tr><td>D4</td><td>Row locks under snapshot isolation</td><td><strong>Decided 2026-12-06</strong> (#170)</td><td>Wait like Postgres, then decide like PG <code>REPEATABLE READ</code>. See <a href="02-engine-core.html#row-locks">spec 02 §Row locks</a>.</td></tr>
+<tr><td>D5</td><td><code>SERIALIZABLE</code></td><td><strong>Decided 2026-12-06</strong> (#171)</td><td>Real serializability via commit-time read-set validation; never a silent downgrade to SI. See <a href="02-engine-core.html#isolation-levels">spec 02 §Isolation levels</a>.</td></tr>
+<tr><td>D6</td><td>Declared types on the wire</td><td>Proposed (#166)</td><td>Keep the affinity storage model; persist each column's declared type name as an additive catalog fact so the wire reports <code>int2</code>/<code>int4</code>/<code>bool</code>/<code>uuid</code>/<code>json</code> OIDs correctly.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>Invariants</h3>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> leave the <code>Storage</code> trait and the C ABI unmoved; WAL growth is additive catalog facts only, and older WALs replay unchanged.</li>
+<li><span class="req-tag must">MUST</span> keep protocol and catalog glue (<code>COPY</code>, <code>CancelRequest</code>, <code>pg_catalog</code> reflection) in <code>crates/server</code>; only semantics every client path needs (locks, isolation, types, DDL) go into the engine.</li>
+<li><span class="req-tag must-not">MUST NOT</span> accept a semantics-bearing statement it does not honour; reject it with a specific SQLSTATE instead.</li>
+<li><span class="req-tag should">SHOULD</span> justify every addition with a failing scenario on the #165 scoreboard, and remove that scenario from the expected-failure list in the same change.</li>
+</ul>
+
+<h3>Work items</h3>
+<ul>
+<li><strong>#165</strong> real-client compatibility harness and scoreboard (first; sets the baseline)</li>
+<li><strong>#166</strong> wire type fidelity · <strong>#167</strong> <code>public.</code> names, <code>search_path</code>, pg_dump preamble · <strong>#168</strong> <code>IDENTITY</code>, owned sequences, <code>ALTER TABLE … ADD CONSTRAINT</code>/<code>ALTER COLUMN</code>, <code>TRUNCATE</code></li>
+<li><strong>#169</strong> <code>pg_catalog</code>/<code>information_schema</code> reflection · <strong>#170</strong> advisory and row locks · <strong>#171</strong> honest transaction semantics, cancel, timeouts</li>
+<li><strong>#172</strong> <code>COPY</code> in server mode · <strong>#173</strong> <code>= ANY($1)</code>, <code>IS DISTINCT FROM</code>, jsonb operators, <code>uuidv7()</code> · <strong>#174</strong> <code>twilldb import</code>, <code>compat-check</code>, and the Cloud SQL migration guide</li>
+</ul>
+<p>PostgreSQL 19 (GA 2026-11-19) adds little application-facing SQL — SQL/PGQ, <code>FOR PORTION OF</code> and partition <code>MERGE</code>/<code>SPLIT</code> were reverted in beta 4 — so the target is the PG 15–18 surface Cloud SQL apps use today, plus PG 18's <code>uuidv7()</code>.</p>
 </section>
 
 <section>

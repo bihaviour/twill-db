@@ -220,6 +220,10 @@
 </ul>
 
 <h3>Scenario 3 — Bun app + better-auth (embedded) + engine = Cloud Run + bucket</h3>
+<div class="callout warning">
+<p class="callout-title">Status (2026-12-06): native GCS client not yet built</p>
+<p>The Cloud Run + GCS pairing below is the design target. Today <code>gs://</code> (like <code>s3://</code> and <code>r2://</code>) resolves to the filesystem-backed object store under <code>$TWILL_OBJECT_ROOT</code>, so it does not reach a bucket. The native client is #145 in <a href="13-roadmap.html#cloud-run-gcs">epic #143</a>; until it lands, the <a href="../docs/deploy-cloud-run.html">Cloud Run guide</a> uses <code>file://</code> on Filestore.</p>
+</div>
 <p>Verdict: <span class="pill green">most drop-in</span> — the direct fulfilment of the original goal. <code>better-auth</code> is a <em>library</em> that stores its state (users, sessions) in your database, so it composes with the embedded engine in one Bun process — no external auth service (see <a href="12-capabilities.html">Capabilities</a>). Cloud Run runs the <strong>native</strong> engine as-is, with no WASM constraint. <code>Cloud Run + GCS</code> ≈ <code>Cloud Run + S3</code> ≈ the disaggregated stack: the compute platform and object store are swappable while the architecture stays identical. That portability is the entire point.</p>
 <ul class="reqs">
 <li><span class="req-tag should">SHOULD</span> compose <code>better-auth</code> in-process as a library writing to the same embedded engine — one Bun process, no separate auth deployment.</li>
