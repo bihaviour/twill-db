@@ -65,8 +65,8 @@ using db = open("file://./local.db");   // pure-embedded, zero network
 const affected = db.exec("INSERT INTO notes VALUES (1, 'hello')");
 console.log(affected); // 1</code></pre>
 <div class="callout note">
-<p class="callout-title">DDL is autocommit-only</p>
-<p><code>CREATE</code>/<code>DROP TABLE</code> run only in autocommit; inside an explicit <code>transaction()</code> they fail with a transaction error. Row DML (<code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code>) is fully transactional. See the <a href="sql-reference.html">SQL reference</a> for the supported surface.</p>
+<p class="callout-title">DDL is transactional</p>
+<p><code>CREATE</code>/<code>ALTER</code>/<code>DROP TABLE</code> and <code>CREATE</code>/<code>DROP INDEX</code> work inside <code>transaction()</code> too: they stay private until it returns and roll back with its writes if it throws. Row DML (<code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code>) is fully transactional. See the <a href="sql-reference.html">SQL reference</a> for the supported surface.</p>
 </div>
 </section>
 
@@ -136,7 +136,7 @@ db.transaction((tx) =&gt; {
 });</code></pre>
 <div class="callout warning">
 <p class="callout-title">DDL inside a transaction is rejected</p>
-<p>Keep <code>CREATE</code>/<code>DROP TABLE</code> out of the transaction body — they run in autocommit only and will throw a transaction error inside <code>transaction()</code>.</p>
+<p>Schema changes may go in the transaction body: a <code>CREATE TABLE</code> plus its backfill commit together or not at all.</p>
 </div>
 </section>
 

@@ -459,8 +459,7 @@ fn cmd_db(args: &[String]) -> CmdResult {
             tables.len()
         )));
     }
-    // Drop every table (DDL is autocommit; the engine enforces no FK, so order
-    // is irrelevant). The migration tracking table drops too, so `migrate up`
+    // Drop every table (the engine enforces no FK, so order is irrelevant). The migration tracking table drops too, so `migrate up`
     // re-applies from a clean slate.
     for t in &tables {
         conn.exec(&format!("DROP TABLE IF EXISTS {t}"))
@@ -575,8 +574,8 @@ fn cmd_migrate(args: &[String]) -> CmdResult {
 /// copy-on-write branch off the base, apply the pending migrations there, and
 /// report how to inspect / promote / discard it. Turns Twill's branching into a
 /// migration safety feature — verify a risky change on a zero-copy fork before
-/// touching the base, which a single-writer, autocommit-DDL engine cannot do
-/// transactionally in place.
+/// touching the base (in place, `migrate up` already applies each file in one
+/// transaction — #136 — so a failing file never leaves the base half-migrated).
 fn migrate_up_branch(url: &str, dir: &str, args: &[String]) -> CmdResult {
     if url.contains("#branch=") {
         return Err(Usage(

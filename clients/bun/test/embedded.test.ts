@@ -78,6 +78,30 @@ test("transaction commits on return and rolls back on throw", () => {
   expect(db.query("SELECT COUNT(*) AS c FROM t")[0]).toEqual({ c: "2" });
 });
 
+test("DDL is transactional: rolls back with DML on throw (#136)", () => {
+  using db = open(url);
+  db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+
+  expect(() =>
+    db.transaction((tx) => {
+      tx.exec("CREATE TABLE side (id INTEGER PRIMARY KEY)");
+      tx.exec("ALTER TABLE t ADD COLUMN note TEXT");
+      tx.exec("INSERT INTO t VALUES (1, 'x')");
+      throw new Error("boom");
+    }),
+  ).toThrow("boom");
+  // Neither the new table, the new column, nor the row survived.
+  expect(() => db.query("SELECT * FROM side")).toThrow();
+  expect(db.query("SELECT COUNT(*) AS c FROM t")[0]).toEqual({ c: "0" });
+  expect(() => db.exec("INSERT INTO t (id, note) VALUES (5, 'y')")).toThrow();
+
+  db.transaction((tx) => {
+    tx.exec("CREATE TABLE side (id INTEGER PRIMARY KEY)");
+    tx.exec("INSERT INTO side VALUES (7)");
+  });
+  expect(db.query("SELECT id FROM side")[0]).toEqual({ id: "7" });
+});
+
 test("MVCC snapshot isolation across two handles", () => {
   {
     using setup = open(url);

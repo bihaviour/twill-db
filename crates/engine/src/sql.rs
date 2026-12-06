@@ -99,8 +99,8 @@ pub enum Stmt {
     Explain(Box<Stmt>),
     /// `CREATE [OR REPLACE] VIEW name [(cols)] AS <select>` (deferred 6B item).
     /// `sql` is the full statement text, stored verbatim so the view can be
-    /// re-parsed on WAL replay (a new additive durable catalog fact). DDL stays
-    /// autocommit-only.
+    /// re-parsed on WAL replay (a new additive durable catalog fact). DDL is
+    /// transactional (#136, see `ddl.rs`).
     CreateView {
         name: String,
         query: Box<SelectStmt>,
@@ -117,7 +117,7 @@ pub enum Stmt {
     /// `SET twill.rls.bypass`) that the connection applies to its principal
     /// (Phase 7 RLS). Other `SET`/`PRAGMA`/… variants stay [`Stmt::Noop`].
     SetSession(SessionSet),
-    /// `CREATE POLICY … ON <table> …` (Phase 7 RLS). DDL, autocommit-only.
+    /// `CREATE POLICY … ON <table> …` (Phase 7 RLS). DDL, transactional (#136).
     CreatePolicy(PolicyDef),
     /// `DROP POLICY [IF EXISTS] <name> ON <table>` (Phase 7 RLS).
     DropPolicy {
@@ -195,7 +195,7 @@ pub struct ColumnSpec {
     pub references: Option<(String, Option<String>)>,
 }
 
-/// One `ALTER TABLE` action (stage 6D). DDL stays autocommit-only.
+/// One `ALTER TABLE` action (stage 6D). Transactional like all DDL (#136).
 #[derive(Debug)]
 pub enum AlterAction {
     AddColumn(ColumnSpec),

@@ -244,6 +244,54 @@ fn vector_search_via_c_abi() {
     let _ = std::fs::remove_file(&p);
 }
 
+/// Transactional DDL through the C ABI (#136): DDL between `engine_begin` and
+/// `engine_rollback` succeeds (it used to return `ENGINE_ERR_TXN`) and is undone;
+/// between `engine_begin` and `engine_commit` it is applied.
+#[test]
+fn ddl_inside_transaction_via_c_abi() {
+    let p = db_path();
+    let url = cs(&format!("file://{}", p.display()));
+    let h = engine_open(url.as_ptr());
+    assert!(!h.is_null());
+    let count_tables = |h| {
+        let mut out: *mut EngineResult = ptr::null_mut();
+        let rc = engine_query(h, cs("SELECT count(*) FROM t").as_ptr(), &mut out);
+        let n = if rc == 0 {
+            rd(engine_result_value(out, 0, 0))
+        } else {
+            None
+        };
+        if !out.is_null() {
+            engine_result_free(out);
+        }
+        n
+    };
+
+    assert_eq!(engine_begin(h), 0);
+    assert_eq!(
+        engine_exec(h, cs("CREATE TABLE t (id INTEGER PRIMARY KEY)").as_ptr()),
+        0,
+        "{:?}",
+        rd(engine_last_error(h))
+    );
+    assert_eq!(engine_exec(h, cs("INSERT INTO t VALUES (1)").as_ptr()), 0);
+    assert_eq!(count_tables(h).as_deref(), Some("1"));
+    assert_eq!(engine_rollback(h), 0);
+    assert_eq!(count_tables(h), None, "table rolled back");
+
+    assert_eq!(engine_begin(h), 0);
+    assert_eq!(
+        engine_exec(h, cs("CREATE TABLE t (id INTEGER PRIMARY KEY)").as_ptr()),
+        0
+    );
+    assert_eq!(engine_exec(h, cs("INSERT INTO t VALUES (1)").as_ptr()), 0);
+    assert_eq!(engine_commit(h), 0);
+    assert!(engine_last_lsn(h) > 0);
+    assert_eq!(count_tables(h).as_deref(), Some("1"));
+    engine_close(h);
+    let _ = std::fs::remove_file(&p);
+}
+
 #[test]
 fn misuse_on_null_handle() {
     // Operating on a NULL handle is misuse, not a crash.

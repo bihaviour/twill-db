@@ -91,7 +91,7 @@
 <section>
 <h2>Deliberate scope boundaries (documented, not accidental)</h2>
 <ul>
-<li><strong>DDL stays autocommit-only.</strong> <code>CREATE</code>/<code>DROP</code>/<code>ALTER</code> inside an explicit transaction returns <code>ENGINE_ERR_TXN</code>; row DML is fully transactional. <code>SAVEPOINT</code> nests within a transaction (6D) but does not lift the DDL rule.</li>
+<li><strong>DDL was autocommit-only in Phase 6</strong> (<code>ENGINE_ERR_TXN</code> inside a transaction). Superseded by #136: DDL is now transactional, including under <code>SAVEPOINT</code>/<code>ROLLBACK TO</code> — see spec 02 §Transactional DDL.</li>
 <li><strong>FK is metadata, not enforcement.</strong> Inline <code>REFERENCES</code> / table-level <code>FOREIGN KEY</code> parse and persist and reflect to clients; the engine does not enforce referential integrity this phase.</li>
 <li><strong>Correlation is one level.</strong> Correlated scalar/<code>EXISTS</code> subqueries evaluate per outer row; correlation under aggregation or nested deeper than one level stays out (<code>ENGINE_ERR_SQL</code>).</li>
 <li><strong>Recursive CTEs, <code>SIMILAR TO</code>/POSIX regex, <code>INTERVAL</code> arithmetic, full <code>JSONB</code> indexing, standalone <code>CREATE SEQUENCE</code>, scalar B-tree secondary indexes</strong> stay out by design — see the per-row status in <a href="16-sql-compatibility.html">SQL Compatibility &amp; Mapping</a>.</li>
