@@ -1088,6 +1088,32 @@ fn index_select<'t>(
     project(sel, schema, &matched, params).map(Some)
 }
 
+/// What `EXPLAIN` needs to name a single-table SELECT's access path, computed
+/// exactly as [`single_table_select`] plans it: `(table, filter, ORDER BY keys,
+/// has LIMIT)`; `None` when the query takes the relational path (no index use).
+pub(crate) fn select_access_inputs<'s>(
+    store: &Store,
+    sel: &'s SelectStmt,
+) -> Option<(&'s str, Option<&'s Expr>, Vec<OrderKey>, bool)> {
+    let Some(FromClause::Table { name, .. }) = &sel.from else {
+        return None;
+    };
+    if needs_relational(sel) || store.table(name).is_none() {
+        return None;
+    }
+    let order = if is_aggregated(sel) {
+        Vec::new()
+    } else {
+        resolved_order_keys(sel)
+    };
+    Some((
+        name.as_str(),
+        sel.filter.as_ref(),
+        order,
+        sel.limit.is_some(),
+    ))
+}
+
 /// The rows a single-table UPDATE/DELETE examines: the B-tree candidates for its
 /// `WHERE` when an index applies (#134), else every version. Vid order either
 /// way, so the statement visits matching rows in the same order.
@@ -2366,6 +2392,8 @@ pub(crate) fn eval_const_expr(e: &Expr, params: &[Value]) -> Result<Value> {
     eval(e, &EvalCtx::root(params))
 }
 
+mod upsert;
+
 /// A composite key string for a tuple of columns (NULL-distinct uniqueness
 /// keying), reusing the per-value [`value_key`] encoding.
 fn composite_key(vals: &[Value], cols: &[usize]) -> String {
@@ -2403,13 +2431,20 @@ fn check_secondary_uniques(
                 continue;
             }
             let key = composite_key(row, &set);
-            let clash = !batch.insert(key.clone())
-                || key_rows(store, table, &set, row).into_iter().any(|v| {
-                    !exclude.contains(&v.vid)
-                        && v.visible_to_writer(store.committed_lsn, owner)
-                        && composite_key(&v.values, &set) == key
-                });
-            if clash {
+            let mut live = false;
+            for v in key_rows(store, table, &set, row) {
+                if exclude.contains(&v.vid) || composite_key(&v.values, &set) != key {
+                    continue;
+                }
+                if v.visible_to_writer(store.committed_lsn, owner) {
+                    live = true;
+                } else if v.create_lsn == PENDING && v.owner != owner && v.delete_lsn == 0 {
+                    // A concurrent in-flight writer is inserting this key (its
+                    // group-commit append may not be durable yet): retryable.
+                    return Err(crate::btree::unique_race(table, "UNIQUE"));
+                }
+            }
+            if live || !batch.insert(key) {
                 let names: Vec<&str> = set
                     .iter()
                     .map(|&i| schema.columns[i].name.as_str())
@@ -3111,7 +3146,23 @@ fn apply_insert(
     let pk_cols = schema.primary_key_indices();
     let actx = ApplyCtx { schema, table, wc };
 
-    if pk_cols.is_empty() {
+    if !matches!(on_conflict, OnConflict::Error) {
+        // Upserts (#134): each row is resolved against every unique key.
+        for vals in staged {
+            let Some(produced) = upsert::upsert_row(store, &actx, vals, on_conflict, &mut wal)?
+            else {
+                continue; // skipped (DO NOTHING / OR IGNORE / DO UPDATE … WHERE)
+            };
+            let vid = store
+                .table(table)
+                .and_then(|t| t.rows.last())
+                .map_or(0, |r| r.vid);
+            if maintain {
+                new_index_rows.push((vid, produced.clone()));
+            }
+            affected.push(produced);
+        }
+    } else if pk_cols.is_empty() {
         // No primary key → no conflict is possible; straight inserts.
         for vals in staged {
             let vid = append_version(store, table, &vals, wc.owner, &mut wal);
@@ -3131,8 +3182,7 @@ fn apply_insert(
                     format!("write conflict: {table}.{pk_name} is being inserted by a concurrent transaction"),
                 ));
             }
-            let Some(produced) =
-                apply_insert_row(store, &actx, vals, clash, on_conflict, &pk_name, &mut wal)?
+            let Some(produced) = apply_insert_row(store, &actx, vals, clash, &pk_name, &mut wal)?
             else {
                 continue; // DO NOTHING skipped this row
             };
@@ -3165,37 +3215,25 @@ fn apply_insert(
     })
 }
 
-/// Apply one staged row given its primary-key clash (if any) and the conflict
-/// action, appending the inserted/updated version. Returns the produced row, or
-/// `None` when the row was skipped (`DO NOTHING`).
+/// Apply one staged row of a plain `INSERT` given its primary-key clash (if
+/// any): a clash is a `UNIQUE` violation, otherwise the row is appended.
+/// Upserts resolve their conflicts in [`upsert::upsert_row`] instead (#134).
 fn apply_insert_row(
     store: &mut Store,
     actx: &ApplyCtx,
     vals: Vec<Value>,
     clash: Option<u64>,
-    on_conflict: &OnConflict,
     pk_name: &str,
     wal: &mut Vec<WalOp>,
 ) -> Result<Option<Vec<Value>>> {
     let table = actx.table;
-    let Some(old_vid) = clash else {
-        append_version(store, table, &vals, actx.wc.owner, wal);
-        return Ok(Some(vals));
-    };
-    match on_conflict {
-        OnConflict::Error => Err(EngineError::constraint(format!(
+    if clash.is_some() {
+        return Err(EngineError::constraint(format!(
             "UNIQUE constraint failed: {table}.{pk_name}"
-        ))),
-        OnConflict::Nothing => Ok(None),
-        OnConflict::Replace => {
-            supersede(store, table, old_vid, actx.wc.owner, wal);
-            append_version(store, table, &vals, actx.wc.owner, wal);
-            Ok(Some(vals))
-        }
-        OnConflict::Update { sets, filter } => {
-            upsert_update(store, actx, old_vid, &vals, sets, filter, wal)
-        }
+        )));
     }
+    append_version(store, table, &vals, actx.wc.owner, wal);
+    Ok(Some(vals))
 }
 
 /// The `ON CONFLICT DO UPDATE` branch: compute the new row from the existing one
@@ -3237,6 +3275,11 @@ fn upsert_update(
     }
     check_not_null(schema, &nv, table)?;
     check_vector_dims(schema, &nv, table)?;
+    // The rewritten row must not take another row's unique key (#134).
+    let others = upsert::unique_holders(store, actx, &nv, &HashSet::from([old_vid]))?;
+    if let Some(h) = others.first() {
+        return Err(h.violation());
+    }
     supersede(store, table, old_vid, actx.wc.owner, wal);
     append_version(store, table, &nv, actx.wc.owner, wal);
     Ok(Some(nv))
@@ -5501,5 +5544,102 @@ mod relational {
             Some(e) => Ok(Some(Box::new(f(e)?))),
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod unique_race_tests {
+    //! #134: UNIQUE checks against another in-flight writer's pending insert.
+    //! Such a version only exists inside a group-commit window (the lane is
+    //! released before the durable append), so it is staged here directly.
+    use super::*;
+    use crate::error::EngineStatus;
+    use crate::sql::Stmt;
+
+    const ME: u64 = 9;
+    const OTHER: u64 = 7;
+
+    fn store_with(ddl: &[&str]) -> Store {
+        let mut ov = crate::ddl::DdlOverlay::new(&Store::default());
+        for d in ddl {
+            let (stmt, _) = crate::sql::parse(d).unwrap();
+            crate::ddl::execute(&mut ov, &stmt, 0).unwrap();
+        }
+        let mut s = ov.store;
+        s.committed_lsn = 1;
+        s
+    }
+
+    fn insert(s: &mut Store, sql: &str, owner: u64) -> Result<Mutation> {
+        let Ok((
+            Stmt::Insert {
+                table,
+                columns,
+                source,
+                on_conflict,
+                returning,
+            },
+            _,
+        )) = crate::sql::parse(sql)
+        else {
+            panic!("not an INSERT: {sql}");
+        };
+        let wc = WriteCtx {
+            snapshot: s.committed_lsn,
+            owner,
+            params: &[],
+        };
+        run_insert(
+            s,
+            &table,
+            &columns,
+            &source,
+            &on_conflict,
+            returning.as_deref(),
+            &wc,
+        )
+    }
+
+    /// A key another writer is inserting is a retryable conflict (not a silent
+    /// duplicate); once it commits it is a violation, once it rolls back it is free.
+    fn race(ddl: &[&str], first: &str, second: &str) {
+        let mut s = store_with(ddl);
+        assert!(insert(&mut s, first, OTHER).is_ok()); // stays PENDING, owned by OTHER
+        let e = insert(&mut s, second, ME)
+            .err()
+            .expect("pending clash must fail");
+        assert_eq!(e.status, EngineStatus::ErrConflict, "{second}");
+
+        let mut committed = s.clone();
+        committed.finalize_owner(OTHER, 2);
+        committed.committed_lsn = 2;
+        let e = insert(&mut committed, second, ME)
+            .err()
+            .expect("committed clash must fail");
+        assert_eq!(e.status, EngineStatus::ErrConstraint, "{second}");
+
+        s.rollback_owner(OTHER);
+        assert!(insert(&mut s, second, ME).is_ok());
+    }
+
+    #[test]
+    fn constraint_unique_sees_concurrent_pending_insert() {
+        race(
+            &["CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT UNIQUE)"],
+            "INSERT INTO u VALUES (1, 'a@x')",
+            "INSERT INTO u VALUES (2, 'a@x')",
+        );
+    }
+
+    #[test]
+    fn unique_index_sees_concurrent_pending_insert() {
+        race(
+            &[
+                "CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT)",
+                "CREATE UNIQUE INDEX u_lemail ON u ((lower(email)))",
+            ],
+            "INSERT INTO u VALUES (1, 'A@x')",
+            "INSERT INTO u VALUES (2, 'a@X')",
+        );
     }
 }
