@@ -864,8 +864,8 @@ fn eval_partition(spec: &Spec, p: &Part) -> Result<Vec<Value>> {
         WinFunc::Rank => out.extend(p.gs.iter().map(|&g| Value::Int(g as i64 + 1))),
         WinFunc::DenseRank => {
             let mut rank = 0i64;
-            for i in 0..len {
-                if i == 0 || p.gs[i] == i {
+            for (i, &g) in p.gs.iter().enumerate().take(len) {
+                if i == 0 || g == i {
                     rank += 1;
                 }
                 out.push(Value::Int(rank));

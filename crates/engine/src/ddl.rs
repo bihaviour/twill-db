@@ -136,77 +136,13 @@ pub(crate) fn execute(ov: &mut DdlOverlay, stmt: &Stmt, snapshot: u64) -> Result
 fn dispatch(ov: &mut DdlOverlay, stmt: &Stmt) -> Result<Vec<WalOp>> {
     let store = &mut ov.store;
     match stmt {
-        Stmt::CreateTable {
-            name,
-            columns,
-            foreign_keys,
-            primary_key,
-            uniques,
-            checks,
-            if_not_exists,
-        } => {
-            if store.has_table(name) {
-                if *if_not_exists {
-                    return Ok(Vec::new());
-                }
-                return Err(EngineError::sql(format!("table {name} already exists")));
-            }
-            let mut cols: Vec<Column> = columns
-                .iter()
-                .map(|c| Column {
-                    name: c.name.clone(),
-                    ty: c.ty,
-                    primary_key: c.primary_key,
-                    not_null: c.not_null,
-                    unique: c.unique,
-                    autoincrement: c.autoincrement,
-                    default_sql: c.default_sql.clone(),
-                })
-                .collect();
-            // Fold a table-level PRIMARY KEY (cols) into the columns (a column
-            // listed there is primary-key and implicitly NOT NULL).
-            for pk in primary_key {
-                let idx = cols
-                    .iter()
-                    .position(|c| c.name.eq_ignore_ascii_case(pk))
-                    .ok_or_else(|| {
-                        EngineError::sql(format!("PRIMARY KEY references unknown column {pk}"))
-                    })?;
-                cols[idx].primary_key = true;
-                cols[idx].not_null = true;
-            }
-            let fks = resolve_foreign_keys(store, name, &cols, foreign_keys)?;
-            let schema = TableSchema {
-                name: name.clone(),
-                columns: cols,
-                foreign_keys: fks,
-                checks: checks.clone(),
-                uniques: uniques.clone(),
-                rls_enabled: false,
-                policies: Vec::new(),
-            };
-            store.insert_table(schema.clone());
-            Ok(vec![WalOp::CreateTable { schema }])
-        }
+        Stmt::CreateTable { .. } => create_table(store, stmt),
         Stmt::AlterTable { table, action } => alter(store, table, action),
         Stmt::DropTable {
             name,
             if_exists,
             cascade,
-        } => {
-            if !store.has_table(name) {
-                if *if_exists {
-                    return Ok(Vec::new());
-                }
-                return Err(EngineError::sql(format!("no such table: {name}")));
-            }
-            // #133: a table other tables reference cannot be dropped unless
-            // `CASCADE`, which drops those foreign-key constraints (Postgres).
-            let mut ops = crate::fk::drop_table_dependents(store, name, *cascade)?;
-            store.drop_table(name);
-            ops.push(WalOp::DropTable { name: name.clone() });
-            Ok(ops)
-        }
+        } => drop_table(store, name, *if_exists, *cascade),
         Stmt::CreateIndex {
             name,
             table,
@@ -321,6 +257,84 @@ fn dispatch(ov: &mut DdlOverlay, stmt: &Stmt) -> Result<Vec<WalOp>> {
         }
         _ => Err(EngineError::internal("not a DDL statement")),
     }
+}
+
+/// `CREATE TABLE`: build the schema (folding a table-level PRIMARY KEY into
+/// the columns), resolve and validate its foreign keys (#133), register it.
+fn create_table(store: &mut Store, stmt: &Stmt) -> Result<Vec<WalOp>> {
+    let Stmt::CreateTable {
+        name,
+        columns,
+        foreign_keys,
+        primary_key,
+        uniques,
+        checks,
+        if_not_exists,
+    } = stmt
+    else {
+        return Err(EngineError::internal("not CREATE TABLE"));
+    };
+    if store.has_table(name) {
+        if *if_not_exists {
+            return Ok(Vec::new());
+        }
+        return Err(EngineError::sql(format!("table {name} already exists")));
+    }
+    let mut cols: Vec<Column> = columns
+        .iter()
+        .map(|c| Column {
+            name: c.name.clone(),
+            ty: c.ty,
+            primary_key: c.primary_key,
+            not_null: c.not_null,
+            unique: c.unique,
+            autoincrement: c.autoincrement,
+            default_sql: c.default_sql.clone(),
+        })
+        .collect();
+    // Fold a table-level PRIMARY KEY (cols) into the columns (a column
+    // listed there is primary-key and implicitly NOT NULL).
+    for pk in primary_key {
+        let idx = cols
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(pk))
+            .ok_or_else(|| {
+                EngineError::sql(format!("PRIMARY KEY references unknown column {pk}"))
+            })?;
+        cols[idx].primary_key = true;
+        cols[idx].not_null = true;
+    }
+    let fks = resolve_foreign_keys(store, name, &cols, foreign_keys)?;
+    let schema = TableSchema {
+        name: name.clone(),
+        columns: cols,
+        foreign_keys: fks,
+        checks: checks.clone(),
+        uniques: uniques.clone(),
+        rls_enabled: false,
+        policies: Vec::new(),
+    };
+    store.insert_table(schema.clone());
+    Ok(vec![WalOp::CreateTable { schema }])
+}
+
+/// `DROP TABLE [IF EXISTS] … [CASCADE]`: a table other tables reference needs
+/// `CASCADE`, which drops those foreign-key constraints (#133, Postgres).
+fn drop_table(store: &mut Store, name: &str, if_exists: bool, cascade: bool) -> Result<Vec<WalOp>> {
+    if !store.has_table(name) {
+        if if_exists {
+            return Ok(Vec::new());
+        }
+        return Err(EngineError::sql(format!("no such table: {name}")));
+    }
+    // #133: a table other tables reference cannot be dropped unless
+    // `CASCADE`, which drops those foreign-key constraints (Postgres).
+    let mut ops = crate::fk::drop_table_dependents(store, name, cascade)?;
+    store.drop_table(name);
+    ops.push(WalOp::DropTable {
+        name: name.to_string(),
+    });
+    Ok(ops)
 }
 
 /// `CREATE POLICY` (Phase 7 RLS): validate the target table and that the
