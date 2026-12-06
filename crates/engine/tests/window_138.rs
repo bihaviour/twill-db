@@ -167,7 +167,12 @@ fn star_and_expressions_around_windows() {
         .unwrap();
     assert_eq!(rs.columns, vec!["id", "account", "ts", "amount", "d"]);
     assert_eq!(col(&rs, 3), vec!["100", "50"]);
-    assert_eq!(col(&rs, 4), vec!["50", "25"]);
+    // `sum(integer)` is NUMERIC (#156), so the division is numeric too, as in
+    // Postgres for a bigint column.
+    assert_eq!(
+        col(&rs, 4),
+        vec!["50.0000000000000000", "25.0000000000000000"]
+    );
     let _ = fs::remove_file(&p);
 }
 

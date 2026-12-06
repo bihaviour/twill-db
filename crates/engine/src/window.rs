@@ -711,11 +711,8 @@ fn result_type(spec: &Spec, types: &[ColumnType], hb: usize) -> ColumnType {
             ColumnType::Integer
         }
         WinFunc::Agg(AggFunc::Count) => ColumnType::Integer,
-        WinFunc::PercentRank | WinFunc::CumeDist | WinFunc::Agg(AggFunc::Avg) => ColumnType::Real,
-        WinFunc::Agg(AggFunc::Sum) => match arg {
-            Some(ColumnType::Integer) => ColumnType::Integer,
-            _ => ColumnType::Real,
-        },
+        WinFunc::PercentRank | WinFunc::CumeDist => ColumnType::Real,
+        WinFunc::Agg(AggFunc::Sum | AggFunc::Avg) => crate::exec::sum_avg_type(arg),
         _ => arg.unwrap_or(ColumnType::Text),
     }
 }
@@ -1000,14 +997,11 @@ struct Acc {
     func: AggFunc,
     star: bool,
     n: i64,
-    isum: i64,
-    int_only: bool,
     fsum: f64,
     /// Exact running sum over the Int/NUMERIC inputs (#135): `sum`/`avg` fold
-    /// exactly when a NUMERIC was seen and nothing REAL or text, matching the
-    /// grouped aggregates (`exec.rs::exact_numeric_fold`).
+    /// exactly to NUMERIC unless a REAL or text value was seen (#156), matching
+    /// the grouped aggregates (`exec.rs::exact_numeric_fold`).
     dsum: Decimal,
-    has_numeric: bool,
     has_inexact: bool,
     ext: Option<Value>,
 }
@@ -1018,11 +1012,8 @@ impl Acc {
             func,
             star,
             n: 0,
-            isum: 0,
-            int_only: true,
             fsum: 0.0,
             dsum: Decimal::zero(),
-            has_numeric: false,
             has_inexact: false,
             ext: None,
         }
@@ -1041,30 +1032,22 @@ impl Acc {
             AggFunc::Sum | AggFunc::Avg => {
                 let f = match v {
                     Value::Int(i) => {
-                        match self.isum.checked_add(*i) {
-                            Some(s) => self.isum = s,
-                            None => self.int_only = false,
-                        }
                         if !self.has_inexact {
                             self.dsum = self.dsum.add(&Decimal::from_i64(*i))?;
                         }
                         *i as f64
                     }
                     Value::Numeric(d) => {
-                        self.int_only = false;
-                        self.has_numeric = true;
                         if !self.has_inexact {
                             self.dsum = self.dsum.add(d)?;
                         }
                         d.to_f64()
                     }
                     Value::Real(r) => {
-                        self.int_only = false;
                         self.has_inexact = true;
                         *r
                     }
                     Value::Text(s) => {
-                        self.int_only = false;
                         self.has_inexact = true;
                         s.trim().parse::<f64>().map_err(|_| {
                             EngineError::sql(format!("invalid numeric input for sum/avg: {s}"))
@@ -1094,13 +1077,12 @@ impl Acc {
     }
 
     fn result(&self) -> Result<Value> {
-        let exact = self.has_numeric && !self.has_inexact;
+        let exact = !self.has_inexact;
         Ok(match self.func {
             AggFunc::Count => Value::Int(self.n),
             _ if self.n == 0 => Value::Null,
             AggFunc::Sum if exact => Value::Numeric(self.dsum.clone()),
             AggFunc::Avg if exact => Value::Numeric(self.dsum.div(&Decimal::from_i64(self.n))?),
-            AggFunc::Sum if self.int_only => Value::Int(self.isum),
             AggFunc::Sum => Value::Real(self.fsum),
             AggFunc::Avg => Value::Real(self.fsum / self.n as f64),
             _ => self.ext.clone().unwrap_or(Value::Null),

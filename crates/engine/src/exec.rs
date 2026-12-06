@@ -517,6 +517,12 @@ fn cast_value(v: Value, target: CastTarget) -> Result<Value> {
             Value::Int(i) => Ok(Value::Int(i)),
             Value::Real(r) => Ok(Value::Int(r.round() as i64)),
             // numeric → int rounds half away from zero, as in Postgres.
+            Value::Numeric(d) if d.is_nan() => {
+                Err(EngineError::sql("cannot convert NaN to bigint"))
+            }
+            Value::Numeric(d) if d.is_infinite() => {
+                Err(EngineError::sql("cannot convert infinity to bigint"))
+            }
             Value::Numeric(d) => d
                 .to_i64()
                 .map(Value::Int)
@@ -1641,27 +1647,29 @@ fn cast_column_type(t: CastTarget) -> ColumnType {
 
 /// Best-effort static type of an aggregate result.
 fn agg_type(func: AggFunc, arg: &AggArg, schema: &TableSchema) -> ColumnType {
+    let arg_type = match arg {
+        AggArg::Expr(e) => Some(expr_type(e, Some(schema))),
+        AggArg::Star => None,
+    };
     match func {
         AggFunc::Count => ColumnType::Integer,
-        AggFunc::Avg | AggFunc::Sum if agg_is_numeric(arg, schema) => ColumnType::Numeric(None),
-        AggFunc::Avg => ColumnType::Real,
+        AggFunc::Sum | AggFunc::Avg => sum_avg_type(arg_type),
         AggFunc::JsonAgg | AggFunc::GroupConcat => ColumnType::Text,
-        AggFunc::Sum => match arg {
-            AggArg::Expr(e) if matches!(expr_type(e, Some(schema)), ColumnType::Real) => {
-                ColumnType::Real
-            }
-            _ => ColumnType::Integer,
-        },
-        AggFunc::Min | AggFunc::Max => match arg {
-            AggArg::Expr(e) => expr_type(e, Some(schema)),
-            AggArg::Star => ColumnType::Text,
-        },
+        AggFunc::Min | AggFunc::Max => arg_type.unwrap_or(ColumnType::Text),
     }
 }
 
-/// Whether an aggregate's argument is statically NUMERIC (sum/avg stay exact).
-fn agg_is_numeric(arg: &AggArg, schema: &TableSchema) -> bool {
-    matches!(arg, AggArg::Expr(e) if matches!(expr_type(e, Some(schema)), ColumnType::Numeric(_)))
+/// The static type of `sum`/`avg` (#156): Postgres returns `numeric` for both
+/// over integers (`sum(bigint)` cannot overflow, `avg(integer)` is exact) and
+/// over numeric, and `double precision` over floats. An argument of unknown
+/// static type is assumed integral — the common case (`sum(CASE …)`,
+/// `sum(coalesce(x, 0))`); pgwire converts a REAL that turns up at runtime to
+/// the advertised `numeric` exactly (#158).
+pub(crate) fn sum_avg_type(arg: Option<ColumnType>) -> ColumnType {
+    match arg {
+        Some(ColumnType::Real) => ColumnType::Real,
+        _ => ColumnType::Numeric(None),
+    }
 }
 
 fn constant_select(sel: &SelectStmt, params: &[Value]) -> Result<ResultSet> {
@@ -1947,18 +1955,11 @@ fn compute_aggregate(
                 }
             })
             .unwrap_or(Value::Null),
+        AggFunc::Sum | AggFunc::Avg if vals.is_empty() => Value::Null,
         AggFunc::Sum | AggFunc::Avg if exact_numeric_fold(&vals) => {
             return numeric_sum_avg(func, &vals);
         }
-        AggFunc::Sum => {
-            if vals.is_empty() {
-                Value::Null
-            } else if vals.iter().all(|v| matches!(v, Value::Int(_))) {
-                Value::Int(vals.iter().map(li).sum())
-            } else {
-                Value::Real(vals.iter().map(|v| num(v).unwrap_or(0.0)).sum())
-            }
-        }
+        AggFunc::Sum => Value::Real(vals.iter().map(|v| num(v).unwrap_or(0.0)).sum()),
         AggFunc::Avg => {
             if vals.is_empty() {
                 Value::Null
@@ -1970,13 +1971,13 @@ fn compute_aggregate(
     })
 }
 
-/// `sum`/`avg` fold exactly when the group holds a NUMERIC and nothing REAL
-/// or non-numeric (Postgres: sum/avg over numeric are numeric).
+/// `sum`/`avg` fold exactly when every value is an integer or NUMERIC — the
+/// group holds nothing REAL or non-numeric. Postgres: sum/avg over integers
+/// and numeric are `numeric` (#156), so `sum` never overflows `bigint` and
+/// `avg(1, 2)` is `1.5000000000000000`.
 fn exact_numeric_fold(vals: &[Value]) -> bool {
-    vals.iter().any(|v| matches!(v, Value::Numeric(_)))
-        && vals
-            .iter()
-            .all(|v| matches!(v, Value::Numeric(_) | Value::Int(_)))
+    vals.iter()
+        .all(|v| matches!(v, Value::Numeric(_) | Value::Int(_)))
 }
 
 /// Exact `sum` (scale = the widest input scale) and `avg` (`sum / count` under
@@ -2232,6 +2233,7 @@ fn numeric_func(name: &str, args: &[Value]) -> Option<Result<Value>> {
         "ceil" | "ceiling" => n(x.ceil()),
         "floor" => n(x.floor()),
         "abs" => n(x.abs()),
+        "sign" if x.is_nan() => n(Decimal::nan()),
         "sign" => n(Decimal::from_i64(x.signum())),
         "mod" => match args.get(1) {
             Some(Value::Null) | None => Some(Ok(Value::Null)),
@@ -4692,22 +4694,18 @@ mod relational {
                 numeric_func_type(name, Some(expr_type_rel(&args[0], cols)))
                     .unwrap_or_else(|| expr_type(expr, None))
             }
-            Expr::Aggregate {
-                func: AggFunc::Sum | AggFunc::Avg,
-                arg: AggArg::Expr(e),
-                ..
-            } if matches!(expr_type_rel(e, cols), ColumnType::Numeric(_)) => {
-                ColumnType::Numeric(None)
+            Expr::Aggregate { func, arg, .. } => {
+                let arg_type = match arg {
+                    AggArg::Expr(e) => Some(expr_type_rel(e, cols)),
+                    AggArg::Star => None,
+                };
+                match func {
+                    AggFunc::Count => ColumnType::Integer,
+                    AggFunc::Sum | AggFunc::Avg => sum_avg_type(arg_type),
+                    AggFunc::JsonAgg | AggFunc::GroupConcat => ColumnType::Text,
+                    AggFunc::Min | AggFunc::Max => arg_type.unwrap_or(ColumnType::Integer),
+                }
             }
-            Expr::Aggregate { func, arg, .. } => match func {
-                AggFunc::Count => ColumnType::Integer,
-                AggFunc::Avg => ColumnType::Real,
-                AggFunc::JsonAgg | AggFunc::GroupConcat => ColumnType::Text,
-                AggFunc::Sum | AggFunc::Min | AggFunc::Max => match arg {
-                    AggArg::Expr(e) => expr_type_rel(e, cols),
-                    AggArg::Star => ColumnType::Integer,
-                },
-            },
             other => expr_type(other, None),
         }
     }
