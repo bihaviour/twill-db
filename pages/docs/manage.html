@@ -142,11 +142,27 @@ twilldb db reset file://./app.db --seed seed.sql --force
 
 # run the engine behind a Postgres-wire listener (wraps engine-server)
 twilldb serve file://./app.db --listen 127.0.0.1:5433</code></pre>
-<p><code>schema dump</code> prints the DDL a fresh database would need to match this one's shape — it reflects the catalog, so column types, nullability, primary keys, single-column <code>UNIQUE</code> and <code>DEFAULT</code>, and foreign keys round-trip — over both the embedded and <code>postgres://</code> transports (table-level / composite <code>UNIQUE</code> and <code>CHECK</code> constraints are not part of the reflected catalog and are not emitted). <code>db reset</code> is destructive, so on a non-empty database it requires <code>--force</code>; it drops every table (including the migration tracking table), re-applies all migrations, and runs the optional <code>--seed</code> script. <code>serve</code> composes the Phase&nbsp;3 <a href="connect-postgres.html">engine-server</a> in-process and blocks, so any Postgres client can connect — the same single-writer rule applies, so the server should be the sole writer of that database.</p>
+<p><code>schema dump</code> (schema only — for a full backup of schema <em>and</em> data use <a href="#backup"><code>dump</code></a>) prints the DDL a fresh database would need to match this one's shape — it reflects the catalog, so column types, nullability, primary keys, single-column <code>UNIQUE</code> and <code>DEFAULT</code>, and foreign keys round-trip — over both the embedded and <code>postgres://</code> transports (table-level / composite <code>UNIQUE</code> and <code>CHECK</code> constraints are not part of the reflected catalog and are not emitted). <code>db reset</code> is destructive, so on a non-empty database it requires <code>--force</code>; it drops every table (including the migration tracking table), re-applies all migrations, and runs the optional <code>--seed</code> script. <code>serve</code> composes the Phase&nbsp;3 <a href="connect-postgres.html">engine-server</a> in-process and blocks, so any Postgres client can connect — the same single-writer rule applies, so the server should be the sole writer of that database.</p>
 <div class="callout note">
 <p class="callout-title">Branch addresses are for embedded commands only</p>
 <p>The <code>&lt;url&gt;#branch=&lt;id&gt;</code> address works with the embedded commands (<code>sql</code>, <code>tables</code>, <code>schema dump</code>, <code>migrate</code>, …). <code>serve</code> runs the <em>base</em> database (the server is the sole writer), so it rejects a <code>#branch=</code> address — branch first, then point a fresh server at the branch overlay if you need to serve one.</p>
 </div>
+</section>
+
+<section id="backup">
+<h2>Back up &amp; restore (schema + data)</h2>
+<pre data-lang="bash"><code># a logical backup from a read-only snapshot — no writer lease, safe beside a live app
+twilldb dump gs://acme-prod/app --out gs://acme-backups/app/2026-12-06.sql --verify
+
+# load it into a fresh database in one transaction, then verify counts + checksums
+twilldb restore file:///restore/app.db gs://acme-backups/app/2026-12-06.sql
+
+# per-table row counts + a deterministic data checksum (embedded, engine-server, or stock PostgreSQL)
+twilldb db checksum gs://acme-prod/app
+
+# the exit path: a dump stock PostgreSQL loads with psql
+twilldb dump gs://acme-prod/app --target postgres --out app.pg.sql</code></pre>
+<p><code>schema dump</code> is schema only; <code>dump</code> is the full logical backup — tables and constraints, the rows (exact <code>NUMERIC</code>, Postgres hex <code>bytea</code>), indexes, foreign keys, views, and RLS policies — all from one snapshot, with a checksum trailer that <code>restore</code> verifies. See <a href="backup.html">Backup &amp; restore</a> for the format, a scheduled Cloud Run backup job, the restore drill, and the PostgreSQL type mappings.</p>
 </section>
 
 <section id="read-only">

@@ -126,6 +126,9 @@ cargo run -p twilldb-cli --features manage -- branch create file://./app.db x  #
 cargo run -p twilldb-cli --features manage -- schema dump file://./app.db      # reconstructed CREATE TABLE DDL from catalog()
 cargo run -p twilldb-cli --features manage -- db reset file://./app.db --force # drop -> re-migrate -> seed (safe-by-default)
 cargo run -p twilldb-cli --features manage -- serve file://./app.db            # run the engine behind pgwire (wraps engine-server)
+cargo run -p twilldb-cli --features manage -- dump gs://b/app --out gs://backups/app.sql --verify  # logical backup (#140): schema+data from a read-only snapshot, no lease
+cargo run -p twilldb-cli --features manage -- restore file://./new.db app.sql  # one-txn restore into a fresh db + checksum verify
+cargo run -p twilldb-cli --features manage -- db checksum file://./app.db     # per-table rows + type-aware digest (also stock Postgres over postgres://)
 cargo run -p twilldb-cli --features manage -- sql postgres://u@host:5432/app "SELECT 1"  # same commands over the wire (Milestone 3)
 cargo test -p twilldb-cli --features manage   # management tests (cargo build -p twilldb-cli stays lean — the gate)
 

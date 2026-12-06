@@ -50,6 +50,7 @@ window.SECTION = {
       { file: "scale-to-zero.html", title: "Scale-to-zero & lifecycle" },
       { file: "hot-row.html",       title: "Hot-row contention" },
       { file: "erasure.html",       title: "Erasure & data retention" },
+      { file: "backup.html",        title: "Backup & restore" },
     ]},
     { label: "Compose", items: [
       { file: "auth.html",     id: "AUTH", title: "Auth (better-auth)" },

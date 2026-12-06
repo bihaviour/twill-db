@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Backup &amp; restore · Twill DB docs</title>
+<meta name="description" content="Logical backups of schema and data with twilldb dump, verified restores with twilldb restore and db checksum, a scheduled Cloud Run backup job, and the exit path to stock PostgreSQL.">
+<link rel="stylesheet" href="../assets/app.css">
+<script>try{var t=localStorage.getItem('bd-theme')||((window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<button class="nav-toggle" aria-label="Toggle navigation">☰</button>
+<div class="layout">
+<aside class="sidebar" id="sidebar"></aside>
+<main class="content" id="main">
+<article>
+<header class="page-header">
+<div class="spec-meta">
+<span class="badge badge-status status-review">Guide</span>
+<span class="spec-date">Guide · #140</span>
+</div>
+<h1>Backup &amp; restore</h1>
+<p class="lede"><code>twilldb dump</code> writes a database's <strong>schema and data</strong> as plain SQL from one consistent snapshot — without taking the writer lease, so it runs beside your live app. <code>twilldb restore</code> loads it into a fresh database in one transaction and <strong>proves</strong> the result matches, row counts and checksums. The same dump format loads into <strong>stock PostgreSQL</strong>, so it is also your exit path.</p>
+</header>
+
+<section>
+<h2>Take a backup</h2>
+<p>Dump and restore are part of the management build (<code>cargo install twilldb-cli --features manage</code>, see <a href="manage.html">Manage a database</a>).</p>
+<pre data-lang="bash"><code># to stdout
+twilldb dump gs://prod/app &gt; app.sql
+
+# to a file (written atomically: temp file → fsync → rename)
+twilldb dump file:///srv/app.db --out /backups/app-2026-12-06.sql
+
+# to an object store, in a separate bucket (never overwrites an existing backup)
+twilldb dump gs://prod/app --out gs://backups/app/2026-12-06.sql
+
+# …and run a full restore drill before reporting success
+twilldb dump gs://prod/app --out gs://backups/app/2026-12-06.sql --verify</code></pre>
+<p>What you get:</p>
+<ul>
+<li><strong>No lease, no fencing.</strong> The dump opens the database as a <a href="read-only.html">read-only snapshot</a> at its latest durable commit. The running writer — your Cloud Run service embedding <code>@twilldb/bun</code>, or an <code>engine-server</code> — keeps committing and is never fenced. Point the dump at the <em>storage</em> URL (<code>gs://…</code>, <code>file://…</code>), not at <code>postgres://</code>.</li>
+<li><strong>One snapshot for every table.</strong> All tables are read at the same LSN, so the backup is consistent across tables (a transfer that touched two tables is either fully in it or not at all). The LSN is in the header: <code>-- twilldb-dump: format=1 target=twill snapshot_lsn=48213</code>.</li>
+<li><strong>Everything needed to rebuild:</strong> tables with types, primary keys (incl. composite), <code>NOT NULL</code>, <code>UNIQUE</code> (incl. composite), <code>DEFAULT</code>, <code>CHECK</code>, <code>AUTOINCREMENT</code>; the rows; HNSW vector indexes; foreign keys with their <code>ON DELETE</code>/<code>ON UPDATE</code> actions; views (in dependency order); row-level security switches and policies.</li>
+<li><strong>Exact values.</strong> <code>NUMERIC</code> is written as its exact decimal text (never through a float); floats as their shortest round-trip text (<code>'0.1'::float8</code>, <code>'NaN'::float8</code>, <code>'Infinity'::float8</code>); text single-quoted with standard-conforming escaping; <code>bytea</code> as Postgres hex (<code>'\x00ff'::bytea</code>); vectors as <code>'[1,0.5,-2]'</code>.</li>
+<li><strong>A checksum trailer</strong> with every table's row count and digest, so a restore verifies itself.</li>
+</ul>
+<p>Shape of the file (it is pg_dump-like, and readable):</p>
+<pre data-lang="sql"><code>-- twilldb-dump: format=1 target=twill snapshot_lsn=48213
+SET client_encoding = 'UTF8';
+SET standard_conforming_strings = on;
+SET twill.rls.bypass = on;            -- restore is never blocked by RLS
+BEGIN;
+CREATE TABLE accounts (… no foreign keys yet …);
+INSERT INTO accounts (id, owner, balance) VALUES (1, 'alice', 1234567890.12), …;   -- 500 rows/statement
+CREATE INDEX docs_emb ON docs USING hnsw (emb) WITH (…);                          -- indexes after data
+ALTER TABLE ledger ADD CONSTRAINT … FOREIGN KEY … ON DELETE CASCADE;              -- FKs after data
+CREATE VIEW rich AS …;
+ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_read ON accounts FOR SELECT TO authenticated USING (owner = auth.uid());
+COMMIT;
+-- checksum accounts 6 3f1c…
+-- checksum-total 9a02…</code></pre>
+<p>Foreign keys are added after the data (as <code>pg_dump</code> does), so load order never matters and FK cycles restore. Policies come last and the load runs with Twill's explicit RLS bypass, so row-level security never blocks a restore.</p>
+<div class="callout note">
+<p class="callout-title">Size</p>
+<p>The dump is built in memory and written once, which is fine for the tens-of-thousands-to-low-millions of rows a typical embedded database holds. For much larger databases, schedule it on a job with memory to match, or use <a href="branching.html">branching</a> for fast in-place copies.</p>
+</div>
+</section>
+
+<section>
+<h2>Verify: row counts and checksums</h2>
+<pre data-lang="bash"><code>twilldb db checksum gs://prod/app                         # read-only snapshot, no lease
+twilldb db checksum file:///restore/app.db
+twilldb db checksum 'postgres://ops@pg.internal:5432/app'  # engine-server OR stock PostgreSQL</code></pre>
+<pre data-lang="text"><code>accounts 6 3f1c0e…
+ledger 3 a9b4d2…
+* 9 9a02c7…          ← total rows, database digest</code></pre>
+<p>The checksum is <strong>deterministic and type-aware</strong>, and it is the same number whichever engine holds the data:</p>
+<ul>
+<li>Each cell is canonicalized by its column type: integers as base-10, floats as shortest round-trip text (so Postgres' <code>1e+300</code> and Twill's <code>1e300</code> agree), <code>NUMERIC</code> as its exact decimal at its stored scale, text as UTF-8, <code>bytea</code> as lowercase hex, vectors as <code>[a,b,…]</code>.</li>
+<li>Each row is hashed (SHA-256 over length-prefixed cells, NULL distinct from empty); the table digest hashes the table name, column names and the <em>sorted</em> row hashes — row order never matters, duplicates count.</li>
+<li>The database digest hashes the per-table lines.</li>
+</ul>
+<p><code>twilldb restore</code> compares against the dump's trailer automatically; <code>twilldb dump --verify</code> restores into a scratch database and compares before it reports success. <code>db checksum</code> over <code>postgres://</code> uses trust/no-password authentication (the CLI's dependency-free wire client); for a password-protected Postgres, run it from a host with a trusted connection, or compare row counts with SQL (below).</p>
+</section>
+
+<section>
+<h2>Restore</h2>
+<pre data-lang="bash"><code>twilldb restore file:///restore/app.db /backups/app-2026-12-06.sql
+twilldb restore gs://restore-drill/app gs://backups/app/2026-12-06.sql
+# restored 412 statement(s); verified 7 table(s), 48210 row(s) — checksum 9a02c7…</code></pre>
+<ul>
+<li><strong>Fresh databases only.</strong> A target that already has tables or views is refused.</li>
+<li><strong>All or nothing.</strong> The whole restore runs in one transaction (Twill DDL is transactional). If any statement fails, everything rolls back and the target is left empty — fix the cause and run it again.</li>
+<li><strong>Verified.</strong> After the commit the restored data is checksummed and compared with the dump's trailer; a mismatch fails the command.</li>
+<li><strong>Generated ids continue.</strong> An <code>AUTOINCREMENT</code> column continues after the largest restored value — the same rule the engine applies when it reopens a database.</li>
+</ul>
+<h3>Restore drill</h3>
+<p>Run this regularly (e.g. weekly), not only when you need it:</p>
+<pre data-lang="bash"><code>B=gs://backups/app/$(date -u +%F).sql
+twilldb restore gs://restore-drill/app-$(date -u +%F) "$B"      # exits non-zero on any mismatch
+twilldb db checksum gs://restore-drill/app-$(date -u +%F)</code></pre>
+</section>
+
+<section id="schedule">
+<h2>Scheduled backups on Google Cloud (Cloud Scheduler + Cloud Run Job)</h2>
+<p>The app (Cloud Run service, <code>@twilldb/bun</code>, database at <code>gs://prod/app</code>) keeps serving; a Cloud Run <em>Job</em> takes the backup on a schedule and writes it to a <strong>separate bucket</strong> (<code>gs://backups</code>) with its own retention and IAM. The job only needs read access to the database bucket and create access to the backups bucket.</p>
+<pre data-lang="bash"><code># the job: dump, verify with a restore drill, upload to the backups bucket
+cat &gt; backup.sh &lt;&lt;'EOF'
+set -euo pipefail
+F=/tmp/app-$(date -u +%Y-%m-%dT%H%MZ).sql
+twilldb dump gs://prod/app --out "$F" --verify
+gcloud storage cp "$F" gs://backups/app/          # bucket with a retention policy
+EOF
+
+gcloud run jobs create twill-backup \
+  --image=REGION-docker.pkg.dev/PROJECT/tools/twilldb:latest \
+  --command=bash --args=backup.sh \
+  --service-account=twill-backup@PROJECT.iam.gserviceaccount.com \
+  --memory=2Gi --max-retries=1 --region=REGION
+
+# every day at 03:17 UTC
+gcloud scheduler jobs create http twill-backup-daily \
+  --schedule="17 3 * * *" --time-zone=UTC --location=REGION \
+  --uri="https://run.googleapis.com/v2/projects/PROJECT/locations/REGION/jobs/twill-backup:run" \
+  --http-method=POST \
+  --oauth-service-account-email=twill-backup@PROJECT.iam.gserviceaccount.com</code></pre>
+<div class="callout note">
+<p class="callout-title">Writing straight to <code>gs://</code></p>
+<p><code>--out gs://bucket/key</code> (and reading a dump from one in <code>restore</code>) goes through the same object client the CLI's <code>gs://</code> backend uses, which resolves a bucket under <code>$TWILL_OBJECT_ROOT/&lt;bucket&gt;</code>. On Cloud Run, mount both buckets with Cloud Storage volume mounts under one directory (e.g. <code>/mnt/objects/prod</code>, <code>/mnt/objects/backups</code>) and set <code>TWILL_OBJECT_ROOT=/mnt/objects</code> — then <code>twilldb dump gs://prod/app --out gs://backups/app/$(date -u +%F).sql --verify</code> needs no separate upload step. The <code>gcloud storage cp</code> form above works anywhere.</p>
+</div>
+<p>Pair the backups bucket with a retention policy (and object versioning if you want undelete). Remember that backups are <em>outside</em> the engine's <a href="erasure.html">erasure guarantee</a>: an erased value lives on in older dumps until they expire, so give the backups bucket a lifecycle rule no longer than your erasure commitment allows.</p>
+</section>
+
+<section id="postgres">
+<h2>Exit path: stock PostgreSQL (Cloud SQL)</h2>
+<p>Dump with <code>--target postgres</code> and load with <code>psql</code>:</p>
+<pre data-lang="bash"><code>twilldb dump gs://prod/app --target postgres --out app.pg.sql
+createdb app
+psql -v ON_ERROR_STOP=1 -d app -f app.pg.sql          # one transaction: all or nothing
+
+# verify on the Postgres side
+psql -d app -c "SELECT count(*) FROM accounts"       # compare with the dump's trailer
+twilldb db checksum 'postgres://ops@127.0.0.1:5432/app'   # same digest as the source</code></pre>
+<p>Verified against PostgreSQL 16 (row counts and the full checksum match the source). The output uses only standard syntax (Postgres 12+), so 17 and 18 load it the same way. What <code>--target postgres</code> changes, and every other mapping:</p>
+<table>
+<thead><tr><th>Twill</th><th>In the dump (both targets)</th><th><code>--target postgres</code></th></tr></thead>
+<tbody>
+<tr><td>integer (64-bit)</td><td><code>bigint</code></td><td>same</td></tr>
+<tr><td>real</td><td><code>float8</code>, values <code>'…'::float8</code></td><td>same</td></tr>
+<tr><td>numeric(p,s)</td><td><code>numeric(p,s)</code>, exact literals</td><td>same</td></tr>
+<tr><td>text</td><td><code>text</code></td><td>same</td></tr>
+<tr><td>blob</td><td><code>bytea</code>, <code>'\x…'::bytea</code></td><td>same</td></tr>
+<tr><td>vector(N) + HNSW</td><td><code>vector(N)</code>; <code>USING hnsw (col) WITH (m, ef_construction, ef_search, metric)</code></td><td>needs <strong>pgvector</strong>: <code>CREATE EXTENSION IF NOT EXISTS vector</code>, opclass <code>vector_cosine_ops</code> / <code>vector_l2_ops</code> / <code>vector_ip_ops</code>, <code>ef_search</code> dropped (a pgvector GUC)</td></tr>
+<tr><td><code>AUTOINCREMENT</code></td><td><code>… AUTOINCREMENT</code></td><td><code>GENERATED BY DEFAULT AS IDENTITY</code> + <code>setval(…, max+1)</code> after the data</td></tr>
+<tr><td>RLS policies using <code>auth.uid()</code> / <code>auth.role()</code> / <code>auth.claim()</code></td><td>as written</td><td>an <code>auth</code> schema shim reading <code>request.jwt.claims</code> (Supabase/PostgREST-compatible) and <code>NOLOGIN</code> roles for the roles the policies name</td></tr>
+<tr><td>views, CHECK, DEFAULT</td><td colspan="2">emitted as their original SQL text — portable as long as the expressions use functions Postgres has</td></tr>
+</tbody>
+</table>
+<p>Limits: Postgres <code>text</code> cannot hold a NUL character, and a value whose type disagrees with its column's declared type (Twill's SQLite-style affinity allows it) is rejected by Postgres — both make <code>psql</code> stop with the offending row, and the transaction leaves the target empty. A Twill-target dump loads into Postgres too when the database uses none of the Twill-only features above.</p>
+</section>
+
+<section id="pitr">
+<h2>Point-in-time recovery</h2>
+<ul>
+<li><strong>Each dump is a point in time</strong>: its <code>snapshot_lsn</code> records exactly which commit it reflects.</li>
+<li><strong>In-place, recent recovery uses <a href="branching.html">branching</a></strong>: <code>twilldb branch create &lt;url&gt;</code> forks a zero-copy, copy-on-write branch at the database's current commit — take one before a risky migration or bulk fix and inspect or repair there (<code>twilldb sql '&lt;url&gt;#branch=&lt;id&gt;' …</code>). <code>twilldb dump</code> reads the base database only (a read-only snapshot cannot open a branch address). The storage seam forks at any LSN at or above the history floor, but the CLI and engine API fork at the head today; forking at an arbitrary earlier LSN is a planned follow-up.</li>
+<li><strong>Erasure moves the floor.</strong> A <a href="erasure.html">history purge</a> erases history older than its horizon, and point-in-time targets below that floor (<code>Connection::history_floor()</code>) are refused. Logical dumps are independent of it: they keep whatever they captured, which is why they need their own retention.</li>
+</ul>
+</section>
+
+<section>
+<h2>Related</h2>
+<div class="xref-grid">
+<a class="xref" href="manage.html"><span class="xref-title">Manage a database (CLI)</span><span class="xref-desc">The rest of the management commands.</span></a>
+<a class="xref" href="read-only.html"><span class="xref-title">Read-only snapshots</span><span class="xref-desc">How a dump reads a live database without the lease.</span></a>
+<a class="xref" href="erasure.html"><span class="xref-title">Erasure &amp; data retention</span><span class="xref-desc">Purges, the PITR floor, and why backups need their own retention.</span></a>
+<a class="xref" href="../specs/19-cli-management.html#backup"><span class="xref-title">CLI management (spec)</span><span class="xref-desc">The dump format and design decisions.</span></a>
+</div>
+</section>
+
+<nav class="page-nav" id="page-nav"></nav>
+</article>
+<footer class="doc-footer">Twill DB documentation · Licensed under BUSL-1.1. · <a href="../author/index.html">Author</a></footer>
+</main>
+<aside class="toc"><div class="toc-inner"><p class="toc-title">On this page</p><nav id="toc"></nav></div></aside>
+</div>
+<script src="../assets/docs-section.js"></script>
+<script src="../assets/app.js"></script>
+</body>
+</html>
