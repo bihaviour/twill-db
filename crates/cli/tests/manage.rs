@@ -503,6 +503,97 @@ fn schema_dump_reconstructs_reparseable_ddl() {
     fs::remove_dir_all(&dir2).ok();
 }
 
+/// #133: `db reset` drops tables linked by enforced foreign keys in any order.
+#[test]
+fn db_reset_drops_fk_linked_tables() {
+    let dir = scratch("resetfk");
+    let url = db_url(&dir);
+    for stmt in [
+        "CREATE TABLE a (id integer PRIMARY KEY)",
+        "CREATE TABLE b (id integer PRIMARY KEY, a integer REFERENCES a(id))",
+        "INSERT INTO a VALUES (1)",
+        "INSERT INTO b VALUES (1, 1)",
+    ] {
+        manage::run("sql", &args(&[&url, stmt])).unwrap();
+    }
+    let mig = dir.join("migrations");
+    fs::create_dir_all(&mig).unwrap();
+    let out = manage::run(
+        "db",
+        &args(&["reset", &url, "--force", "--dir", mig.to_str().unwrap()]),
+    )
+    .unwrap();
+    assert!(out.contains("dropped 2 table(s)"), "got: {out}");
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// #133: `schema dump` round-trips foreign-key actions and constraint names,
+/// orders tables so references resolve on replay (not alphabetically), and
+/// emits a reference cycle as a trailing `ALTER TABLE … ADD CONSTRAINT` — over
+/// both the embedded and `postgres://` transports.
+#[test]
+fn schema_dump_round_trips_fk_actions() {
+    let dir = scratch("fkdump");
+    let url = db_url(&dir);
+    for stmt in [
+        "CREATE TABLE zeta (id integer PRIMARY KEY)",
+        "CREATE TABLE alpha (id integer PRIMARY KEY, z integer REFERENCES zeta(id) \
+         ON DELETE CASCADE ON UPDATE SET NULL)",
+        "CREATE TABLE node (id integer PRIMARY KEY, parent integer REFERENCES node(id) ON DELETE CASCADE)",
+        "CREATE TABLE a1 (id integer PRIMARY KEY, b integer)",
+        "CREATE TABLE b1 (id integer PRIMARY KEY, a integer REFERENCES a1(id) ON DELETE RESTRICT)",
+        "ALTER TABLE a1 ADD CONSTRAINT a1_b FOREIGN KEY (b) REFERENCES b1(id) ON DELETE SET NULL",
+    ] {
+        manage::run("sql", &args(&[&url, stmt])).unwrap();
+    }
+    let dump = manage::run("schema", &args(&["dump", &url])).unwrap();
+    assert!(
+        dump.contains(
+            "CONSTRAINT alpha_z_fkey FOREIGN KEY (z) REFERENCES zeta (id) ON DELETE CASCADE ON UPDATE SET NULL"
+        ),
+        "actions: {dump}"
+    );
+    assert!(
+        dump.find("CREATE TABLE zeta").unwrap() < dump.find("CREATE TABLE alpha").unwrap(),
+        "dependency order: {dump}"
+    );
+    assert!(
+        dump.contains("ALTER TABLE a1 ADD CONSTRAINT a1_b FOREIGN KEY (b) REFERENCES b1 (id) ON DELETE SET NULL;")
+            || dump.contains("ALTER TABLE b1 ADD CONSTRAINT b1_a_fkey"),
+        "cycle deferred: {dump}"
+    );
+    let desc = manage::run("describe", &args(&[&url, "alpha"])).unwrap();
+    assert!(desc.contains("ON DELETE CASCADE"), "describe: {desc}");
+
+    // Replaying the dump reproduces the same dump (actions and names included).
+    let dir2 = scratch("fkdump2");
+    let url2 = db_url(&dir2);
+    for stmt in dump.split(';') {
+        let s = stmt.trim();
+        if !s.is_empty() {
+            manage::run("sql", &args(&[&url2, s])).unwrap();
+        }
+    }
+    let dump2 = manage::run("schema", &args(&["dump", &url2])).unwrap();
+    assert_eq!(dump, dump2);
+
+    // The replayed database enforces the actions.
+    manage::run("sql", &args(&[&url2, "INSERT INTO zeta VALUES (1)"])).unwrap();
+    manage::run("sql", &args(&[&url2, "INSERT INTO alpha VALUES (1, 1)"])).unwrap();
+    manage::run("sql", &args(&[&url2, "DELETE FROM zeta"])).unwrap();
+    let left = manage::run("sql", &args(&[&url2, "SELECT count(*) FROM alpha"])).unwrap();
+    assert!(left.contains('0'), "cascade: {left}");
+    assert!(manage::run("sql", &args(&[&url2, "INSERT INTO alpha VALUES (2, 9)"])).is_err());
+
+    // Over the wire, the actions ride the `twill.relationships` surface.
+    let pg = start_pg_server(&url2);
+    let wire = manage::run("schema", &args(&["dump", &pg])).unwrap();
+    assert_eq!(wire, dump);
+
+    fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&dir2).ok();
+}
+
 #[test]
 fn serve_validates_transport_without_binding() {
     // An embedded url + an explicit listen resolve cleanly.

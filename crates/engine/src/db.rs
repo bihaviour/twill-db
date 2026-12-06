@@ -602,6 +602,11 @@ fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
             store.drop_policy(&table, &name);
         }
         WalOp::SetRls { table, enabled } => store.set_rls(&table, enabled),
+        // Foreign-key catalog facts (#133). Replay never re-runs referential
+        // actions: cascaded row effects were logged as ordinary row ops.
+        op @ (WalOp::AddForeignKey { .. } | WalOp::DropConstraint { .. }) => {
+            apply_alter(store, &op)
+        }
         WalOp::Commit => {}
     }
 }
@@ -620,9 +625,19 @@ pub(crate) fn apply_alter(store: &mut Store, op: &WalOp) {
             store.add_column(table, column.clone(), fill);
         }
         WalOp::AlterDropColumn { table, column } => store.drop_column(table, column),
-        WalOp::AlterRenameColumn { table, from, to } => store.rename_column(table, from, to),
-        WalOp::AlterRenameTable { table, to } => store.rename_table(table, to),
+        WalOp::AlterRenameColumn { table, from, to } => {
+            store.rename_column(table, from, to);
+            crate::fk::rename_column_refs(store, table, from, to);
+        }
+        WalOp::AlterRenameTable { table, to } => {
+            store.rename_table(table, to);
+            crate::fk::rename_table_refs(store, table, to);
+        }
         WalOp::SetRls { table, enabled } => store.set_rls(table, *enabled),
+        WalOp::AddForeignKey { table, fk } => crate::fk::add_constraint(store, table, fk.clone()),
+        WalOp::DropConstraint { table, name } => {
+            crate::fk::drop_constraint(store, table, name);
+        }
         _ => {}
     }
 }

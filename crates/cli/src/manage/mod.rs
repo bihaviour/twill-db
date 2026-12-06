@@ -459,10 +459,11 @@ fn cmd_db(args: &[String]) -> CmdResult {
             tables.len()
         )));
     }
-    // Drop every table (the engine enforces no FK, so order is irrelevant). The migration tracking table drops too, so `migrate up`
-    // re-applies from a clean slate.
+    // Drop every table. `CASCADE` drops foreign keys that reference a table
+    // (enforced since #133), so the order is irrelevant. The migration tracking
+    // table drops too, so `migrate up` re-applies from a clean slate.
     for t in &tables {
-        conn.exec(&format!("DROP TABLE IF EXISTS {t}"))
+        conn.exec(&format!("DROP TABLE IF EXISTS {t} CASCADE"))
             .map_err(|e| Runtime(format!("dropping {t}: {e}")))?;
     }
     let mut out = format!("dropped {} table(s)\n", tables.len());
