@@ -1347,6 +1347,23 @@ fn describe_error(e: &EngineError) -> (&'static str, String) {
         // A lost-writer step-down whose durability is unconfirmed: retry-able.
         EngineStatus::ErrStorage if msg.starts_with("durability unconfirmed") => "40001",
         EngineStatus::ErrSql if is_unsupported(msg) => "0A000", // feature_not_supported
+        // windowing_error: a window call outside the select list / ORDER BY, or
+        // nested inside another window (#138).
+        EngineStatus::ErrSql
+            if msg.starts_with("window functions are not allowed")
+                || msg.starts_with("window function calls cannot be nested") =>
+        {
+            "42P20"
+        }
+        // grouping_error: an aggregate wrapping a window call.
+        EngineStatus::ErrSql
+            if msg.starts_with("aggregate function calls cannot contain window") =>
+        {
+            "42803"
+        }
+        EngineStatus::ErrSql if msg.starts_with("window \"") && msg.ends_with("does not exist") => {
+            "42704" // undefined_object: `OVER w` with no `WINDOW w`
+        }
         _ => "42601", // syntax_error / generic statement failure
     };
     (code, msg.to_string())

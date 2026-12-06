@@ -405,3 +405,46 @@ fn preamble_rejects_a_role_it_cannot_forward_safely() {
     let r = preamble(&mut c, "evil\"; SET twill.rls.bypass = on; --", "{}");
     assert_eq!(error_codes(&r), vec!["22023".to_string()], "{r:?}");
 }
+
+// ---- 3. window functions + ILIKE over the wire (#138) ----------------------
+
+#[test]
+fn window_functions_and_ilike_over_the_wire() {
+    let addr = start_server();
+    let mut c = Client::connect(&addr);
+    ok(&c.simple(
+        "CREATE TABLE tx (id INTEGER PRIMARY KEY, account TEXT, ts INTEGER, amount INTEGER)",
+    ));
+    ok(&c.simple(
+        "INSERT INTO tx VALUES (1,'Alpha',1,100),(2,'beta',1,50),(3,'Alpha',2,30),(4,'beta',2,-10)",
+    ));
+
+    // Running balance (simple + extended protocol).
+    let sql = "SELECT id, sum(amount) OVER (PARTITION BY account ORDER BY ts, id) AS balance, \
+               row_number() OVER (PARTITION BY account ORDER BY ts) AS rn \
+               FROM tx ORDER BY id";
+    let r = c.simple(sql);
+    ok(&r);
+    assert_eq!(row_description_width(&r), Some(3));
+    let rows = data_rows(&r);
+    let bal: Vec<_> = rows.iter().map(|r| r[1].clone().unwrap()).collect();
+    assert_eq!(bal, vec!["100", "50", "130", "40"]);
+    let rn: Vec<_> = rows.iter().map(|r| r[2].clone().unwrap()).collect();
+    assert_eq!(rn, vec!["1", "1", "2", "2"]);
+    let r = c.extended(
+        "SELECT id, rank() OVER (ORDER BY amount DESC) FROM tx WHERE ts = $1 ORDER BY id",
+        &["2"],
+    );
+    ok(&r);
+    assert_eq!(ids(&r), vec!["3", "4"]);
+
+    // ILIKE / NOT ILIKE.
+    let r = c.simple("SELECT id FROM tx WHERE account ILIKE 'ALPHA' ORDER BY id");
+    assert_eq!(ids(&r), vec!["1", "3"]);
+    let r = c.simple("SELECT id FROM tx WHERE account NOT ILIKE 'a%' ORDER BY id");
+    assert_eq!(ids(&r), vec!["2", "4"]);
+
+    // A misplaced window is a windowing_error.
+    let r = c.simple("SELECT id FROM tx WHERE row_number() OVER () = 1");
+    assert_eq!(error_codes(&r), vec!["42P20".to_string()], "{r:?}");
+}

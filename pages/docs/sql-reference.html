@@ -201,6 +201,26 @@ SELECT name FROM authors WHERE id IN (SELECT author_id FROM books);
 
 SELECT n FROM a UNION SELECT n FROM b ORDER BY n;</code></pre>
 
+<h3>Window functions</h3>
+<p><code>f(…) OVER ([PARTITION BY …] [ORDER BY …] [frame])</code> computes a value per row from the other rows of its partition, without collapsing them. Supported: ranking <code>row_number()</code>, <code>rank()</code>, <code>dense_rank()</code>, <code>percent_rank()</code>, <code>cume_dist()</code>, <code>ntile(n)</code>; offset <code>lag(x[, n[, default]])</code>, <code>lead(…)</code>, <code>first_value(x)</code>, <code>last_value(x)</code>; and the aggregates <code>count</code>/<code>sum</code>/<code>avg</code>/<code>min</code>/<code>max</code> used as windows.</p>
+<ul class="reqs">
+<li><span class="req-tag may">MAY</span> rely on PostgreSQL's default frame: with an <code>ORDER BY</code> it is <code>RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW</code> (rows tied on the order keys are <em>peers</em> and share a value); without one it is the whole partition.</li>
+<li><span class="req-tag may">MAY</span> give an explicit <code>ROWS BETWEEN {UNBOUNDED PRECEDING | n PRECEDING | CURRENT ROW} AND {CURRENT ROW | n FOLLOWING | UNBOUNDED FOLLOWING}</code> frame, and name windows with <code>WINDOW w AS (…)</code> (use <code>OVER w</code>, or extend with <code>OVER (w ORDER BY …)</code>).</li>
+<li><span class="req-tag must">MUST</span> place window calls only in the select list or <code>ORDER BY</code>; in <code>WHERE</code>/<code>GROUP BY</code>/<code>HAVING</code> they fail with SQLSTATE <code>42P20</code>. To filter on one, wrap the query in a CTE or derived table.</li>
+<li><span class="req-tag may">MAY</span> window over grouped output — windows run after <code>GROUP BY</code>, so <code>rank() OVER (ORDER BY sum(x) DESC)</code> and <code>sum(sum(x)) OVER ()</code> work. <code>DISTINCT</code>, the outer <code>ORDER BY</code> and <code>LIMIT</code>/<code>OFFSET</code> apply after the windows.</li>
+<li><span class="req-tag must-not">MUST NOT</span> use <code>RANGE</code> frames with value offsets, <code>GROUPS</code> frames, <code>EXCLUDE</code>, or <code>DISTINCT</code> inside a window aggregate (<code>0A000</code>).</li>
+</ul>
+<pre data-lang="sql"><code>-- running balance per account
+SELECT account, ts, amount,
+       sum(amount) OVER (PARTITION BY account ORDER BY ts, id) AS balance
+FROM ledger ORDER BY account, ts, id;
+
+-- top post per author
+WITH ranked AS (
+  SELECT author_id, id, row_number() OVER (PARTITION BY author_id ORDER BY score DESC) AS rn
+  FROM posts)
+SELECT author_id, id FROM ranked WHERE rn = 1;</code></pre>
+
 <h3>ORDER BY, LIMIT and OFFSET</h3>
 <ul class="reqs">
 <li><span class="req-tag may">MAY</span> sort by one or more expressions, each independently <code>ASC</code> (default) or <code>DESC</code>, with optional <code>NULLS FIRST</code> / <code>NULLS LAST</code>; an <code>ORDER BY</code> key may name a select-list alias.</li>
@@ -263,7 +283,7 @@ SELECT n FROM a UNION SELECT n FROM b ORDER BY n;</code></pre>
 <tr><td>Comparison</td><td><code>=</code>, <code>&lt;&gt;</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code></td><td><code>&lt;&gt;</code> and <code>!=</code> are both inequality</td></tr>
 <tr><td>Null test</td><td><code>IS NULL</code>, <code>IS NOT NULL</code></td><td></td></tr>
 <tr><td>Membership / range</td><td><code>IN (…)</code>, <code>NOT IN (…)</code>, <code>BETWEEN … AND …</code>, <code>NOT BETWEEN …</code></td><td>Three-valued logic over a value list / range</td></tr>
-<tr><td>Pattern</td><td><code>LIKE</code>, <code>NOT LIKE</code>, <code>ILIKE</code>, <code>… ESCAPE c</code></td><td><code>LIKE</code> is case-sensitive, <code>ILIKE</code> folds ASCII case; <code>ESCAPE</code> sets the escape char</td></tr>
+<tr><td>Pattern</td><td><code>LIKE</code>, <code>NOT LIKE</code>, <code>ILIKE</code>, <code>NOT ILIKE</code>, <code>… ESCAPE c</code></td><td><code>LIKE</code> is case-sensitive, <code>ILIKE</code> folds ASCII case; <code>ESCAPE</code> sets the escape char</td></tr>
 <tr><td>Vector distance</td><td><code>&lt;-&gt;</code>, <code>&lt;=&gt;</code>, <code>&lt;#&gt;</code></td><td>L2 / cosine / inner-product distance — see <a href="#vector-search">Vector search</a></td></tr>
 <tr><td>Concatenation</td><td><code>||</code></td><td>String concat (NULL-propagating); binds looser than <code>+</code></td></tr>
 <tr><td>Additive</td><td><code>+</code>, <code>-</code></td><td></td></tr>
@@ -412,7 +432,7 @@ COMMIT;   -- returns only once the records are durable on the backend</code></pr
 <p>These are deliberate boundaries, not bugs. Each parses to a clear <code>ENGINE_ERR_SQL</code> rather than a wrong result.</p>
 <ul class="reqs">
 <li><span class="req-tag must-not">MUST NOT</span> use <strong>correlated</strong> subqueries (an expression subquery referencing the outer query's columns); only non-correlated scalar/<code>IN</code>/<code>EXISTS</code> subqueries are supported.</li>
-<li><span class="req-tag must-not">MUST NOT</span> use OLAP-shaped features — window functions (<code>OVER</code>), <code>GROUPING SETS</code>/<code>ROLLUP</code>/<code>CUBE</code>, <code>LATERAL</code>, or recursive CTEs (compose DuckDB).</li>
+<li><span class="req-tag must-not">MUST NOT</span> use OLAP-shaped features — <code>GROUPING SETS</code>/<code>ROLLUP</code>/<code>CUBE</code>, <code>LATERAL</code>, or recursive CTEs (compose DuckDB).</li>
 <li><span class="req-tag must-not">MUST NOT</span> use views or stored secondary/B-tree indexes. The only <code>CREATE INDEX</code> supported is the HNSW vector index (<code>USING hnsw</code>); a scalar <code>UNIQUE</code> is enforced by full scan, not a stored index.</li>
 <li><span class="req-tag must-not">MUST NOT</span> rely on procedural/extensibility surface — <code>CREATE FUNCTION</code>/<code>TRIGGER</code>/<code>EXTENSION</code>, roles/<code>GRANT</code>, <code>LISTEN</code>/<code>NOTIFY</code>.</li>
 </ul>

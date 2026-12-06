@@ -35,6 +35,7 @@ mod store;
 mod value;
 mod vector;
 mod wal;
+mod window;
 
 pub mod conn;
 pub mod ffi;

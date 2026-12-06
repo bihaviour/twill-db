@@ -341,6 +341,9 @@ fn eval(e: &Expr, ctx: &EvalCtx) -> Result<Value> {
         // A qualified `table.col`. In the relational path the qualifier selects
         // the source; the single-table path ignores it (resolves by name).
         Expr::Qualified(table, name) => resolve_value(ctx, Some(table), name),
+        // A window call left after planning sits outside the select list /
+        // ORDER BY (e.g. an UPDATE SET or a JOIN condition).
+        Expr::Window(_) => Err(crate::window::misplaced("this context")),
         Expr::Unary { op, e } => eval_unary(op, e, ctx),
         Expr::IsNull { e, negated } => {
             let v = eval(e, ctx)?;
@@ -909,6 +912,7 @@ fn needs_relational(sel: &SelectStmt) -> bool {
             Some(FromClause::Join { .. }) | Some(FromClause::Derived { .. })
         )
         || select_has_subquery(sel)
+        || crate::window::has_window(sel, true)
 }
 
 /// Whether any clause of `sel` contains a subquery expression.
@@ -1782,7 +1786,7 @@ fn agg_name(f: AggFunc) -> String {
 /// The default output column name Postgres would assign an unaliased item: the
 /// column for a bare column ref, the function name for a call/aggregate, else a
 /// positional `?columnN?`-style fallback.
-fn column_name(expr: &Expr, alias: &Option<String>, idx: usize) -> String {
+pub(crate) fn column_name(expr: &Expr, alias: &Option<String>, idx: usize) -> String {
     if let Some(a) = alias {
         return a.clone();
     }
@@ -1792,6 +1796,7 @@ fn column_name(expr: &Expr, alias: &Option<String>, idx: usize) -> String {
         Expr::Aggregate { func, .. } => agg_name(*func),
         Expr::Func { name, .. } => name.to_ascii_lowercase(),
         Expr::Cast { e, .. } => column_name(e, &None, idx),
+        Expr::Window(w) => w.func.name().to_string(),
         _ => format!("col{}", idx + 1),
     }
 }
@@ -3516,6 +3521,9 @@ mod relational {
         ctes: &HashMap<String, Relation>,
         apply_tail: bool,
     ) -> Result<ResultSet> {
+        if crate::window::has_window(sel, apply_tail) {
+            return window_core(store, sel, snapshot, writer, params, ctes, apply_tail);
+        }
         let rel = build_from(store, sel.from.as_ref(), snapshot, writer, params, ctes)?;
         let cols = &rel.cols;
         let scan = Scan {
@@ -3563,6 +3571,28 @@ mod relational {
             types,
             rows,
         })
+    }
+
+    /// A core with window functions (#138): run its window-free inner core, add
+    /// the window columns, then project / order / limit over that relation.
+    fn window_core(
+        store: &Store,
+        sel: &SelectStmt,
+        snapshot: u64,
+        writer: Option<u64>,
+        params: &[Value],
+        ctes: &HashMap<String, Relation>,
+        apply_tail: bool,
+    ) -> Result<ResultSet> {
+        let plan = crate::window::plan(sel, apply_tail)?;
+        let inner = eval_core(store, &plan.inner, snapshot, writer, params, ctes, false)?;
+        let (ext, outer) = crate::window::finish(plan, inner)?;
+        let mut scope = HashMap::new();
+        scope.insert(
+            crate::window::REL.to_string(),
+            relation_from_result(crate::window::REL, ext),
+        );
+        eval_core(store, &outer, snapshot, writer, params, &scope, apply_tail)
     }
 
     /// The store + snapshot + params a relational scan reads against, bundled so
