@@ -2385,13 +2385,20 @@ fn check_secondary_uniques(
                 continue;
             }
             let key = composite_key(row, &set);
-            let clash = !batch.insert(key.clone())
-                || key_rows(store, table, &set, row).into_iter().any(|v| {
-                    !exclude.contains(&v.vid)
-                        && v.visible_to_writer(store.committed_lsn, owner)
-                        && composite_key(&v.values, &set) == key
-                });
-            if clash {
+            let mut live = false;
+            for v in key_rows(store, table, &set, row) {
+                if exclude.contains(&v.vid) || composite_key(&v.values, &set) != key {
+                    continue;
+                }
+                if v.visible_to_writer(store.committed_lsn, owner) {
+                    live = true;
+                } else if v.create_lsn == PENDING && v.owner != owner && v.delete_lsn == 0 {
+                    // A concurrent in-flight writer is inserting this key (its
+                    // group-commit append may not be durable yet): retryable.
+                    return Err(crate::btree::unique_race(table, "UNIQUE"));
+                }
+            }
+            if live || !batch.insert(key) {
                 let names: Vec<&str> = set
                     .iter()
                     .map(|&i| schema.columns[i].name.as_str())
@@ -3158,6 +3165,13 @@ fn apply_insert_row(
 ) -> Result<Option<Vec<Value>>> {
     let table = actx.table;
     let Some(old_vid) = clash else {
+        // A plain INSERT checked its user UNIQUE indexes up front; an upsert's
+        // fresh row is checked here, one at a time (#134).
+        if !matches!(on_conflict, OnConflict::Error)
+            && !upsert_unique_ok(store, actx, &vals, None, on_conflict)?
+        {
+            return Ok(None);
+        }
         append_version(store, table, &vals, actx.wc.owner, wal);
         return Ok(Some(vals));
     };
@@ -3167,6 +3181,7 @@ fn apply_insert_row(
         ))),
         OnConflict::Nothing => Ok(None),
         OnConflict::Replace => {
+            upsert_unique_ok(store, actx, &vals, Some(old_vid), on_conflict)?;
             supersede(store, table, old_vid, actx.wc.owner, wal);
             append_version(store, table, &vals, actx.wc.owner, wal);
             Ok(Some(vals))
@@ -3174,6 +3189,32 @@ fn apply_insert_row(
         OnConflict::Update { sets, filter } => {
             upsert_update(store, actx, old_vid, &vals, sets, filter, wal)
         }
+    }
+}
+
+/// Enforce the table's user `CREATE UNIQUE INDEX`es (#134) on one row an upsert
+/// is about to write (`replaces` = the version it supersedes, if any). Rows the
+/// same statement already wrote are indexed, so they count. For `DO NOTHING` /
+/// `INSERT OR IGNORE` a clash skips the row (`Ok(false)`) — the conflict target
+/// is not retained, so this follows Postgres' targetless `DO NOTHING` and
+/// SQLite's `OR IGNORE`; otherwise it is the usual 23505 error.
+fn upsert_unique_ok(
+    store: &Store,
+    actx: &ApplyCtx,
+    row: &[Value],
+    replaces: Option<u64>,
+    on_conflict: &OnConflict,
+) -> Result<bool> {
+    let exclude: HashSet<u64> = replaces.into_iter().collect();
+    match crate::btree::check_unique_indexes(store, actx.table, &[row], &exclude, actx.wc.owner) {
+        Err(e)
+            if matches!(on_conflict, OnConflict::Nothing)
+                && e.status == crate::error::EngineStatus::ErrConstraint =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+        Ok(()) => Ok(true),
     }
 }
 
@@ -3216,6 +3257,7 @@ fn upsert_update(
     }
     check_not_null(schema, &nv, table)?;
     check_vector_dims(schema, &nv, table)?;
+    upsert_unique_ok(store, actx, &nv, Some(old_vid), &OnConflict::Error)?;
     supersede(store, table, old_vid, actx.wc.owner, wal);
     append_version(store, table, &nv, actx.wc.owner, wal);
     Ok(Some(nv))
@@ -5479,5 +5521,102 @@ mod relational {
             Some(e) => Ok(Some(Box::new(f(e)?))),
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod unique_race_tests {
+    //! #134: UNIQUE checks against another in-flight writer's pending insert.
+    //! Such a version only exists inside a group-commit window (the lane is
+    //! released before the durable append), so it is staged here directly.
+    use super::*;
+    use crate::error::EngineStatus;
+    use crate::sql::Stmt;
+
+    const ME: u64 = 9;
+    const OTHER: u64 = 7;
+
+    fn store_with(ddl: &[&str]) -> Store {
+        let mut ov = crate::ddl::DdlOverlay::new(&Store::default());
+        for d in ddl {
+            let (stmt, _) = crate::sql::parse(d).unwrap();
+            crate::ddl::execute(&mut ov, &stmt, 0).unwrap();
+        }
+        let mut s = ov.store;
+        s.committed_lsn = 1;
+        s
+    }
+
+    fn insert(s: &mut Store, sql: &str, owner: u64) -> Result<Mutation> {
+        let Ok((
+            Stmt::Insert {
+                table,
+                columns,
+                source,
+                on_conflict,
+                returning,
+            },
+            _,
+        )) = crate::sql::parse(sql)
+        else {
+            panic!("not an INSERT: {sql}");
+        };
+        let wc = WriteCtx {
+            snapshot: s.committed_lsn,
+            owner,
+            params: &[],
+        };
+        run_insert(
+            s,
+            &table,
+            &columns,
+            &source,
+            &on_conflict,
+            returning.as_deref(),
+            &wc,
+        )
+    }
+
+    /// A key another writer is inserting is a retryable conflict (not a silent
+    /// duplicate); once it commits it is a violation, once it rolls back it is free.
+    fn race(ddl: &[&str], first: &str, second: &str) {
+        let mut s = store_with(ddl);
+        assert!(insert(&mut s, first, OTHER).is_ok()); // stays PENDING, owned by OTHER
+        let e = insert(&mut s, second, ME)
+            .err()
+            .expect("pending clash must fail");
+        assert_eq!(e.status, EngineStatus::ErrConflict, "{second}");
+
+        let mut committed = s.clone();
+        committed.finalize_owner(OTHER, 2);
+        committed.committed_lsn = 2;
+        let e = insert(&mut committed, second, ME)
+            .err()
+            .expect("committed clash must fail");
+        assert_eq!(e.status, EngineStatus::ErrConstraint, "{second}");
+
+        s.rollback_owner(OTHER);
+        assert!(insert(&mut s, second, ME).is_ok());
+    }
+
+    #[test]
+    fn constraint_unique_sees_concurrent_pending_insert() {
+        race(
+            &["CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT UNIQUE)"],
+            "INSERT INTO u VALUES (1, 'a@x')",
+            "INSERT INTO u VALUES (2, 'a@x')",
+        );
+    }
+
+    #[test]
+    fn unique_index_sees_concurrent_pending_insert() {
+        race(
+            &[
+                "CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT)",
+                "CREATE UNIQUE INDEX u_lemail ON u ((lower(email)))",
+            ],
+            "INSERT INTO u VALUES (1, 'A@x')",
+            "INSERT INTO u VALUES (2, 'a@X')",
+        );
     }
 }

@@ -50,9 +50,9 @@
 //! [`part_len`] its length.
 
 use crate::catalog::TableSchema;
-use crate::error::{EngineError, Result};
+use crate::error::{EngineError, EngineStatus, Result};
 use crate::sql::{BinOp, CastTarget, Expr, OrderKey, UnOp};
-use crate::store::{RowVersion, Store, Table};
+use crate::store::{RowVersion, Store, Table, PENDING};
 use crate::value::{ColumnType, Value};
 use crate::wal::WalOp;
 use std::collections::{BTreeSet, HashSet};
@@ -1006,6 +1006,46 @@ pub(crate) fn key_candidates_for(
     Some(vids)
 }
 
+/// Who already holds the unique key `bytes` in `ix` (versions in `exclude`
+/// skipped): `live` — a version this writer sees in the latest committed state
+/// or as its own pending insert (a violation); `pending` — another in-flight
+/// writer's live pending insert (under group commit its append may still be in
+/// flight), a retryable conflict rather than a missed duplicate.
+fn key_holders(
+    store: &Store,
+    t: &Table,
+    ix: &BtreeIndex,
+    bytes: &[u8],
+    exclude: &HashSet<u64>,
+    owner: u64,
+) -> (bool, bool) {
+    let (mut live, mut pending) = (false, false);
+    for vid in ix.exact(bytes) {
+        let Some(v) = t.version(vid).filter(|_| !exclude.contains(&vid)) else {
+            continue;
+        };
+        if !matches!(ix.row_key(&t.schema, &v.values), RowKey::Key { bytes: b, .. } if b == bytes) {
+            continue;
+        }
+        if v.visible_to_writer(store.committed_lsn, owner) {
+            live = true;
+        } else if v.create_lsn == PENDING && v.owner != owner && v.delete_lsn == 0 {
+            pending = true;
+        }
+    }
+    (live, pending)
+}
+
+/// The retryable conflict for a unique key a concurrent writer is inserting.
+pub(crate) fn unique_race(table: &str, what: &str) -> EngineError {
+    EngineError::new(
+        EngineStatus::ErrConflict,
+        format!(
+            "write conflict: {table} ({what}) key is being inserted by a concurrent transaction; retry the transaction"
+        ),
+    )
+}
+
 /// Enforce every user `CREATE UNIQUE INDEX` on `table` for rows being written:
 /// a new row's key (NULL-containing keys are exempt, as in Postgres) must not
 /// equal a live row's (other than the `exclude`d versions it replaces) or an
@@ -1035,15 +1075,11 @@ pub(crate) fn check_unique_indexes(
             else {
                 continue;
             };
-            let clash = !batch.insert(bytes.clone())
-                || ix.exact(&bytes).into_iter().any(|vid| {
-                    !exclude.contains(&vid)
-                        && t.version(vid).is_some_and(|v| {
-                            v.visible_to_writer(store.committed_lsn, owner)
-                                && matches!(ix.row_key(&t.schema, &v.values), RowKey::Key { bytes: b, .. } if b == bytes)
-                        })
-                });
-            if clash {
+            let (live, pending) = key_holders(store, t, ix, &bytes, exclude, owner);
+            if pending {
+                return Err(unique_race(table, &ix.def.name));
+            }
+            if live || !batch.insert(bytes) {
                 return Err(EngineError::constraint(format!(
                     "UNIQUE constraint failed: {table} (index {})",
                     ix.def.name

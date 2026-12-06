@@ -251,11 +251,7 @@ fn unique_indexes_enforce_including_expressions() {
         .exec("CREATE UNIQUE INDEX tags_org_lname ON tags (org, (lower(name)))")
         .unwrap_err();
     assert_eq!(err.status, EngineStatus::ErrConstraint);
-    assert!(
-        err.message.starts_with("UNIQUE constraint failed"),
-        "{}",
-        err.message
-    );
+    assert!(err.message.starts_with("UNIQUE constraint failed"));
     db.exec("DELETE FROM tags WHERE id = 2").unwrap();
     db.exec("CREATE UNIQUE INDEX tags_org_lname ON tags (org, (lower(name))) WHERE archived = 0")
         .unwrap();
@@ -264,11 +260,7 @@ fn unique_indexes_enforce_including_expressions() {
         .exec("INSERT INTO tags VALUES (3, 1, 'RED', 0)")
         .unwrap_err();
     assert_eq!(err.status, EngineStatus::ErrConstraint);
-    assert!(
-        err.message.starts_with("UNIQUE constraint failed"),
-        "{}",
-        err.message
-    );
+    assert!(err.message.starts_with("UNIQUE constraint failed"));
     // Another org, an archived row (outside the partial index), and NULLs are fine.
     db.exec("INSERT INTO tags VALUES (3, 2, 'RED', 0)").unwrap();
     db.exec("INSERT INTO tags VALUES (4, 1, 'RED', 1)").unwrap();
@@ -305,11 +297,7 @@ fn unique_indexes_enforce_including_expressions() {
     ] {
         let e = db.exec(bad).unwrap_err();
         assert_eq!(e.status, EngineStatus::ErrConstraint, "{bad}");
-        assert!(
-            e.message.starts_with("UNIQUE constraint failed"),
-            "{}",
-            e.message
-        );
+        assert!(e.message.starts_with("UNIQUE constraint failed"));
     }
     db.exec("INSERT INTO u VALUES (2, 'z@y', 1, NULL), (3, 'w@y', 1, NULL)")
         .unwrap();
@@ -968,5 +956,48 @@ fn index_survives_purge_and_reopen() {
         drop(db);
         db = open(&p);
     }
+    let _ = fs::remove_file(&p);
+}
+
+/// Upserts honour user `CREATE UNIQUE INDEX`es: `DO UPDATE` / `REPLACE` raise
+/// 23505 on a clash, `DO NOTHING` / `OR IGNORE` skip the clashing row, and rows
+/// written earlier in the same statement count.
+#[test]
+fn upserts_enforce_unique_indexes() {
+    let p = db_path("upsert");
+    let mut db = open(&p);
+    db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT)")
+        .unwrap();
+    db.exec("CREATE UNIQUE INDEX t_lemail ON t ((lower(email)))")
+        .unwrap();
+    db.exec("INSERT INTO t VALUES (1, 'A@x'), (2, 'b@x')")
+        .unwrap();
+
+    for bad in [
+        // A fresh row (no PK clash) whose lower(email) is taken.
+        "INSERT INTO t VALUES (3, 'a@X') ON CONFLICT (id) DO UPDATE SET email = excluded.email",
+        // DO UPDATE rewriting row 2 onto row 1's key.
+        "INSERT INTO t VALUES (2, 'x') ON CONFLICT (id) DO UPDATE SET email = 'a@x'",
+        // REPLACE of row 2 with row 1's key.
+        "INSERT OR REPLACE INTO t VALUES (2, 'A@X')",
+        // Two new rows clashing within one statement.
+        "INSERT INTO t VALUES (4, 'c@x'), (5, 'C@x') ON CONFLICT (id) DO UPDATE SET email = excluded.email",
+    ] {
+        let e = db.exec(bad).unwrap_err();
+        assert_eq!(e.status, EngineStatus::ErrConstraint, "{bad}");
+        assert!(e.message.starts_with("UNIQUE constraint failed"), "{bad}");
+    }
+    // Updating a row onto its own key is fine.
+    db.exec("INSERT INTO t VALUES (1, 'z') ON CONFLICT (id) DO UPDATE SET email = 'a@X'")
+        .unwrap();
+    // DO NOTHING / OR IGNORE skip the clashing row and keep the rest.
+    db.exec("INSERT INTO t VALUES (6, 'B@X'), (7, 'd@x') ON CONFLICT DO NOTHING")
+        .unwrap();
+    db.exec("INSERT OR IGNORE INTO t VALUES (8, 'D@x'), (9, 'e@x')")
+        .unwrap();
+    assert_eq!(
+        q(&mut db, "SELECT id, email FROM t ORDER BY id"),
+        [["1", "a@X"], ["2", "b@x"], ["7", "d@x"], ["9", "e@x"]]
+    );
     let _ = fs::remove_file(&p);
 }
