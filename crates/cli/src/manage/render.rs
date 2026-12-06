@@ -135,6 +135,8 @@ fn json_value(v: &Value) -> String {
         }
         // Exact decimal text is already a valid JSON number.
         Value::Numeric(d) => d.to_string(),
+        // Date/time as Postgres' JSON form (ISO-8601 `T`, `+HH:MM`).
+        Value::Temporal(t) => json_string(&t.json_text()),
     }
 }
 
@@ -167,6 +169,7 @@ fn type_label(ty: ColumnType) -> String {
         ColumnType::Vector(n) => format!("vector({n})"),
         ColumnType::Numeric(Some((p, s))) => format!("numeric({p},{s})"),
         ColumnType::Numeric(None) => "numeric".to_string(),
+        ColumnType::Temporal(k) => k.sql_name().to_string(),
     }
 }
 

@@ -44,7 +44,14 @@
 //! Every encoding is self-delimiting, which lets the planner bound composite
 //! prefixes (`WHERE a = ? AND b > ?`) with plain byte ranges.
 //!
-//! **Extending the encoding** (e.g. date/time types, #137): add a case to
+//! Date/time values (#137) get one fixed-width class per kind (sign-flipped
+//! big-endian µs / days; an interval its comparison span). Kinds only
+//! inter-compare through the session zone, and text compares with them by
+//! parsing, so a text constant probing a single-kind part is parsed as that kind
+//! first ([`fit_temporal`]) and any cross-kind / text-vs-temporal probe is left
+//! to the scan.
+//!
+//! **Extending the encoding**: add a case to
 //! [`encode_value`] (and [`seen_bit`]) that sorts consistently with
 //! `Value::sql_cmp` against every value it compares with, and teach
 //! [`part_len`] its length.
@@ -53,6 +60,7 @@ use crate::catalog::TableSchema;
 use crate::error::{EngineError, Result};
 use crate::sql::{BinOp, CastTarget, Expr, OrderKey, UnOp};
 use crate::store::{RowVersion, Store, Table};
+use crate::temporal::{Temporal, TemporalKind};
 use crate::value::{ColumnType, Value};
 use crate::wal::WalOp;
 use std::collections::{BTreeSet, HashSet};
@@ -71,6 +79,16 @@ const CLASS_NUMERIC: u8 = 0x10;
 const CLASS_TEXT: u8 = 0x20;
 const CLASS_BLOB: u8 = 0x30;
 const CLASS_VECTOR: u8 = 0x40;
+/// Date/time (#137): one class per kind, each a fixed-width big-endian payload
+/// with the sign bit flipped (so byte order is value order). Kinds never share
+/// a class — `date`/`timestamp`/`timestamptz` inter-compare only through the
+/// session zone, so the planner never mixes them (see [`probe_use`]).
+const CLASS_DATE: u8 = 0x50;
+const CLASS_TIME: u8 = 0x51;
+const CLASS_TIMESTAMP: u8 = 0x52;
+const CLASS_TIMESTAMPTZ: u8 = 0x53;
+/// An interval encodes its comparison span (`'1 mon' = '30 days'`), 16 bytes.
+const CLASS_INTERVAL: u8 = 0x54;
 
 /// Numeric sub-tags (after `CLASS_NUMERIC`), in value order.
 const NUM_NEG_INF: u8 = 0x20;
@@ -98,6 +116,86 @@ const SEEN_REAL: u16 = 128;
 /// such values can compare equal while differing exactly.
 const SEEN_BIGINT: u16 = 256;
 const NUMERIC_FAMILY: u16 = SEEN_INT | SEEN_DECIMAL | SEEN_REAL | SEEN_BIGINT | SEEN_NAN;
+/// Date/time kinds (#137), one bit each.
+const SEEN_DATE: u16 = 512;
+const SEEN_TIME: u16 = 1024;
+const SEEN_TIMESTAMP: u16 = 2048;
+const SEEN_TIMESTAMPTZ: u16 = 4096;
+const SEEN_INTERVAL: u16 = 8192;
+const TEMPORAL_FAMILY: u16 =
+    SEEN_DATE | SEEN_TIME | SEEN_TIMESTAMP | SEEN_TIMESTAMPTZ | SEEN_INTERVAL;
+
+fn temporal_seen(k: TemporalKind) -> u16 {
+    match k {
+        TemporalKind::Date => SEEN_DATE,
+        TemporalKind::Time => SEEN_TIME,
+        TemporalKind::Timestamp => SEEN_TIMESTAMP,
+        TemporalKind::TimestampTz => SEEN_TIMESTAMPTZ,
+        TemporalKind::Interval => SEEN_INTERVAL,
+    }
+}
+
+/// The single temporal kind a key part holds (NULLs aside), if that is all it
+/// holds.
+fn sole_temporal(seen: u16) -> Option<TemporalKind> {
+    let v = seen & !SEEN_NULL;
+    [
+        TemporalKind::Date,
+        TemporalKind::Time,
+        TemporalKind::Timestamp,
+        TemporalKind::TimestampTz,
+        TemporalKind::Interval,
+    ]
+    .into_iter()
+    .find(|k| temporal_seen(*k) == v)
+}
+
+/// A text constant probing a part that holds one temporal kind is read as that
+/// kind — exactly what `Value::sql_cmp` does with it — so it can use the index.
+fn fit_temporal(v: Value, seen: u16) -> Value {
+    match (&v, sole_temporal(seen)) {
+        (Value::Text(s), Some(k)) => match crate::temporal::parse_as(k, s) {
+            Ok(t) => Value::Temporal(t),
+            Err(_) => v,
+        },
+        _ => v,
+    }
+}
+
+/// Append a date/time payload (class + fixed-width, sign-flipped big-endian).
+fn encode_temporal(out: &mut Vec<u8>, t: &Temporal) {
+    let (class, bytes): (u8, Vec<u8>) = match *t {
+        Temporal::Date(d) => (
+            CLASS_DATE,
+            ((d as u32) ^ 0x8000_0000).to_be_bytes().to_vec(),
+        ),
+        Temporal::Time(us) => (CLASS_TIME, flip64(us)),
+        Temporal::Timestamp(us) => (CLASS_TIMESTAMP, flip64(us)),
+        Temporal::TimestampTz(us, _) => (CLASS_TIMESTAMPTZ, flip64(us)),
+        Temporal::Interval(iv) => (
+            CLASS_INTERVAL,
+            ((iv.span() as u128) ^ (1u128 << 127))
+                .to_be_bytes()
+                .to_vec(),
+        ),
+    };
+    out.push(class);
+    out.extend_from_slice(&bytes);
+}
+
+fn flip64(v: i64) -> Vec<u8> {
+    ((v as u64) ^ (1u64 << 63)).to_be_bytes().to_vec()
+}
+
+/// Encoded length (class byte + payload) of a fixed-width temporal class.
+fn temporal_len(class: u8) -> Option<usize> {
+    match class {
+        CLASS_DATE => Some(1 + 4),
+        CLASS_TIME | CLASS_TIMESTAMP | CLASS_TIMESTAMPTZ => Some(1 + 8),
+        CLASS_INTERVAL => Some(1 + 16),
+        _ => None,
+    }
+}
 
 /// The "seen" bit of a value.
 fn seen_bit(v: &Value) -> u16 {
@@ -111,6 +209,7 @@ fn seen_bit(v: &Value) -> u16 {
         Value::Text(_) => SEEN_TEXT,
         Value::Blob(_) => SEEN_BLOB,
         Value::Vector(_) => SEEN_VECTOR,
+        Value::Temporal(t) => temporal_seen(t.kind()),
     }
 }
 
@@ -162,6 +261,7 @@ fn encode_value(out: &mut Vec<u8>, v: &Value) -> u16 {
             let bytes: Vec<u8> = x.iter().flat_map(|f| f.to_be_bytes()).collect();
             escape(out, &bytes);
         }
+        Value::Temporal(t) => encode_temporal(out, t),
         Value::Null => {}
     }
     seen_bit(v)
@@ -264,6 +364,10 @@ fn part_len(bytes: &[u8], desc: bool) -> Option<usize> {
                 i += 1;
             }
             Some(i + 1)
+        }
+        VALUE if temporal_len(at(1)?).is_some() => {
+            let n = 1 + temporal_len(at(1)?)?;
+            (bytes.len() >= n).then_some(n)
         }
         VALUE => {
             // Escaped payload: find the terminator `0x00 0x01`.
@@ -1116,8 +1220,18 @@ fn probe_use(seen: u16, v: &Value) -> ProbeUse {
         Value::Real(_) => numeric(SEEN_BIGINT | SEEN_DECIMAL),
         Value::Numeric(_) if seen & SEEN_TEXT != 0 => ProbeUse::No,
         Value::Numeric(_) => numeric(SEEN_REAL),
-        Value::Text(_) if seen & SEEN_DECIMAL != 0 => ProbeUse::No,
+        Value::Text(_) if seen & (SEEN_DECIMAL | TEMPORAL_FAMILY) != 0 => ProbeUse::No,
         Value::Text(_) => ProbeUse::Point,
+        // A date/time equals keys of another class only across kinds (via the
+        // session zone) or against text: then leave it to the scan.
+        Value::Temporal(t) => {
+            let own = temporal_seen(t.kind());
+            if seen & (TEMPORAL_FAMILY | SEEN_TEXT) & !own != 0 {
+                ProbeUse::No
+            } else {
+                ProbeUse::Point
+            }
+        }
     }
 }
 
@@ -1168,7 +1282,10 @@ pub(crate) fn value_bits(v: &Value) -> u16 {
 /// integers with large integers or REAL), or REAL meets NUMERIC.
 pub(crate) fn join_key_safe(a: u16, b: u16) -> bool {
     let cross = |x: u16, y: u16| (a & x != 0 && b & y != 0) || (a & y != 0 && b & x != 0);
-    !(cross(SEEN_TEXT, SEEN_DECIMAL)
+    let temporal = (a | b) & TEMPORAL_FAMILY;
+    let temporal_mix = temporal != 0 && ((a | b) & SEEN_TEXT != 0 || temporal.count_ones() > 1);
+    !(temporal_mix
+        || cross(SEEN_TEXT, SEEN_DECIMAL)
         || cross(SEEN_BIGINT, SEEN_BIGINT | SEEN_REAL)
         || cross(SEEN_REAL, SEEN_DECIMAL))
 }
@@ -1280,6 +1397,13 @@ fn constraint_on(
 /// equality that is not an exact point becomes a (widened) one-value range; an
 /// `IN` list with such a value, or any unusable value, drops the constraint.
 fn usable(k: Constraint, seen: u16) -> Option<Constraint> {
+    let fit = |v: Option<Value>| v.map(|v| fit_temporal(v, seen));
+    let k = match k {
+        Constraint::Eq(vs) => {
+            Constraint::Eq(vs.into_iter().map(|v| fit_temporal(v, seen)).collect())
+        }
+        Constraint::Range(lo, hi) => Constraint::Range(fit(lo), fit(hi)),
+    };
     match k {
         Constraint::Eq(vs) => {
             let uses: Vec<ProbeUse> = vs.iter().map(|v| probe_use(seen, v)).collect();
@@ -1921,6 +2045,7 @@ pub(crate) fn render(e: &Expr) -> Option<String> {
                 CastTarget::Bool => "boolean".to_string(),
                 CastTarget::Numeric(None) => "numeric".to_string(),
                 CastTarget::Numeric(Some((p, s))) => format!("numeric({p},{s})"),
+                CastTarget::Temporal(k) => k.sql_name().to_string(),
                 CastTarget::Passthrough => return None,
             };
             format!("({})::{t}", render(e)?)

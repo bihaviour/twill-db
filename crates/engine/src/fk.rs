@@ -899,9 +899,12 @@ fn key_of(vals: &[Value], idx: &[usize]) -> Option<String> {
             Value::Real(r) => Decimal::from_f64(*r).ok(),
             other => other.as_decimal(),
         };
-        let part = match exact {
-            Some(d) => format!("#{}", d.normalized()),
-            None => format!("{v:?}"),
+        let part = match (exact, v) {
+            (Some(d), _) => format!("#{}", d.normalized()),
+            // Date/time (#137): the equality-consistent key (ignores the
+            // timestamptz display stamp; intervals key by span).
+            (None, Value::Temporal(t)) => t.key(),
+            (None, _) => format!("{v:?}"),
         };
         k.push_str(&part);
         k.push('\u{1}');

@@ -14,7 +14,7 @@
 
 import { lib, isNull, STATUS, type Pointer } from "./ffi.ts";
 
-export type Param = number | bigint | string | Uint8Array | null | number[] | boolean;
+export type Param = number | bigint | string | Uint8Array | null | number[] | boolean | Date;
 export type Row = Record<string, string | null>;
 
 /** Error carrying the numeric EngineStatus and whether a retry may help. */
@@ -36,6 +36,8 @@ function encodeParam(p: Param): string {
   if (typeof p === "bigint") return "i" + p.toString();
   if (typeof p === "number") return (Number.isInteger(p) ? "i" : "f") + p.toString();
   if (typeof p === "string") return "s" + p;
+  // A Date binds as ISO-8601 text; a date/time column parses it (#137).
+  if (p instanceof Date) return "s" + p.toISOString();
   if (p instanceof Uint8Array) return "b" + Buffer.from(p).toString("base64");
   if (Array.isArray(p)) return "v" + p.join(",");
   throw new EngineError(STATUS.ERR_MISUSE, `unsupported parameter type: ${typeof p}`);

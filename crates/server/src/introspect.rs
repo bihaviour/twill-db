@@ -167,6 +167,10 @@ pub fn is_rls_session_stmt(s: &str) -> bool {
         "twill.jwt.claims",
         "request.jwt.claims",
         "twill.rls.bypass",
+        // The session `TimeZone` (#137) lives in the engine too: it governs
+        // timestamptz output, AT TIME ZONE and date_trunc there.
+        "time zone",
+        "timezone",
     ] {
         if let Some(after) = body.strip_prefix(name) {
             if after.is_empty()
@@ -297,6 +301,7 @@ fn sql_type_name(ty: ColumnType) -> String {
         ColumnType::Vector(n) => format!("vector({n})"),
         ColumnType::Numeric(Some((p, s))) => format!("numeric({p},{s})"),
         ColumnType::Numeric(None) => "numeric".to_string(),
+        ColumnType::Temporal(k) => k.sql_name().to_string(),
     }
 }
 
@@ -564,6 +569,10 @@ pub fn intercept(sql: &str, user: &str, database: &str) -> Canned {
     // SHOW <name> — one row named after the setting.
     if let Some(rest) = s.strip_prefix("show ") {
         let name = rest.trim();
+        // The session `TimeZone` is engine state (#137): ask the engine.
+        if name == "timezone" || name == "time zone" {
+            return Canned::Pass;
+        }
         return one_row(name, setting_value(name));
     }
 
