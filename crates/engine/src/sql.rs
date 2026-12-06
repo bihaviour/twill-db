@@ -1336,21 +1336,7 @@ impl Parser {
         let name = self.ident()?;
         // Optional type name (one or more words, optional (n) / (n,m)). SERIAL
         // family declares an integer autoincrement column.
-        let mut ty = ColumnType::Text;
-        let mut autoincrement = false;
-        if let Some(w) = self.peek_word() {
-            if !is_constraint_kw(w) {
-                let tyname = self.ident()?;
-                if is_serial_type(&tyname) {
-                    ty = ColumnType::Integer;
-                    autoincrement = true;
-                } else {
-                    ty = ColumnType::from_sql(&tyname);
-                }
-                ty = self.parse_type_size(ty)?;
-                ty = self.temporal_type_suffix(ty);
-            }
-        }
+        let (ty, mut autoincrement) = self.column_type()?;
         let mut primary_key = false;
         let mut not_null = false;
         let mut unique = false;
@@ -1597,6 +1583,31 @@ impl Parser {
     /// and ignored (affinity is name-based).
     /// `TIMESTAMP [(p)] WITH[OUT] TIME ZONE` / `TIME … ZONE` (#137): the
     /// trailing words pick `timestamptz` (or keep the zone-less type).
+    /// The optional type name of a column definition (one or more words,
+    /// optional `(n)` / `(n,m)`) and whether it is a SERIAL-family
+    /// autoincrement integer. No type word means TEXT affinity.
+    fn column_type(&mut self) -> Result<(ColumnType, bool)> {
+        match self.peek_word() {
+            Some(w) if !is_constraint_kw(w) => {}
+            _ => return Ok((ColumnType::Text, false)),
+        }
+        let tyname = self.ident()?;
+        let serial = is_serial_type(&tyname);
+        let mut ty = if serial {
+            ColumnType::Integer
+        } else {
+            ColumnType::from_sql(&tyname)
+        };
+        // Multi-word type names (`double precision`, `character varying`,
+        // `timestamp with time zone`) — same as `::` casts. The zone words
+        // decide the kind, so `with time zone` must not be dropped.
+        if self.eat_type_modifiers(&tyname) && ty == ColumnType::Temporal(TemporalKind::Timestamp) {
+            ty = ColumnType::Temporal(TemporalKind::TimestampTz);
+        }
+        ty = self.parse_type_size(ty)?;
+        Ok((self.temporal_type_suffix(ty), serial))
+    }
+
     fn temporal_type_suffix(&mut self, ty: ColumnType) -> ColumnType {
         let ColumnType::Temporal(k @ (TemporalKind::Timestamp | TemporalKind::Time)) = ty else {
             return ty;
