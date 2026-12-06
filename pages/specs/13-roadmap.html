@@ -315,6 +315,9 @@ const rows = await sql`select 1 as n`;</code></pre>
 <tr><td>#137</td><td>Native <code>date</code>/<code>time</code>/<code>timestamp</code>/<code>timestamptz</code>/<code>interval</code> with zone-aware arithmetic</td><td><code>temporal.rs</code></td><td>additive WAL value tags</td></tr>
 <tr><td>#139</td><td>Physical erasure and history retention — <code>purge_history</code> rewrites history so erased bytes are gone from every backend</td><td>storage <code>purge</code> + retention marks</td><td><code>STORAGE_TRAIT_VERSION</code> 4 (conformance C9)</td></tr>
 <tr><td>#140</td><td>Logical dump and restore, portable to stock PostgreSQL</td><td><code>twilldb</code> CLI (<code>manage</code>)</td><td>none</td></tr>
+<tr><td>#155</td><td><code>NUMERIC</code> special values <code>NaN</code>/<code>±Infinity</code> (Postgres 14+ arithmetic, ordering, typmod and aggregate rules; binary sign words)</td><td><code>decimal.rs</code>, server <code>types.rs</code>/<code>params.rs</code></td><td>none (WAL value tag 6 already carries text)</td></tr>
+<tr><td>#156</td><td><code>sum</code>/<code>avg</code> over integers return exact <code>NUMERIC</code> (Postgres' <code>sum(bigint)</code>/<code>avg(int)</code>) — <strong>behaviour change</strong></td><td><code>exec.rs</code>, <code>window.rs</code></td><td>none</td></tr>
+<tr><td>#158</td><td>pgwire binary results encoded by the advertised column OID (convert, or refuse with <code>42804</code>)</td><td>server <code>types.rs</code>/<code>session.rs</code></td><td>none</td></tr>
 <tr><td>#141</td><td>Cloud Run embedded profile — graceful lease handoff (drain, renew, fenced status) during revision rollouts</td><td>storage fence status, C ABI</td><td><code>STORAGE_TRAIT_VERSION</code> 5, <code>ENGINE_ABI_VERSION</code> 4</td></tr>
 </tbody>
 </table>

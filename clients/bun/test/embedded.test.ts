@@ -208,6 +208,15 @@ test("NUMERIC is exact and surfaces as a string (never a lossy float)", () => {
   ]);
   // Overflow is a typed SQL error with the Postgres message.
   expect(() => db.exec("INSERT INTO pay VALUES (3, 1e30)")).toThrow(/numeric field overflow/);
+  // sum/avg over integers are exact NUMERIC, as in Postgres (#156).
+  expect(db.query("SELECT sum(id) AS s, avg(id) AS a FROM pay")).toEqual([
+    { s: "3", a: "1.5000000000000000" },
+  ]);
+  // NaN / ±Infinity are NUMERIC values (#155); a typmod column rejects infinity.
+  expect(db.query("SELECT 'nan'::numeric AS n, '-inf'::numeric AS i")).toEqual([
+    { n: "NaN", i: "-Infinity" },
+  ]);
+  expect(() => db.exec("INSERT INTO pay VALUES (4, 'Infinity')")).toThrow(/infinite value/);
 });
 
 test("date/time columns: Date params in, Postgres text out (#137)", () => {

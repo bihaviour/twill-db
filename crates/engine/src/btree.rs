@@ -241,6 +241,18 @@ fn encode_value(out: &mut Vec<u8>, v: &Value) -> u16 {
                 NUM_NEG_INF
             });
         }
+        // The special values share the REAL sub-tags, so `'NaN'::numeric` and
+        // `'NaN'::real` key alike and sort above every number (#155).
+        Value::Numeric(d) if !d.is_finite() => {
+            out.push(CLASS_NUMERIC);
+            out.push(if d.is_nan() {
+                NUM_NAN
+            } else if d.is_negative() {
+                NUM_NEG_INF
+            } else {
+                NUM_POS_INF
+            });
+        }
         Value::Numeric(d) => {
             let s = d.to_string();
             match s.strip_prefix('-') {
@@ -1613,7 +1625,7 @@ fn plan_index(
     };
     let full_eq_unique = ix.def.unique && n_eq == keys.len() && combos == 1;
     let filter_driven = n_eq > 0 || range.is_some();
-    if !filter_driven && !(ordered.is_some() && has_limit) {
+    if !(filter_driven || ordered.is_some() && has_limit) {
         return None;
     }
     let score = if full_eq_unique {

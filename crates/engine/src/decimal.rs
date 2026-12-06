@@ -16,6 +16,12 @@
 //!
 //! Values are kept at their exact scale (`1.50` stays `1.50`); equality and
 //! ordering are numeric (`1.5 = 1.50`).
+//!
+//! The Postgres 14+ special values `NaN`, `Infinity` and `-Infinity` (#155)
+//! are modelled too: `NaN = NaN` and `NaN` sorts above every other value,
+//! `Infinity - Infinity` and `0 * Infinity` are `NaN`, a finite value divided
+//! by `±Infinity` is `0`, and a typmod column rejects infinities (but not
+//! `NaN`) with `numeric field overflow`.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -40,14 +46,14 @@ const MAX_DISPLAY_SCALE: i64 = 1000;
 pub enum NumError {
     /// Typmod overflow — SQLSTATE 22003.
     FieldOverflow { precision: u32, scale: u32 },
+    /// `±Infinity` into a typmod column — SQLSTATE 22003.
+    InfiniteFieldOverflow { precision: u32, scale: u32 },
     /// Beyond the representable shape — SQLSTATE 22003.
     OutOfRange,
     /// SQLSTATE 22012.
     DivisionByZero,
     /// Unparseable text — SQLSTATE 22P02.
     InvalidSyntax(String),
-    /// NaN / ±Infinity from a float (not modelled as numeric values).
-    NotFinite(f64),
 }
 
 impl fmt::Display for NumError {
@@ -66,12 +72,16 @@ impl fmt::Display for NumError {
                      must round to an absolute value less than {bound}"
                 )
             }
+            NumError::InfiniteFieldOverflow { precision, scale } => write!(
+                f,
+                "numeric field overflow: a field with precision {precision}, scale {scale} \
+                 cannot hold an infinite value"
+            ),
             NumError::OutOfRange => write!(f, "value overflows numeric format"),
             NumError::DivisionByZero => write!(f, "division by zero"),
             NumError::InvalidSyntax(s) => {
                 write!(f, "invalid input syntax for type numeric: \"{s}\"")
             }
-            NumError::NotFinite(x) => write!(f, "cannot convert {x} to numeric"),
         }
     }
 }
@@ -177,13 +187,24 @@ pub fn check_typmod(precision: i64, scale: i64) -> Result<(u16, u16)> {
     Ok((precision as u16, scale as u16))
 }
 
-/// An exact decimal. Invariant: `mag` has no most-significant zero limbs (an
-/// empty `mag` is zero) and zero is never negative.
+/// An exact decimal, or one of the special values. Invariant: `mag` has no
+/// most-significant zero limbs (an empty `mag` is zero) and zero is never
+/// negative. A special value has an empty `mag` and scale 0; `neg` carries the
+/// sign of an infinity and is false for `NaN`.
 #[derive(Clone, Debug)]
 pub struct Decimal {
+    kind: Kind,
     neg: bool,
     mag: Vec<u32>,
     scale: u32,
+}
+
+/// Finite, or one of Postgres' special numeric values (#155).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Finite,
+    NaN,
+    Inf,
 }
 
 /// How [`Decimal::rescale`] treats the dropped digits.
@@ -199,7 +220,45 @@ impl Decimal {
     fn from_parts(neg: bool, mut mag: Vec<u32>, scale: u32) -> Decimal {
         trim(&mut mag);
         let neg = neg && !mag.is_empty();
-        Decimal { neg, mag, scale }
+        Decimal {
+            kind: Kind::Finite,
+            neg,
+            mag,
+            scale,
+        }
+    }
+
+    fn special(kind: Kind, neg: bool) -> Decimal {
+        Decimal {
+            kind,
+            neg: neg && kind == Kind::Inf,
+            mag: Vec::new(),
+            scale: 0,
+        }
+    }
+
+    /// `NaN`.
+    pub fn nan() -> Decimal {
+        Decimal::special(Kind::NaN, false)
+    }
+
+    /// `Infinity`, or `-Infinity` when `neg`.
+    pub fn infinity(neg: bool) -> Decimal {
+        Decimal::special(Kind::Inf, neg)
+    }
+
+    pub fn is_nan(&self) -> bool {
+        self.kind == Kind::NaN
+    }
+
+    /// `Infinity` or `-Infinity`.
+    pub fn is_infinite(&self) -> bool {
+        self.kind == Kind::Inf
+    }
+
+    /// Neither `NaN` nor an infinity.
+    pub fn is_finite(&self) -> bool {
+        self.kind == Kind::Finite
     }
 
     pub fn zero() -> Decimal {
@@ -222,16 +281,17 @@ impl Decimal {
     }
 
     pub fn is_zero(&self) -> bool {
-        self.mag.is_empty()
+        self.is_finite() && self.mag.is_empty()
     }
 
     pub fn is_negative(&self) -> bool {
         self.neg
     }
 
-    /// `-1`, `0` or `1`.
+    /// `-1`, `0` or `1` (an infinity has its sign; `NaN` reports `0` — the
+    /// SQL `sign()` maps it to `NaN` itself).
     pub fn signum(&self) -> i64 {
-        if self.is_zero() {
+        if self.is_zero() || self.is_nan() {
             0
         } else if self.neg {
             -1
@@ -242,10 +302,14 @@ impl Decimal {
 
     /// Parse `[+-]digits[.digits][e[+-]digits]` (surrounding whitespace allowed).
     /// The scale is the literal's fraction length less the exponent, so `2.50`
-    /// keeps scale 2 and `1.5e1` is `15` (scale 0).
+    /// keeps scale 2 and `1.5e1` is `15` (scale 0). The special values are
+    /// `NaN` and `[+-]Infinity` / `[+-]inf`, case-insensitive (Postgres 14+).
     pub fn parse(text: &str) -> std::result::Result<Decimal, NumError> {
         let bad = || NumError::InvalidSyntax(text.to_string());
         let s = text.trim();
+        if let Some(d) = parse_special(s) {
+            return Ok(d);
+        }
         let (neg, body) = match s.as_bytes().first() {
             Some(b'-') => (true, &s[1..]),
             Some(b'+') => (false, &s[1..]),
@@ -298,21 +362,34 @@ impl Decimal {
     }
 
     /// Convert a float through its shortest round-tripping decimal text (the
-    /// same digits Rust/JS print), so `0.1::numeric` is exactly `0.1`.
+    /// same digits Rust/JS print), so `0.1::numeric` is exactly `0.1`. A
+    /// non-finite float becomes the matching special value.
     pub fn from_f64(x: f64) -> std::result::Result<Decimal, NumError> {
-        if !x.is_finite() {
-            return Err(NumError::NotFinite(x));
+        if x.is_nan() {
+            return Ok(Decimal::nan());
+        }
+        if x.is_infinite() {
+            return Ok(Decimal::infinity(x < 0.0));
         }
         Decimal::parse(&format!("{x}"))
     }
 
     /// Nearest `f64` (correctly rounded from the exact decimal text).
     pub fn to_f64(&self) -> f64 {
-        self.to_string().parse().unwrap_or(f64::NAN)
+        match self.kind {
+            Kind::NaN => f64::NAN,
+            Kind::Inf if self.neg => f64::NEG_INFINITY,
+            Kind::Inf => f64::INFINITY,
+            Kind::Finite => self.to_string().parse().unwrap_or(f64::NAN),
+        }
     }
 
-    /// Round half away from zero to an integer; `None` if outside `i64`.
+    /// Round half away from zero to an integer; `None` if outside `i64` or
+    /// not finite.
     pub fn to_i64(&self) -> Option<i64> {
+        if !self.is_finite() {
+            return None;
+        }
         let r = self.round(0);
         if r.mag.len() > 3 {
             return None;
@@ -332,22 +409,31 @@ impl Decimal {
         }
     }
 
-    /// True when there is no nonzero fraction digit.
+    /// True when finite with no nonzero fraction digit.
     pub fn is_integral(&self) -> bool {
-        self.trunc(0) == *self
+        self.is_finite() && self.trunc(0) == *self
     }
 
     pub fn neg(&self) -> Decimal {
-        Decimal::from_parts(!self.neg, self.mag.clone(), self.scale)
+        match self.kind {
+            Kind::Finite => Decimal::from_parts(!self.neg, self.mag.clone(), self.scale),
+            kind => Decimal::special(kind, !self.neg),
+        }
     }
 
     pub fn abs(&self) -> Decimal {
-        Decimal::from_parts(false, self.mag.clone(), self.scale)
+        match self.kind {
+            Kind::Finite => Decimal::from_parts(false, self.mag.clone(), self.scale),
+            kind => Decimal::special(kind, false),
+        }
     }
 
     /// Strip trailing fraction zeros (`1.500` → `1.5`, `2.00` → `2`): the
     /// canonical form for hashing/grouping keys, where `1.5 = 1.50`.
     pub fn normalized(&self) -> Decimal {
+        if !self.is_finite() {
+            return self.clone();
+        }
         let digits = mag_to_digits(&self.mag);
         let zeros = digits.bytes().rev().take_while(|c| *c == b'0').count();
         let drop = zeros.min(self.scale as usize);
@@ -362,6 +448,14 @@ impl Decimal {
     }
 
     pub fn add(&self, o: &Decimal) -> std::result::Result<Decimal, NumError> {
+        match (self.kind, o.kind) {
+            (Kind::NaN, _) | (_, Kind::NaN) => return Ok(Decimal::nan()),
+            // Infinity + -Infinity is NaN; otherwise the infinity wins.
+            (Kind::Inf, Kind::Inf) if self.neg != o.neg => return Ok(Decimal::nan()),
+            (Kind::Inf, _) => return Ok(self.clone()),
+            (_, Kind::Inf) => return Ok(o.clone()),
+            (Kind::Finite, Kind::Finite) => {}
+        }
         let s = self.scale.max(o.scale);
         add_signed(self.neg, &self.aligned(s), o.neg, &o.aligned(s), s).checked()
     }
@@ -371,6 +465,16 @@ impl Decimal {
     }
 
     pub fn mul(&self, o: &Decimal) -> std::result::Result<Decimal, NumError> {
+        if self.is_nan() || o.is_nan() {
+            return Ok(Decimal::nan());
+        }
+        if self.is_infinite() || o.is_infinite() {
+            // 0 * Infinity is NaN; otherwise the signs multiply.
+            if self.is_zero() || o.is_zero() {
+                return Ok(Decimal::nan());
+            }
+            return Ok(Decimal::infinity(self.is_negative() != o.is_negative()));
+        }
         if self.scale as i64 + o.scale as i64 > MAX_SCALE {
             return Err(NumError::OutOfRange);
         }
@@ -385,6 +489,21 @@ impl Decimal {
     /// Postgres `numeric_div`: the result scale comes from [`div_scale`], the
     /// last digit rounded half away from zero.
     pub fn div(&self, o: &Decimal) -> std::result::Result<Decimal, NumError> {
+        if self.is_nan() || o.is_nan() {
+            return Ok(Decimal::nan());
+        }
+        if self.is_infinite() {
+            if o.is_infinite() {
+                return Ok(Decimal::nan()); // Infinity / Infinity
+            }
+            if o.is_zero() {
+                return Err(NumError::DivisionByZero);
+            }
+            return Ok(Decimal::infinity(self.neg != o.neg));
+        }
+        if o.is_infinite() {
+            return Ok(Decimal::zero()); // finite / Infinity
+        }
         if o.is_zero() {
             return Err(NumError::DivisionByZero);
         }
@@ -412,8 +531,17 @@ impl Decimal {
     /// Truncated remainder (`x - trunc(x/y)·y`) at `max(scale)`, carrying the
     /// dividend's sign — Postgres `numeric_mod`.
     pub fn rem(&self, o: &Decimal) -> std::result::Result<Decimal, NumError> {
+        if self.is_nan() || o.is_nan() {
+            return Ok(Decimal::nan());
+        }
         if o.is_zero() {
             return Err(NumError::DivisionByZero);
+        }
+        if self.is_infinite() {
+            return Ok(Decimal::nan()); // Infinity % any nonzero
+        }
+        if o.is_infinite() {
+            return Ok(self.clone()); // finite % Infinity is the dividend
         }
         let s = self.scale.max(o.scale);
         let (_, r) = mag_divrem(&self.aligned(s), &o.aligned(s));
@@ -446,6 +574,11 @@ impl Decimal {
         precision: u32,
         scale: u32,
     ) -> std::result::Result<Decimal, NumError> {
+        match self.kind {
+            Kind::NaN => return Ok(self.clone()),
+            Kind::Inf => return Err(NumError::InfiniteFieldOverflow { precision, scale }),
+            Kind::Finite => {}
+        }
         let r = self.round(scale as i64);
         if ndigits(&r.mag) > precision {
             return Err(NumError::FieldOverflow { precision, scale });
@@ -459,6 +592,9 @@ impl Decimal {
     }
 
     fn rescale(&self, s: i64, mode: Rounding) -> Decimal {
+        if !self.is_finite() {
+            return self.clone(); // round/trunc/ceil/floor keep a special value
+        }
         let s = s.clamp(-MAX_INT_DIGITS, MAX_SCALE);
         let cur = self.scale as i64;
         if s >= cur {
@@ -539,6 +675,21 @@ fn div_scale(a: &Decimal, b: &Decimal) -> u32 {
         .clamp(0, MAX_DISPLAY_SCALE) as u32
 }
 
+/// `NaN` / `[+-]Infinity` / `[+-]inf` (case-insensitive), as Postgres'
+/// `numeric_in` accepts them; `None` for anything else.
+fn parse_special(s: &str) -> Option<Decimal> {
+    if s.eq_ignore_ascii_case("nan") {
+        return Some(Decimal::nan());
+    }
+    let (neg, body) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    (body.eq_ignore_ascii_case("infinity") || body.eq_ignore_ascii_case("inf"))
+        .then(|| Decimal::infinity(neg))
+}
+
 fn add_signed(a_neg: bool, a: &[u32], b_neg: bool, b: &[u32], scale: u32) -> Decimal {
     if a_neg == b_neg {
         return Decimal::from_parts(a_neg, mag_add(a, b), scale);
@@ -564,7 +715,19 @@ impl PartialOrd for Decimal {
 }
 
 impl Ord for Decimal {
+    /// Numeric order, with `-Infinity` below and `Infinity` then `NaN` above
+    /// every finite value; `NaN = NaN` (Postgres' btree order).
     fn cmp(&self, o: &Self) -> Ordering {
+        let rank = |d: &Decimal| match d.kind {
+            Kind::Inf if d.neg => 0,
+            Kind::Finite => 1,
+            Kind::Inf => 2,
+            Kind::NaN => 3,
+        };
+        let (ra, rb) = (rank(self), rank(o));
+        if ra != 1 || rb != 1 {
+            return ra.cmp(&rb);
+        }
         match (self.neg, o.neg) {
             (false, true) => Ordering::Greater,
             (true, false) => Ordering::Less,
@@ -584,6 +747,12 @@ impl Ord for Decimal {
 /// Plain (never exponent) notation at the value's exact scale.
 impl fmt::Display for Decimal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind {
+            Kind::NaN => return f.write_str("NaN"),
+            Kind::Inf if self.neg => return f.write_str("-Infinity"),
+            Kind::Inf => return f.write_str("Infinity"),
+            Kind::Finite => {}
+        }
         let mut d = mag_to_digits(&self.mag);
         let sc = self.scale as usize;
         if self.neg {
@@ -810,7 +979,9 @@ mod tests {
         ] {
             assert_eq!(d(input).to_string(), out, "{input}");
         }
-        for bad in ["", ".", "abc", "1.2.3", "1e", "--1", "1e+", "NaN", "1 2"] {
+        for bad in [
+            "", ".", "abc", "1.2.3", "1e", "--1", "1e+", "-NaN", "+NaN", "infinit", "1 2",
+        ] {
             assert!(
                 matches!(Decimal::parse(bad), Err(NumError::InvalidSyntax(_))),
                 "{bad}"
@@ -948,12 +1119,94 @@ mod tests {
             Decimal::from_f64(1e20).unwrap().to_string(),
             "100000000000000000000"
         );
-        assert!(Decimal::from_f64(f64::NAN).is_err());
+        assert!(Decimal::from_f64(f64::NAN).unwrap().is_nan());
+        assert_eq!(
+            Decimal::from_f64(f64::NEG_INFINITY).unwrap().to_string(),
+            "-Infinity"
+        );
         assert_eq!(d("0.1").to_f64(), 0.1);
         assert!(d("2.000").is_integral());
         assert!(!d("2.001").is_integral());
         assert_eq!(d("-3.2").signum(), -1);
         assert_eq!(d("-3.2").abs().to_string(), "3.2");
+    }
+
+    #[test]
+    fn special_values_parse_and_render() {
+        for (input, out) in [
+            ("NaN", "NaN"),
+            ("nan", "NaN"),
+            (" NAN ", "NaN"),
+            ("Infinity", "Infinity"),
+            ("+infinity", "Infinity"),
+            ("inf", "Infinity"),
+            ("-Infinity", "-Infinity"),
+            ("-INF", "-Infinity"),
+        ] {
+            assert_eq!(d(input).to_string(), out, "{input}");
+        }
+        assert!(d("NaN").is_nan() && !d("NaN").is_finite());
+        assert!(d("-inf").is_infinite() && d("-inf").is_negative());
+        assert!(!d("NaN").is_zero() && !d("inf").is_integral());
+        assert!(d("NaN").to_f64().is_nan());
+        assert_eq!(d("-inf").to_f64(), f64::NEG_INFINITY);
+        assert_eq!(d("inf").to_i64(), None);
+        assert_eq!(d("NaN").to_i64(), None);
+    }
+
+    #[test]
+    fn special_values_arithmetic_follows_postgres() {
+        let (nan, inf, ninf) = (d("NaN"), d("Infinity"), d("-Infinity"));
+        assert_eq!(s(inf.sub(&inf)), "NaN");
+        assert_eq!(s(inf.add(&ninf)), "NaN");
+        assert_eq!(s(inf.add(&inf)), "Infinity");
+        assert_eq!(s(inf.add(&d("-5"))), "Infinity");
+        assert_eq!(s(d("5").sub(&inf)), "-Infinity");
+        assert_eq!(s(nan.add(&d("1"))), "NaN");
+        assert_eq!(s(d("0").mul(&inf)), "NaN");
+        assert_eq!(s(d("-2").mul(&inf)), "-Infinity");
+        assert_eq!(s(ninf.mul(&ninf)), "Infinity");
+        assert_eq!(s(nan.mul(&d("0"))), "NaN");
+        assert_eq!(s(inf.div(&d("-2"))), "-Infinity");
+        assert_eq!(s(d("5").div(&inf)), "0");
+        assert_eq!(s(inf.div(&inf)), "NaN");
+        assert_eq!(s(nan.div(&d("0"))), "NaN");
+        assert_eq!(inf.div(&d("0")), Err(NumError::DivisionByZero));
+        assert_eq!(d("1").div(&d("0")), Err(NumError::DivisionByZero));
+        assert_eq!(s(inf.rem(&d("3"))), "NaN");
+        assert_eq!(s(d("7.5").rem(&ninf)), "7.5");
+        assert_eq!(inf.rem(&d("0")), Err(NumError::DivisionByZero));
+        assert_eq!(ninf.neg().to_string(), "Infinity");
+        assert_eq!(nan.neg().to_string(), "NaN");
+        assert_eq!(ninf.abs().to_string(), "Infinity");
+        for f in [Decimal::ceil, Decimal::floor] {
+            assert_eq!(f(&nan).to_string(), "NaN");
+            assert_eq!(f(&ninf).to_string(), "-Infinity");
+        }
+        assert_eq!(inf.round(2).to_string(), "Infinity");
+        assert_eq!(nan.trunc(0).to_string(), "NaN");
+    }
+
+    #[test]
+    fn special_values_order_and_typmod() {
+        let (nan, inf, ninf) = (d("NaN"), d("Infinity"), d("-Infinity"));
+        assert_eq!(nan, d("nan"));
+        assert!(nan > inf && inf > d("1e100") && d("-1e100") > ninf);
+        assert!(nan > ninf && ninf < d("0"));
+        assert_eq!(inf, d("inf"));
+        assert_ne!(inf, ninf);
+        assert_eq!(nan.normalized().to_string(), "NaN");
+        assert_eq!(s(nan.apply_typmod(5, 2)), "NaN");
+        let err = inf.apply_typmod(5, 2).unwrap_err();
+        assert_eq!(
+            err,
+            NumError::InfiniteFieldOverflow {
+                precision: 5,
+                scale: 2
+            }
+        );
+        assert!(err.to_string().starts_with("numeric field overflow"));
+        assert!(ninf.apply_typmod(10, 0).is_err());
     }
 
     #[test]

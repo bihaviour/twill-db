@@ -57,6 +57,8 @@ fn scalar_i64(conn: &mut Connection, sql: &str) -> i64 {
     let rs = conn.query(sql).unwrap();
     match &rs.rows[0][0] {
         Value::Int(n) => *n,
+        // `sum` over integers is an integral NUMERIC (#156).
+        Value::Numeric(d) if d.is_integral() => d.to_i64().expect("sum fits i64"),
         other => panic!("expected integer scalar, got {other:?}"),
     }
 }

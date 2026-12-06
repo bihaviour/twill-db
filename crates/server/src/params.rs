@@ -268,9 +268,14 @@ fn numeric_recv(b: &[u8]) -> Option<Result<Value, ParamError>> {
     if ndigits < 0 || b.len() != 8 + 2 * ndigits as usize || dscale > 0x3FFF {
         return None;
     }
-    let neg = match numeric_sign(sign)? {
-        Ok(neg) => neg,
-        Err(e) => return Some(Err(e)),
+    // The sign word; NaN / ±Infinity are the special words (#155).
+    let neg = match sign {
+        0x0000 => false,
+        0x4000 => true,
+        0xC000 => return Some(Ok(Value::Numeric(Decimal::nan()))),
+        0xD000 => return Some(Ok(Value::Numeric(Decimal::infinity(false)))),
+        0xF000 => return Some(Ok(Value::Numeric(Decimal::infinity(true)))),
+        _ => return None,
     };
     let mut digits = String::with_capacity(4 * ndigits as usize);
     for k in 0..ndigits as usize {
@@ -288,20 +293,6 @@ fn numeric_recv(b: &[u8]) -> Option<Result<Value, ParamError>> {
     let sign = if neg { "-" } else { "" };
     let d = Decimal::parse(&format!("{sign}{digits}e{exp}")).ok()?;
     Some(Ok(Value::Numeric(d.round(dscale as i64))))
-}
-
-/// The `numeric_send` sign word: `None` if malformed, `Err` for the special
-/// values the engine does not model yet (NaN / ±Infinity, #155).
-fn numeric_sign(sign: u16) -> Option<Result<bool, ParamError>> {
-    match sign {
-        0x0000 => Some(Ok(false)),
-        0x4000 => Some(Ok(true)),
-        0xC000 | 0xD000 | 0xF000 => Some(Err((
-            "0A000",
-            "numeric NaN/Infinity parameters are not supported".to_string(),
-        ))),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -391,8 +382,11 @@ mod tests {
             )),
             "12345678901234567890.90"
         );
-        let e = bin(OID_NUMERIC, &numeric_send(0, 0, 0xC000, 0, &[])).unwrap_err();
-        assert_eq!(e.0, "0A000");
+        // #155: the special sign words decode to NaN / ±Infinity.
+        assert_eq!(n(numeric_send(0, 0, 0xC000, 0, &[])), "NaN");
+        assert_eq!(n(numeric_send(0, 0, 0xD000, 0, &[])), "Infinity");
+        assert_eq!(n(numeric_send(0, 0, 0xF000, 0, &[])), "-Infinity");
+        assert!(bin(OID_NUMERIC, &numeric_send(0, 0, 0x8000, 0, &[])).is_err());
     }
 
     #[test]
