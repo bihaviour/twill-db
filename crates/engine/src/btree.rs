@@ -2046,6 +2046,7 @@ pub(crate) fn render(e: &Expr) -> Option<String> {
                 CastTarget::Numeric(None) => "numeric".to_string(),
                 CastTarget::Numeric(Some((p, s))) => format!("numeric({p},{s})"),
                 CastTarget::Temporal(k) => k.sql_name().to_string(),
+                CastTarget::Bytea => "bytea".to_string(),
                 CastTarget::Passthrough => return None,
             };
             format!("({})::{t}", render(e)?)

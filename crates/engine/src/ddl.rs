@@ -229,6 +229,7 @@ fn dispatch(ov: &mut DdlOverlay, stmt: &Stmt) -> Result<Vec<WalOp>> {
                 )));
             }
             store.insert_view(name.clone(), (**query).clone());
+            store.set_view_sql(name, sql);
             Ok(vec![WalOp::CreateView {
                 name: name.clone(),
                 sql: sql.clone(),

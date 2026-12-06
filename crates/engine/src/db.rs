@@ -681,6 +681,7 @@ pub(crate) fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
         // than aborting recovery).
         WalOp::CreateView { name, sql } => {
             if let Ok((crate::sql::Stmt::CreateView { query, .. }, _)) = crate::sql::parse(&sql) {
+                store.set_view_sql(&name, &sql);
                 store.replay_create_view(name, *query);
             }
         }

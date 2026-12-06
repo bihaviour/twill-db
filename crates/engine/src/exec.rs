@@ -542,6 +542,12 @@ fn cast_value(v: Value, target: CastTarget) -> Result<Value> {
             None => Ok(Value::Null),
         },
         CastTarget::Numeric(typmod) => to_numeric(v, typmod),
+        CastTarget::Bytea => Ok(match v {
+            Value::Text(s) => crate::value::decode_bytea_hex(&s)
+                .map(Value::Blob)
+                .unwrap_or(Value::Text(s)),
+            other => other,
+        }),
         CastTarget::Temporal(kind) => crate::temporal::coerce(kind, v),
         CastTarget::Passthrough => Ok(v),
     }
@@ -1601,6 +1607,7 @@ fn cast_column_type(t: CastTarget) -> ColumnType {
         CastTarget::Int | CastTarget::Bool => ColumnType::Integer,
         CastTarget::Real => ColumnType::Real,
         CastTarget::Numeric(typmod) => ColumnType::Numeric(typmod),
+        CastTarget::Bytea => ColumnType::Blob,
         CastTarget::Temporal(kind) => ColumnType::Temporal(kind),
         CastTarget::Text | CastTarget::Passthrough => ColumnType::Text,
     }
