@@ -1182,30 +1182,9 @@ impl Parser {
         let _ = self.eat_kw("if") && self.eat_kw("exists");
         let table = self.ident()?;
         let action = if self.eat_kw("add") {
-            if self.is_kw("constraint") || self.is_kw("foreign") {
-                self.alter_add_constraint()?
-            } else {
-                let _ = self.eat_kw("column");
-                AlterAction::AddColumn(self.column_spec()?)
-            }
+            self.alter_add()?
         } else if self.eat_kw("drop") {
-            if self.eat_kw("constraint") {
-                let if_exists = self.eat_kw("if") && self.eat_kw("exists");
-                let name = self.ident()?;
-                // `RESTRICT` is the default; `CASCADE` has nothing further to
-                // drop for a foreign key, so both are accepted.
-                let _ = self.eat_kw("restrict") || self.eat_kw("cascade");
-                return Ok(Stmt::AlterTable {
-                    table,
-                    action: AlterAction::DropConstraint { name, if_exists },
-                });
-            }
-            let _ = self.eat_kw("column");
-            let if_exists = self.eat_kw("if") && self.eat_kw("exists");
-            AlterAction::DropColumn {
-                name: self.ident()?,
-                if_exists,
-            }
+            self.alter_drop()?
         } else if self.eat_kw("rename") {
             if self.eat_kw("to") {
                 AlterAction::RenameTable { to: self.ident()? }
@@ -1234,6 +1213,34 @@ impl Parser {
             ));
         };
         Ok(Stmt::AlterTable { table, action })
+    }
+
+    /// `ALTER TABLE … ADD`: a column, or a foreign-key constraint (#133).
+    fn alter_add(&mut self) -> Result<AlterAction> {
+        if self.is_kw("constraint") || self.is_kw("foreign") {
+            return self.alter_add_constraint();
+        }
+        let _ = self.eat_kw("column");
+        Ok(AlterAction::AddColumn(self.column_spec()?))
+    }
+
+    /// `ALTER TABLE … DROP`: `CONSTRAINT [IF EXISTS] n` (#133) or `[COLUMN]
+    /// [IF EXISTS] c`.
+    fn alter_drop(&mut self) -> Result<AlterAction> {
+        if self.eat_kw("constraint") {
+            let if_exists = self.eat_kw("if") && self.eat_kw("exists");
+            let name = self.ident()?;
+            // `RESTRICT` is the default; `CASCADE` has nothing further to drop
+            // for a foreign key, so both are accepted.
+            let _ = self.eat_kw("restrict") || self.eat_kw("cascade");
+            return Ok(AlterAction::DropConstraint { name, if_exists });
+        }
+        let _ = self.eat_kw("column");
+        let if_exists = self.eat_kw("if") && self.eat_kw("exists");
+        Ok(AlterAction::DropColumn {
+            name: self.ident()?,
+            if_exists,
+        })
     }
 
     fn column_spec(&mut self) -> Result<ColumnSpec> {
