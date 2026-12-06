@@ -188,30 +188,8 @@ fn explain_result(stmt: &Stmt, access: Option<String>) -> ResultSet {
 
 /// The single-table access path line for `EXPLAIN` (`None` for other shapes).
 fn explain_access(store: &crate::store::Store, stmt: &Stmt, params: &[Value]) -> Option<String> {
-    use crate::sql::FromClause;
     let (table, filter, order, has_limit) = match stmt {
-        Stmt::Select(sel) => match &sel.from {
-            Some(FromClause::Table { name, .. })
-                if store.table(name).is_some()
-                    && sel.set_ops.is_empty()
-                    && sel.with.is_empty()
-                    && !sel.distinct =>
-            {
-                let aggregated = !sel.group_by.is_empty() || sel.having.is_some();
-                let order = if aggregated {
-                    Vec::new()
-                } else {
-                    sel.order_by.clone()
-                };
-                (
-                    name.as_str(),
-                    sel.filter.as_ref(),
-                    order,
-                    sel.limit.is_some(),
-                )
-            }
-            _ => return None,
-        },
+        Stmt::Select(sel) => crate::exec::select_access_inputs(store, sel)?,
         Stmt::Update {
             table,
             filter,
@@ -262,6 +240,24 @@ impl Connection {
             vector_ef_search: None,
             session: SessionContext::default(),
         })
+    }
+
+    /// Wrap an already-open database (used by [`crate::lease`]'s entry points).
+    pub(crate) fn from_database(db: Arc<Database>) -> Connection {
+        Connection {
+            db,
+            txn: None,
+            last_error: CString::default(),
+            last_changes: 0,
+            last_lsn: 0,
+            vector_ef_search: None,
+            session: SessionContext::default(),
+        }
+    }
+
+    /// The shared database behind this connection.
+    pub(crate) fn database(&self) -> &Arc<Database> {
+        &self.db
     }
 
     /// Open `url` as a **read-only snapshot** (#142) — the reusable entry point
@@ -1167,6 +1163,18 @@ impl Statement {
     /// pgwire server to answer `Describe` (ParameterDescription).
     pub fn param_count(&self) -> usize {
         self.nparams
+    }
+
+    /// The type each parameter (`$1` first) resolves to from its context in
+    /// the statement — an `INSERT`/`UPDATE` target column, the other side of a
+    /// comparison / `IN` / `BETWEEN`, a `::type` cast, `LIMIT`/`OFFSET` — the
+    /// way Postgres types an `unknown` parameter (#132). `None` where nothing
+    /// in the statement determines it. Read-only: binding and execution are
+    /// unchanged. Used by the pgwire server for undeclared (OID 0) parameters.
+    pub fn param_types(&self) -> Vec<Option<crate::value::ColumnType>> {
+        // Safety: the owning handle outlives the statement (caller contract).
+        let conn = unsafe { &*self.conn };
+        crate::params_infer::infer(&self.stmt, self.nparams, &conn.db.catalog())
     }
 
     /// Force execution (idempotent), so column metadata is available before the

@@ -167,6 +167,22 @@ test("read-only snapshot beside a live writer (#142)", () => {
   });
 });
 
+test("drain stops writes with a retryable ERR_FENCED error (#141)", () => {
+  withDb((db) => {
+    db.exec("CREATE TABLE ledger (id INTEGER PRIMARY KEY, amount INTEGER)");
+    db.exec("INSERT INTO ledger VALUES (1, 10)");
+    assert.equal(db.writerState, "writer");
+    db.renewLease();
+    db.drain();
+    assert.equal(db.writerState, "draining");
+    assert.throws(
+      () => db.exec("INSERT INTO ledger VALUES (2, 10)"),
+      (e: unknown) => e instanceof EngineError && e.fenced && e.retryable && e.status === 8,
+    );
+    assert.equal(db.query("SELECT count(*) AS n FROM ledger")[0].n, "1");
+  });
+});
+
 test("NUMERIC is exact and surfaces as a string (never a lossy float)", () => {
   withDb((db) => {
     db.exec("CREATE TABLE pay (id INTEGER PRIMARY KEY, amt NUMERIC(24,2))");
@@ -176,6 +192,15 @@ test("NUMERIC is exact and surfaces as a string (never a lossy float)", () => {
     assert.deepEqual(rows, [{ amt: "19.99" }, { amt: "1234567890123456789.13" }]);
     assert.deepEqual(db.query("SELECT 0.1 + 0.2 AS s"), [{ s: "0.3" }]);
     assert.throws(() => db.exec("INSERT INTO pay VALUES (3, 1e30)"), /numeric field overflow/);
+    // sum/avg over integers are exact NUMERIC, as in Postgres (#156).
+    assert.deepEqual(db.query("SELECT sum(id) AS s, avg(id) AS a FROM pay"), [
+      { s: "3", a: "1.5000000000000000" },
+    ]);
+    // NaN / ±Infinity are NUMERIC values (#155); a typmod column rejects infinity.
+    assert.deepEqual(db.query("SELECT 'nan'::numeric AS n, '-inf'::numeric AS i"), [
+      { n: "NaN", i: "-Infinity" },
+    ]);
+    assert.throws(() => db.exec("INSERT INTO pay VALUES (4, 'Infinity')"), /infinite value/);
   });
 });
 

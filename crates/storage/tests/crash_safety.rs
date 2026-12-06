@@ -268,6 +268,112 @@ fn exp4b_acked_commit_survives_crash_before_flush() {
     assert!(block_on(s.durable_lsn()).unwrap().0 >= acked.last().unwrap().1);
 }
 
+// ---- #141: crash during a writer-lease handoff -----------------------------
+
+/// A seeded sweep over the rollout handoff: an old writer acks some commits; a
+/// new writer takes over (its acquire seals the log tail with a barrier
+/// segment) and acks more; a deterministic fault crashes the *new* writer at a
+/// chosen CAS — the barrier itself or one of its commits, before or after
+/// durability. The old writer's post-take-over append must be fenced. A third
+/// instance then recovers the same durable store and the oracle requires: every
+/// commit acked by either writer is present and byte-intact, no fenced write is
+/// present, LSNs are gap-free, and the recovering writer continues the stream.
+#[test]
+fn exp4c_crash_during_lease_handoff_mem_and_fs() {
+    for seed in 1..=120u64 {
+        let fs_root = unique_root("handoff");
+        let store: Arc<dyn ObjectStore> = if seed % 3 == 0 {
+            Arc::new(FsObjectStore::open(&fs_root).expect("fs root"))
+        } else {
+            Arc::new(MemObjectStore::new())
+        };
+        let open = |s: Arc<dyn ObjectStore>| {
+            ObjectStorage::with_store(s, PREFIX, ObjectConfig::default()).expect("open")
+        };
+        let mode = if seed % 2 == 0 {
+            FaultMode::AfterOp
+        } else {
+            FaultMode::BeforeOp
+        };
+        let label = format!("handoff seed={seed} {mode:?}");
+        let mut acked: Vec<(String, u64)> = Vec::new();
+
+        // Old writer: acks 1..=4 commits.
+        let old = open(store.clone());
+        let t_old = block_on(old.acquire_fence(WriterId(1))).unwrap();
+        for i in 0..(seed % 4 + 1) {
+            let p = format!("old-{i}");
+            let l = block_on(old.append_wal(&t_old, &[WalRecord::new(p.clone().into_bytes())]));
+            acked.push((p, l.unwrap().0));
+        }
+
+        // New writer over a fault wrapper; the fault fires at its N-th
+        // put-if-absent: #1 is the acquire barrier, #2.. are its commits.
+        let fault = FaultObjectStore::new(store.clone());
+        fault.arm(FaultPlan {
+            kind: FaultKind::PutIfAbsent,
+            fire_at: seed % 5 + 1,
+            mode,
+        });
+        let new = open(fault.clone() as Arc<dyn ObjectStore>);
+        if let Ok(t_new) = block_on(new.acquire_fence(WriterId(2))) {
+            for i in 0..6 {
+                let p = format!("new-{i}");
+                match block_on(new.append_wal(&t_new, &[WalRecord::new(p.clone().into_bytes())])) {
+                    Ok(l) => acked.push((p, l.0)),
+                    Err(_) => break, // the crash
+                }
+            }
+        }
+        // The old writer, still running, must be fenced if the epoch moved.
+        let late = block_on(old.append_wal(&t_old, &[WalRecord::new(b"old-late".to_vec())]));
+        let epoch_moved = block_on(old.fence_status())
+            .unwrap()
+            .is_some_and(|l| l.epoch > t_old.epoch);
+        if epoch_moved {
+            assert!(late.is_err(), "{label}: fenced writer appended");
+        } else if let Ok(l) = late {
+            acked.push(("old-late".into(), l.0));
+        }
+        drop(new);
+        drop(old);
+
+        // Recovery: a third instance over the same durable store.
+        let rec = open(store.clone());
+        let t = block_on(rec.acquire_fence(WriterId(3))).unwrap();
+        let entries = block_on(rec.scan_wal(Lsn(0))).unwrap();
+        let by_lsn: HashMap<u64, &[u8]> = entries
+            .iter()
+            .map(|e| (e.lsn.0, e.record.bytes.as_slice()))
+            .collect();
+        for (p, lsn) in &acked {
+            assert_eq!(
+                by_lsn.get(lsn).copied(),
+                Some(p.as_bytes()),
+                "{label}: acked {p} (lsn {lsn}) lost or torn"
+            );
+        }
+        if epoch_moved {
+            assert!(
+                entries.iter().all(|e| e.record.bytes != b"old-late"),
+                "{label}: a fenced write became durable"
+            );
+        }
+        let mut prev = 0;
+        for e in &entries {
+            assert_eq!(e.lsn.0, prev + 1, "{label}: gappy recovery");
+            prev = e.lsn.0;
+        }
+        let next = block_on(rec.append_wal(&t, &[WalRecord::new(b"after".to_vec())])).unwrap();
+        assert_eq!(
+            next.0,
+            prev + 1,
+            "{label}: recovering writer continues the stream"
+        );
+        let _ = std::fs::remove_dir_all(&fs_root);
+    }
+}
+
 // ---- #139: a crash anywhere inside an erasure purge -------------------------
 //
 // The purge rewrites durable history, so it gets the same gate as the commit
@@ -469,4 +575,194 @@ fn exp4_purge_crash_sweep_fs() {
             }
         }
     }
+}
+
+// ---- #141 × #139: a writer-lease take-over in the middle of a purge --------
+//
+// The purger (old instance) loses the lease to a new instance at its N-th
+// mutating object operation — before the checkpoint (the commit point), right
+// around it, or anywhere in the cleanup. The oracle: the old instance never
+// completes the purge after the take-over (it fails `Fenced` at its next
+// fenced write — at most the one write already in flight lands); the new owner continues the LSN stream gap-free; recovery sees
+// exactly the pre-purge or exactly the post-purge history (plus the new
+// owner's commit), never a mix; and a purge re-run by the new owner finishes
+// the job with no purged byte left in any object.
+
+struct TakeoverHook {
+    inner: Arc<dyn ObjectStore>,
+    n: AtomicU64,
+    fire_at: AtomicU64,
+    #[allow(clippy::type_complexity)]
+    hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Writes issued after the take-over: `(op, key)`.
+    after: std::sync::Mutex<Vec<(&'static str, String)>>,
+}
+
+impl TakeoverHook {
+    fn tick(&self, op: &'static str, key: &str) {
+        let n = self.n.fetch_add(1, Ordering::SeqCst) + 1;
+        let fire_at = self.fire_at.load(Ordering::SeqCst);
+        if n > fire_at {
+            self.after.lock().unwrap().push((op, key.to_string()));
+        }
+        if n == fire_at {
+            if let Some(h) = self.hook.lock().unwrap().take() {
+                h();
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for TakeoverHook {
+    async fn get(
+        &self,
+        key: &str,
+    ) -> Result<Option<twill_storage::object::GetResult>, twill_storage::ObjectError> {
+        self.inner.get(key).await
+    }
+    async fn put_if_absent(
+        &self,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<String, twill_storage::ObjectError> {
+        self.tick("put_if_absent", key);
+        self.inner.put_if_absent(key, bytes).await
+    }
+    async fn put_if_match(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        etag: &String,
+    ) -> Result<String, twill_storage::ObjectError> {
+        self.tick("put_if_match", key);
+        self.inner.put_if_match(key, bytes, etag).await
+    }
+    async fn put(&self, key: &str, bytes: &[u8]) -> Result<String, twill_storage::ObjectError> {
+        self.tick("put", key);
+        self.inner.put(key, bytes).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), twill_storage::ObjectError> {
+        self.tick("delete", key);
+        self.inner.delete(key).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, twill_storage::ObjectError> {
+        self.inner.list(prefix).await
+    }
+}
+
+/// One take-over-inside-purge cycle; returns whether the take-over happened
+/// before the purge finished (false once `step` is past its last write).
+fn takeover_in_purge_cycle(second_round: bool, step: u64) -> bool {
+    let durable: Arc<dyn ObjectStore> = Arc::new(MemObjectStore::new());
+    let h = seed_purge_history(durable.clone(), second_round);
+    let open = |s: Arc<dyn ObjectStore>| {
+        ObjectStorage::with_store(s, PREFIX, ObjectConfig::default()).unwrap()
+    };
+    let pre = history(&open(durable.clone()));
+    let head = pre.last().unwrap().0;
+    let mut post: History = PURGE_BASE
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (h - 1 + i as u64, b.to_vec()))
+        .collect();
+    post.extend(pre.iter().filter(|(l, _)| *l > h).cloned());
+    let base: Vec<WalRecord> = PURGE_BASE.iter().map(|b| w(b)).collect();
+    let ctx = format!("takeover round2={second_round} step={step}");
+
+    let hook = Arc::new(TakeoverHook {
+        inner: durable.clone(),
+        n: AtomicU64::new(0),
+        fire_at: AtomicU64::new(u64::MAX),
+        hook: std::sync::Mutex::new(None),
+        after: std::sync::Mutex::new(Vec::new()),
+    });
+    let old = open(hook.clone() as Arc<dyn ObjectStore>);
+    let t_old = block_on(old.acquire_fence(WriterId(10))).unwrap();
+    let new_side = Arc::new(std::sync::Mutex::new(None));
+    {
+        let durable = durable.clone();
+        let new_side = new_side.clone();
+        *hook.hook.lock().unwrap() = Some(Box::new(move || {
+            let s = ObjectStorage::with_store(durable, PREFIX, ObjectConfig::default()).unwrap();
+            let t = block_on(s.acquire_fence(WriterId(11))).unwrap();
+            *new_side.lock().unwrap() = Some((s, t));
+        }));
+    }
+    hook.n.store(0, Ordering::SeqCst);
+    hook.fire_at.store(step, Ordering::SeqCst);
+    let purged = block_on(old.purge_history(&t_old, Lsn(h), &base));
+    let taken = new_side.lock().unwrap().take();
+    let Some((new, t_new)) = taken else {
+        assert!(purged.is_ok(), "{ctx}: untouched purge failed: {purged:?}");
+        return false;
+    };
+    // The write in flight when the take-over landed had already passed its
+    // fence check and may complete (the same one-straggler window as an
+    // append); no write may be *issued* after it, so the purge either stops
+    // `Fenced` or that write was its last.
+    // The only write allowed after it is the withdrawal of a checkpoint the
+    // old instance had just published (its post-PUT fence check failed).
+    let after = hook.after.lock().unwrap().clone();
+    assert!(
+        after
+            .iter()
+            .all(|(op, k)| *op == "delete" && k.ends_with(".ckpt")),
+        "{ctx}: the old instance kept writing after the take-over: {after:?} ({purged:?})"
+    );
+    assert!(
+        purged.is_ok() || matches!(purged, Err(twill_storage::StorageError::Fenced { .. })),
+        "{ctx}: {purged:?}"
+    );
+    // The old instance's next write is fenced too.
+    assert!(
+        block_on(old.append_wal(&t_old, &[w(b"old-late")])).is_err(),
+        "{ctx}"
+    );
+
+    // The new owner continues the stream.
+    let next = block_on(new.append_wal(&t_new, &[w(b"new-0")])).unwrap();
+    assert_eq!(next.0, head + 1, "{ctx}: gap-free after the take-over");
+    let with_new = |mut h: History| {
+        h.push((head + 1, b"new-0".to_vec()));
+        h
+    };
+    let got = history(&open(durable.clone()));
+    assert!(
+        got == with_new(pre.clone()) || got == with_new(post.clone()),
+        "{ctx}: half-purged history after a take-over:\n got {got:?}"
+    );
+
+    // The new owner finishes the job.
+    block_on(new.purge_history(&t_new, Lsn(h), &base))
+        .unwrap_or_else(|e| panic!("{ctx}: new owner's purge: {e}"));
+    assert_eq!(history(&new), with_new(post), "{ctx}: re-run result");
+    for needle in PURGED {
+        assert!(
+            block_on(new.scan_for_bytes(needle))
+                .unwrap()
+                .matches
+                .is_empty(),
+            "{ctx}: {:?} still stored",
+            String::from_utf8_lossy(needle)
+        );
+    }
+    true
+}
+
+#[test]
+fn exp4d_lease_takeover_during_purge_mem() {
+    let mut fired = 0;
+    for second_round in [false, true] {
+        for step in 1..=200u64 {
+            if !takeover_in_purge_cycle(second_round, step) {
+                break;
+            }
+            fired += 1;
+        }
+    }
+    assert!(
+        fired >= 6,
+        "the sweep must cover the purge's write sequence ({fired})"
+    );
 }

@@ -25,7 +25,15 @@ export class EngineError extends Error {
     super(message || `engine status ${status}`);
     this.name = "EngineError";
     this.status = status;
-    this.retryable = status === STATUS.ERR_CONFLICT || status === STATUS.ERR_STORAGE;
+    this.retryable =
+      status === STATUS.ERR_CONFLICT ||
+      status === STATUS.ERR_STORAGE ||
+      status === STATUS.ERR_FENCED;
+  }
+
+  /** Not (or no longer) the writer (#141): retry on a fresh handle. */
+  get fenced(): boolean {
+    return this.status === STATUS.ERR_FENCED;
   }
 }
 
@@ -74,9 +82,11 @@ export function open(url: string, options: OpenOptions = {}): Database {
   const target = options.readonly ? readOnlyUrl(url) : url;
   const handle = lib.engine_open(target) as Pointer;
   if (isNull(handle)) {
+    const status = lib.engine_open_status() as number;
+    const why = (lib.engine_open_error() as string | null) ?? "";
     throw new EngineError(
-      STATUS.ERR_STORAGE,
-      `engine_open failed for "${target}" (unknown scheme, missing database, or storage init error)`,
+      status === STATUS.OK ? STATUS.ERR_STORAGE : status,
+      `engine_open failed for "${target}"${why ? `: ${why}` : ""}`,
     );
   }
   const db = new Database(handle);
@@ -163,6 +173,26 @@ export class Database {
   get readonly(): boolean {
     const rows = this.query<Record<string, string | null>>("SHOW transaction_read_only");
     return rows[0]?.transaction_read_only === "on";
+  }
+
+  /** Graceful step-down for SIGTERM / a rollout (#141); see the Bun client. */
+  drain(): void {
+    const h = this.#h;
+    const st = lib.engine_drain(h) as number;
+    if (st !== STATUS.OK) throw errorFrom(h, st);
+  }
+
+  /** Durably re-stamp the writer lease now (#141). Throws `ERR_FENCED` if superseded. */
+  renewLease(): void {
+    const h = this.#h;
+    const st = lib.engine_renew_lease(h) as number;
+    if (st !== STATUS.OK) throw errorFrom(h, st);
+  }
+
+  /** This instance's lease role (#141). `"fenced"` means close and reopen. */
+  get writerState(): "writer" | "draining" | "fenced" | "readonly" {
+    const s = lib.engine_writer_state(this.#h) as number;
+    return (["writer", "draining", "fenced", "readonly"] as const)[s] ?? "fenced";
   }
 
   /** Commit LSN of the last commit on this connection. */

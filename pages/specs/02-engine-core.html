@@ -17,7 +17,7 @@
 <div class="spec-meta">
 <span class="badge badge-id">02</span>
 <span class="badge badge-status status-draft">Draft v0.1</span>
-<span class="spec-date">Updated 2026-06-20</span>
+<span class="spec-date">Updated 2026-12-06</span>
 </div>
 <h1>Engine Core</h1>
 <p class="lede">The engine core is the single Rust library that parses, plans, and executes SQL, manages MVCC transactions, and generates the WAL — shipped simultaneously as an embeddable C-ABI library and a wire-protocol server, with every durable byte routed through a pluggable storage seam rather than the local disk.</p>
@@ -84,8 +84,13 @@ typedef enum {
     ENGINE_ERR_STORAGE   = 4,   /* backend I/O, CAS rejected, S3 fault */
     ENGINE_ERR_TXN       = 5,   /* illegal state-machine transition */
     ENGINE_ERR_MISUSE    = 6,   /* null handle, use-after-free, bad arg */
-    ENGINE_ERR_INTERNAL  = 7    /* bug; engine remains defined, never UB */
+    ENGINE_ERR_INTERNAL  = 7,   /* bug; engine remains defined, never UB */
+    ENGINE_ERR_FENCED    = 8    /* v4 (#141): not (or no longer) the writer —
+                                   fenced / draining / lease busy; retryable */
 } EngineStatus;
+/* v4 (#141) lease handoff: engine_drain, engine_renew_lease,
+   engine_writer_state, engine_open_status, engine_open_error — see
+   06-lifecycle-controller "Embedded lease handoff". */
 
 /* ---- lifecycle ------------------------------------------------------ */
 /* url: "file://./local.db" or "s3://bucket/mydb?region=..." (NUL-terminated).
@@ -244,6 +249,49 @@ void          engine_result_free(EngineResult* r);   /* idempotent on NULL */
 <p>W1 (commit latency) and W2 (write serialization) are different bottlenecks with different levers: the group-commit queue defeats W1; the many-small-databases design defeats W2. The single irreducible case — many writers contending on the <em>same row in the same database</em> at high rate — is routed to coupled Postgres. See <a href="10-hot-row-contention.html">Hot-Row Contention Strategy</a>.</p>
 </div>
 
+<h3 id="row-locks">Row locks — wait like Postgres (decided, #170)</h3>
+<div class="callout note">
+<p class="callout-title">Decided 2026-12-06 · not yet implemented</p>
+<p>Recorded for the Postgres drop-in epic (#164, <a href="16-sql-compatibility.html#drop-in">spec 16 D4</a>). Today <code>FOR UPDATE</code> is rejected and a write that meets another in-flight writer's pending version fails fast with <code>40001</code> (<code>exec.rs::check_no_conflict</code>). The rule below is what #170 implements.</p>
+</div>
+<p>Because Twill's snapshot isolation is PG <code>REPEATABLE READ</code>, "wait like Postgres" has one exact meaning: block until the conflicting transaction finishes, then proceed if it rolled back, or fail with <code>40001</code> if it committed a change the waiter's snapshot cannot see.</p>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> support <code>SELECT … FOR UPDATE</code>, <code>FOR NO KEY UPDATE</code>, <code>FOR SHARE</code> and <code>FOR KEY SHARE</code>, with the Postgres lock-mode conflict matrix. A lock is held by the transaction until commit or rollback.</li>
+<li><span class="req-tag must">MUST</span>, when a locking read meets a row locked or pending-written by another in-flight transaction in a conflicting mode, <strong>wait</strong> for that transaction to end. If it rolled back (or only held a lock), acquire the lock and continue. If it committed a new version invisible to the waiter's snapshot, fail with <code>40001</code>.</li>
+<li><span class="req-tag must">MUST</span> bound every wait by <code>lock_timeout</code> (<code>55P03 lock_not_available</code> on expiry; <code>0</code> = wait indefinitely, as in Postgres), and detect wait-for cycles, aborting one participant with <code>40P01 deadlock_detected</code>.</li>
+<li><span class="req-tag must">MUST</span> make <code>NOWAIT</code> fail with <code>55P03</code> immediately and <code>SKIP LOCKED</code> omit rows currently locked or pending-written by another in-flight transaction.</li>
+<li><span class="req-tag must">MUST</span> wait on the caller's thread (a condition variable on the shared <code>Database</code>) and never while holding the write lane, so the waiter cannot stall other writers or group commit. The engine core stays thread-free.</li>
+<li><span class="req-tag must">MUST</span> keep plain <code>SELECT</code> lock-free: readers never wait, as today.</li>
+<li><span class="req-tag should">SHOULD</span> keep row locks in memory only (not WAL-logged), released on commit, rollback, connection close, or when the writer is fenced. Under one writer per database there is no cross-instance lock to coordinate.</li>
+<li><span class="req-tag should">SHOULD</span> implement advisory locks (<code>pg_advisory_lock</code> and friends, session and transaction scope) on the same wait / timeout / deadlock machinery.</li>
+<li><span class="req-tag may">MAY</span> extend the same wait-then-decide rule to plain <code>UPDATE</code>/<code>DELETE</code> write-write conflicts, which today fail fast. Open: decide in #170 after measuring against the <a href="10-hot-row-contention.html">hot-row</a> benchmark, because waiting changes the contention profile spec 10 relies on.</li>
+</ul>
+
+<h3 id="isolation-levels">Isolation levels — no silent downgrade (decided, #171)</h3>
+<div class="callout note">
+<p class="callout-title">Decided 2026-12-06 · not yet implemented</p>
+<p>Recorded for epic #164 (<a href="16-sql-compatibility.html#drop-in">spec 16 D5</a>). Today every level and <code>READ ONLY</code> are parsed and ignored (<code>sql.rs::eat_transaction_modes</code>), so <code>SERIALIZABLE</code> permits write skew. The rule below is what #171 implements.</p>
+</div>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Requested level</th><th>Twill runs</th><th>Difference from Postgres</th></tr></thead>
+<tbody>
+<tr><td><code>REPEATABLE READ</code></td><td>Snapshot isolation (today)</td><td>None.</td></tr>
+<tr><td><code>SERIALIZABLE</code></td><td>Snapshot isolation + commit-time read-set validation</td><td>Same guarantee; may abort more often than PG's SSI, since validation is conservative.</td></tr>
+<tr><td><code>READ COMMITTED</code> (PG default)</td><td>Snapshot isolation</td><td>Documented: no per-statement snapshot or re-read of updated rows, so <code>40001</code> where PG would block and continue.</td></tr>
+<tr><td><code>READ UNCOMMITTED</code></td><td>Snapshot isolation</td><td>None that matters; PG also treats it as <code>READ COMMITTED</code>.</td></tr>
+</tbody>
+</table>
+</div>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> provide true serializability for <code>SERIALIZABLE</code>. A serializable transaction records its read set: the rows it read, and the predicates of its scans (table-level for full scans; key range for B-tree index scans). At commit, under the write lane and before it joins group commit, it fails with <code>40001</code> if any transaction that committed after its snapshot, or precedes it in the same group, wrote a row in the read set or a row matching a recorded predicate.</li>
+<li><span class="req-tag must">MUST</span> validate read-only serializable transactions too (the read-only anomaly), unless a later <code>DEFERRABLE</code> safe-snapshot mode proves validation unnecessary.</li>
+<li><span class="req-tag must-not">MUST NOT</span> accept <code>SERIALIZABLE</code> and run it as plain SI. If validation cannot be provided for some statement shape, reject that shape with <code>0A000</code>.</li>
+<li><span class="req-tag must">MUST</span> enforce <code>READ ONLY</code> (and <code>default_transaction_read_only</code>): any write or DDL fails with <code>25006 read_only_sql_transaction</code>.</li>
+<li><span class="req-tag should">SHOULD</span> measure the serializable abort rate on the benchmark suite and, if false aborts matter, move to SSI-style rw-antidependency tracking. That is an internal change with the same contract.</li>
+<li><span class="req-tag should">SHOULD</span> support query cancel and <code>statement_timeout</code> through a per-connection cancel flag checked in executor loops (<code>57014 query_canceled</code>), with no thread in the engine core.</li>
+</ul>
+
 <h3>Read-only snapshot opens (#142)</h3>
 <p>A connection string with <code>?mode=ro</code> (or <code>Connection::open_read_only</code>) opens a <strong>read-only snapshot</strong> beside a live writer, in this process or another. <code>Database::open_read_only</code> replays the durable WAL through <code>twill_storage::open_storage_read_only</code> into a private <code>Database</code> that is <em>not</em> entered in the cross-handle registry and holds no fence (an inert epoch-0 placeholder token; its <code>Drop</code> releases nothing).</p>
 <ul class="reqs">
@@ -284,7 +332,7 @@ void          engine_result_free(EngineResult* r);   /* idempotent on NULL */
 <li><span class="req-tag must">MUST</span> stay a <strong>derived</strong> structure, exactly like HNSW: the definition is an additive WAL catalog fact (<code>CreateBtreeIndex { name, table, sql }</code>, tag 32, the statement text re-parsed on replay); the entries are rebuilt from the row versions. No separate durable structure, no storage-seam change — so indexes roll back with transactional DDL, branch copy-on-write and survive scale-to-zero. <code>DROP INDEX</code> reuses the existing <code>DropIndex</code> op; old logs replay unchanged.</li>
 <li><span class="req-tag must">MUST NOT</span> decide visibility. An index is an ordered set of <code>(encoded key, vid)</code> over <em>every</em> row version (committed, deleted-but-visible, in-flight pending). A lookup yields candidate vids; the caller applies the same MVCC visibility, RLS and <code>WHERE</code> checks a full scan does, so an index lookup returns exactly the full-scan result under the same snapshot (property-tested against random DML, savepoints, rollbacks and pinned older snapshots in <code>crates/engine/tests/btree.rs</code>). Rows a key or predicate fails to evaluate for are kept as always-candidates.</li>
 <li><span class="req-tag must">MUST</span> encode keys so byte order equals <code>ORDER BY</code> order: per part, a raw NULL marker (<code>0x00</code> NULLs-first / <code>0xFF</code> NULLs-last) or <code>0x01</code> + class tag + payload (complemented for <code>DESC</code>). <code>INTEGER</code>/<code>REAL</code>/<code>NUMERIC</code> share one numeric class encoded as the <strong>exact</strong> decimal value (sign, exponent, digits; a <code>REAL</code> as its shortest round-trip decimal — the same exact view <code>fk::key_of</code> uses), so <code>2 = 2.0 = 2.00</code> share a key and distinct high-precision NUMERICs (<code>12345678901234567.01</code> vs <code>.02</code>) never collide; text/blob are byte-escaped (<code>C</code> collation). Because the engine compares INTEGER/REAL pairs (and NUMERIC vs REAL) as <code>f64</code> and NUMERIC equal to numeric TEXT, each key part records which kinds it has held: a probe is an exact point only when every SQL-equal key must encode identically, else it covers the value's <code>f64</code> rounding interval, or (NUMERIC↔TEXT) is left to the scan; index ordering is used only where the encoding is a total order matching <code>sql_cmp</code> (not for integers ≥ 2<sup>53</sup>, NaN, or REAL mixed with NUMERIC).</li>
-<li><span class="req-tag must">MUST</span> back every <code>PRIMARY KEY</code> / <code>UNIQUE</code> set with a constraint index (<code>&lt;t&gt;_pkey</code>, <code>&lt;t&gt;_&lt;cols&gt;_key</code>), derived from the schema (not separately WAL-logged; re-derived on <code>ALTER</code> and replay, not droppable). PK and UNIQUE checks probe it — <em>O(log n)</em> per written row instead of re-keying the table each statement. User <code>UNIQUE</code> indexes (expression / partial) are enforced on <code>INSERT</code>/<code>UPDATE</code>; violations raise <code>ENGINE_ERR_CONSTRAINT</code> → <code>23505</code>.</li>
+<li><span class="req-tag must">MUST</span> back every <code>PRIMARY KEY</code> / <code>UNIQUE</code> set with a constraint index (<code>&lt;t&gt;_pkey</code>, <code>&lt;t&gt;_&lt;cols&gt;_key</code>), derived from the schema (not separately WAL-logged; re-derived on <code>ALTER</code> and replay, not droppable). PK and UNIQUE checks probe it — <em>O(log n)</em> per written row instead of re-keying the table each statement. User <code>UNIQUE</code> indexes (expression / partial) are enforced on <code>INSERT</code>/<code>UPDATE</code> and on every upsert row: an upsert probes <em>every</em> unique key (PK, <code>UNIQUE</code> constraints, unique indexes; <code>exec/upsert.rs</code>), its <code>ON CONFLICT</code> target arbitrates only its own key (another clash → 23505), an untargeted <code>DO NOTHING</code>/<code>OR IGNORE</code> skips any unique clash, and <code>OR REPLACE</code> deletes every conflicting row; violations raise <code>ENGINE_ERR_CONSTRAINT</code> → <code>23505</code>. Both UNIQUE paths treat an equal key held by another in-flight writer's pending insert (live inside a group-commit window) as a retryable <code>ENGINE_ERR_CONFLICT</code>, like the PK path, so concurrent transactions cannot both commit a duplicate.</li>
 <li><span class="req-tag should">SHOULD</span> plan per single-table statement (<code>btree::plan</code>, beside the KNN hook): split <code>WHERE</code> into conjuncts; per index, bind leading key parts by <code>=</code>/<code>IN</code>/<code>IS NULL</code> constants (≤256 probe combinations), then at most one range (<code>&lt; &lt;= &gt; &gt;= BETWEEN</code>); a full-key unique match wins, else most bound parts. If the query's <code>ORDER BY</code> continues the index after its equality prefix (all keys forward, or all reversed), the scan is emitted in order — ties by ascending vid, the order a stable full-scan sort keeps — and stops after <code>OFFSET + LIMIT</code> qualifying rows. Ordering is refused when a key part has held mixed classes or NaN (not totally ordered). <code>UPDATE</code>/<code>DELETE</code> use the same candidates. <code>EXPLAIN</code> prints <code>Index Scan using &lt;ix&gt; on &lt;t&gt; (conds)</code> / <code>Seq Scan on &lt;t&gt;</code>.</li>
 <li><span class="req-tag should">SHOULD</span> hash-probe equi-joins in the relational executor: an <code>ON a.x = b.y</code> / <code>USING</code> equality buckets the inner relation by the same value encoding, so inner/left/right joins are <em>O(L + R)</em> instead of all-pairs; candidate pairs are still checked by the full join condition, preserving results and order. (A true index nested-loop join that skips materializing the inner relation is a follow-up.)</li>
 <li><span class="req-tag may">MAY</span> rely on rows being kept in ascending-vid order (vids are allocated monotonically; replay re-sorts, since group commit can publish out of allocation order) — vid→row lookup is a binary search.</li>

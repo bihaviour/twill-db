@@ -179,16 +179,32 @@ pub enum InsertSource {
 pub enum OnConflict {
     /// Default: a clash is a `UNIQUE` constraint violation.
     Error,
-    /// `ON CONFLICT … DO NOTHING` / `INSERT OR IGNORE`: skip the clashing row.
-    Nothing,
-    /// `ON CONFLICT … DO UPDATE SET …`: update the existing row. `excluded.<col>`
-    /// in an assignment refers to the row proposed for insertion.
+    /// `ON CONFLICT [target] DO NOTHING` / `INSERT OR IGNORE`: skip a row that
+    /// clashes on the target's unique key (any unique key when untargeted).
+    Nothing { target: ConflictTarget },
+    /// `ON CONFLICT [target] DO UPDATE SET …`: update the row holding the
+    /// target's key (the primary key when untargeted). `excluded.<col>` in an
+    /// assignment refers to the row proposed for insertion.
     Update {
+        target: ConflictTarget,
         sets: Vec<(String, Expr)>,
         filter: Option<Expr>,
     },
     /// `INSERT OR REPLACE`: replace the existing row wholesale with the new one.
     Replace,
+}
+
+/// The arbiter named by `ON CONFLICT …` (#134): which unique key's clash the
+/// action resolves. A clash on any *other* unique key is still a 23505 error.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConflictTarget {
+    /// No target: `DO NOTHING` arbitrates every unique key (and `INSERT OR
+    /// IGNORE` maps here); `DO UPDATE` keys on the primary key.
+    Any,
+    /// `ON CONFLICT (col, …)`: the unique key over exactly these columns.
+    Columns(Vec<String>),
+    /// `ON CONFLICT ON CONSTRAINT name`: a constraint (or unique index) by name.
+    Constraint(String),
 }
 
 #[derive(Debug)]
@@ -1095,8 +1111,8 @@ impl Parser {
                 while matches!(self.peek(), Tok::Word(_)) {
                     self.bump();
                 }
-                let iv = crate::temporal::parse_interval(&text)?;
-                let off = iv.micros / crate::temporal::USECS_PER_SEC;
+                let ivl = crate::temporal::parse_interval(&text)?;
+                let off = ivl.micros / crate::temporal::USECS_PER_SEC;
                 return Ok(Some(crate::tz::posix_for_iso_offset(off)));
             }
             Tok::Str(s) | Tok::Word(s) => s,
@@ -1341,21 +1357,7 @@ impl Parser {
         let name = self.ident()?;
         // Optional type name (one or more words, optional (n) / (n,m)). SERIAL
         // family declares an integer autoincrement column.
-        let mut ty = ColumnType::Text;
-        let mut autoincrement = false;
-        if let Some(w) = self.peek_word() {
-            if !is_constraint_kw(w) {
-                let tyname = self.ident()?;
-                if is_serial_type(&tyname) {
-                    ty = ColumnType::Integer;
-                    autoincrement = true;
-                } else {
-                    ty = ColumnType::from_sql(&tyname);
-                }
-                ty = self.parse_type_size(ty)?;
-                ty = self.temporal_type_suffix(ty);
-            }
-        }
+        let (ty, mut autoincrement) = self.column_type()?;
         let mut primary_key = false;
         let mut not_null = false;
         let mut unique = false;
@@ -1602,6 +1604,31 @@ impl Parser {
     /// and ignored (affinity is name-based).
     /// `TIMESTAMP [(p)] WITH[OUT] TIME ZONE` / `TIME … ZONE` (#137): the
     /// trailing words pick `timestamptz` (or keep the zone-less type).
+    /// The optional type name of a column definition (one or more words,
+    /// optional `(n)` / `(n,m)`) and whether it is a SERIAL-family
+    /// autoincrement integer. No type word means TEXT affinity.
+    fn column_type(&mut self) -> Result<(ColumnType, bool)> {
+        match self.peek_word() {
+            Some(w) if !is_constraint_kw(w) => {}
+            _ => return Ok((ColumnType::Text, false)),
+        }
+        let tyname = self.ident()?;
+        let serial = is_serial_type(&tyname);
+        let mut ty = if serial {
+            ColumnType::Integer
+        } else {
+            ColumnType::from_sql(&tyname)
+        };
+        // Multi-word type names (`double precision`, `character varying`,
+        // `timestamp with time zone`) — same as `::` casts. The zone words
+        // decide the kind, so `with time zone` must not be dropped.
+        if self.eat_type_modifiers(&tyname) && ty == ColumnType::Temporal(TemporalKind::Timestamp) {
+            ty = ColumnType::Temporal(TemporalKind::TimestampTz);
+        }
+        ty = self.parse_type_size(ty)?;
+        Ok((self.temporal_type_suffix(ty), serial))
+    }
+
     fn temporal_type_suffix(&mut self, ty: ColumnType) -> ColumnType {
         let ColumnType::Temporal(k @ (TemporalKind::Timestamp | TemporalKind::Time)) = ty else {
             return ty;
@@ -2026,7 +2053,9 @@ impl Parser {
             if self.eat_kw("replace") {
                 on_conflict = OnConflict::Replace;
             } else if self.eat_kw("ignore") {
-                on_conflict = OnConflict::Nothing;
+                on_conflict = OnConflict::Nothing {
+                    target: ConflictTarget::Any,
+                };
             } else {
                 let _ = self.eat_kw("abort") || self.eat_kw("fail") || self.eat_kw("rollback");
             }
@@ -2088,20 +2117,21 @@ impl Parser {
         Ok(InsertSource::Values(rows))
     }
 
-    /// Parse the action after `ON CONFLICT`: an optional conflict target
-    /// `(col, …)` (accepted, not used — the engine keys on the primary key),
-    /// then `DO NOTHING` or `DO UPDATE SET … [WHERE …]`.
+    /// Parse the action after `ON CONFLICT`: an optional conflict target —
+    /// `(col, …)` or `ON CONSTRAINT name`, the arbiter the action resolves
+    /// (#134) — then `DO NOTHING` or `DO UPDATE SET … [WHERE …]`.
     fn on_conflict_action(&mut self) -> Result<OnConflict> {
-        if self.peek() == &Tok::LParen {
-            let _ = self.paren_ident_list()?; // conflict target columns
+        let target = if self.peek() == &Tok::LParen {
+            ConflictTarget::Columns(self.paren_ident_list()?)
         } else if self.eat_kw("on") {
-            // `ON CONSTRAINT <name>` target form.
             self.expect_kw("constraint")?;
-            let _ = self.ident()?;
-        }
+            ConflictTarget::Constraint(self.ident()?)
+        } else {
+            ConflictTarget::Any
+        };
         self.expect_kw("do")?;
         if self.eat_kw("nothing") {
-            return Ok(OnConflict::Nothing);
+            return Ok(OnConflict::Nothing { target });
         }
         self.expect_kw("update")?;
         self.expect_kw("set")?;
@@ -2111,7 +2141,11 @@ impl Parser {
         } else {
             None
         };
-        Ok(OnConflict::Update { sets, filter })
+        Ok(OnConflict::Update {
+            target,
+            sets,
+            filter,
+        })
     }
 
     /// A comma-separated `col = expr` assignment list (shared by `UPDATE SET`
@@ -3036,14 +3070,9 @@ impl Parser {
             self.expect_kw("row")?;
             return Ok(Bound::CurrentRow);
         }
-        let n = match self.bump() {
-            Tok::Int(n) if n >= 0 => n as u64,
-            other => {
-                return Err(EngineError::sql(format!(
-                    "frame offset must be a non-negative integer literal, got {other:?}"
-                )))
-            }
-        };
+        // `<offset> PRECEDING|FOLLOWING`: an expression (literal, parameter,
+        // `'1 day'::interval`, …), checked per row at evaluation.
+        let n = Box::new(self.expr()?);
         if self.eat_kw("preceding") {
             Ok(Bound::Preceding(n))
         } else {

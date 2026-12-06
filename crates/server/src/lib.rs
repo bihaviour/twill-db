@@ -23,6 +23,7 @@ pub mod capability;
 mod datapath;
 mod introspect;
 pub mod metrics;
+mod params;
 mod protocol;
 mod reflect;
 mod session;

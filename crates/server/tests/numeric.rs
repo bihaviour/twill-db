@@ -284,3 +284,160 @@ fn numeric_value_errors_carry_class_22_sqlstates() {
     let r = c.extended("INSERT INTO p VALUES ($1)", &["100000"], 0);
     assert_eq!(error_codes(&r), vec!["22003".to_string()], "{r:?}");
 }
+
+/// Every DataRow cell as raw bytes (`None` = NULL).
+fn raw_rows(msgs: &Msgs) -> Vec<Vec<Option<Vec<u8>>>> {
+    let mut out = Vec::new();
+    for (tag, body) in msgs {
+        if *tag != b'D' {
+            continue;
+        }
+        let ncols = i16::from_be_bytes(body[0..2].try_into().unwrap()) as usize;
+        let mut pos = 2;
+        let mut row = Vec::with_capacity(ncols);
+        for _ in 0..ncols {
+            let len = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            if len < 0 {
+                row.push(None);
+            } else {
+                row.push(Some(body[pos..pos + len as usize].to_vec()));
+                pos += len as usize;
+            }
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// Decode a binary cell *by the advertised OID* the way a binary-mode driver
+/// does, to the number it denotes (text-like OIDs parse their UTF-8). A cell
+/// whose bytes do not fit the OID panics.
+fn decode_by_oid(oid: i32, b: &[u8]) -> f64 {
+    match oid {
+        20 => i64::from_be_bytes(b.try_into().expect("int8 is 8 bytes")) as f64,
+        23 => i32::from_be_bytes(b.try_into().expect("int4 is 4 bytes")) as f64,
+        701 => f64::from_bits(u64::from_be_bytes(b.try_into().expect("float8 is 8 bytes"))),
+        NUMERIC => {
+            let h = |i: usize| u16::from_be_bytes([b[i], b[i + 1]]);
+            let (n, weight, sign) = (h(0) as usize, h(2) as i16 as i32, h(4));
+            assert_eq!(b.len(), 8 + 2 * n, "numeric_send length");
+            match sign {
+                0xC000 => return f64::NAN,
+                0xD000 => return f64::INFINITY,
+                0xF000 => return f64::NEG_INFINITY,
+                0x0000 | 0x4000 => {}
+                other => panic!("bad numeric sign word {other:#x}"),
+            }
+            let mag: f64 = (0..n)
+                .map(|k| h(8 + 2 * k) as f64 * 10000f64.powi(weight - k as i32))
+                .sum();
+            if sign == 0x4000 {
+                -mag
+            } else {
+                mag
+            }
+        }
+        _ => std::str::from_utf8(b)
+            .expect("text-like OID carries UTF-8")
+            .parse()
+            .unwrap_or_else(|_| panic!("not a number under oid {oid}: {b:?}")),
+    }
+}
+
+fn same(a: f64, b: f64) -> bool {
+    (a.is_nan() && b.is_nan()) || a == b || (a - b).abs() <= 1e-9 * a.abs().max(1.0)
+}
+
+/// #158: binary results are encoded by the RowDescription OID, so a driver that
+/// decodes by that OID reads exactly the value the text format shows — for an
+/// integer in a REAL column, numeric expressions, a mixed CASE, aggregates
+/// (incl. #156's NUMERIC sum/avg) and #155's special values.
+#[test]
+fn binary_results_match_the_advertised_oid() {
+    let addr = start_server();
+    let mut c = Client::connect(&addr);
+    ok(&c.simple("CREATE TABLE f (id INTEGER PRIMARY KEY, x REAL, n NUMERIC(8,2))"));
+    ok(&c.simple("INSERT INTO f VALUES (1, 2, 1.25), (2, 0.5, 3), (3, NULL, NULL)"));
+    for sql in [
+        "SELECT x FROM f ORDER BY id",
+        "SELECT x::numeric * 2, n * 2, n + x FROM f ORDER BY id",
+        "SELECT CASE WHEN id = 1 THEN 1 ELSE 2.5 END FROM f ORDER BY id",
+        "SELECT CASE WHEN id = 1 THEN x ELSE id END FROM f ORDER BY id",
+        "SELECT sum(x), avg(x), sum(id), avg(id), count(*), sum(n), max(x) FROM f",
+        "SELECT sum(coalesce(x, 0)), sum(CASE WHEN id > 1 THEN x END) FROM f",
+        "SELECT id, sum(id) OVER (ORDER BY id), avg(n) OVER () FROM f ORDER BY id",
+        "SELECT 'NaN'::numeric, '-inf'::numeric, 'Infinity'::numeric * 2, 'inf'::real",
+    ] {
+        let text = c.extended(sql, &[], 0);
+        ok(&text);
+        let bin = c.extended(sql, &[], 1);
+        ok(&bin);
+        let oids = row_oids(&bin);
+        assert_eq!(oids, row_oids(&text), "{sql}: OIDs differ by format");
+        let (t_rows, b_rows) = (data_rows(&text), raw_rows(&bin));
+        assert_eq!(t_rows.len(), b_rows.len(), "{sql}");
+        for (tr, br) in t_rows.iter().zip(&b_rows) {
+            for (col, (t, b)) in tr.iter().zip(br).enumerate() {
+                match (t, b) {
+                    (None, None) => {}
+                    (Some(t), Some(b)) => {
+                        let want: f64 = t.parse().unwrap_or_else(|_| panic!("{sql}: {t}"));
+                        let got = decode_by_oid(oids[col], b);
+                        assert!(
+                            same(want, got),
+                            "{sql} col {col} (oid {}): text {t} but binary decodes to {got}",
+                            oids[col]
+                        );
+                    }
+                    _ => panic!("{sql} col {col}: NULL in one format only"),
+                }
+            }
+        }
+    }
+    // #156 over the wire: integer sum/avg are advertised `numeric`.
+    let r = c.extended("SELECT sum(id), avg(id) FROM f", &[], 0);
+    assert_eq!(row_oids(&r), vec![NUMERIC, NUMERIC]);
+    assert_eq!(
+        data_rows(&r),
+        vec![vec![Some("6".into()), Some("2.0000000000000000".into())]]
+    );
+    // The simple protocol advertises the same OIDs as the extended one.
+    let r = c.simple("SELECT sum(id), avg(x), count(*) FROM f");
+    assert_eq!(row_oids(&r), vec![NUMERIC, 701, 20]);
+    // A special value travels as its text form in text format.
+    let r = c.simple("SELECT 'nan'::numeric, '-inf'::numeric");
+    assert_eq!(
+        data_rows(&r),
+        vec![vec![Some("NaN".into()), Some("-Infinity".into())]]
+    );
+}
+
+/// #158: a value the advertised binary type cannot carry is a clean error,
+/// never bytes that disagree with the RowDescription. Text format still works.
+#[test]
+fn unconvertible_binary_result_is_an_error_not_corrupt_bytes() {
+    let addr = start_server();
+    let mut c = Client::connect(&addr);
+    ok(&c.simple("CREATE TABLE z (i INTEGER)"));
+    ok(&c.simple("INSERT INTO z VALUES (1), (2.5)"));
+    // SQLite-style affinity keeps 2.5 as a REAL inside the INTEGER column.
+    let text = c.extended("SELECT i FROM z ORDER BY i", &[], 0);
+    ok(&text);
+    assert_eq!(row_oids(&text), vec![20]);
+    assert_eq!(
+        data_rows(&text),
+        vec![vec![Some("1".into())], vec![Some("2.5".into())]]
+    );
+    // Binary int8 cannot carry 2.5: datatype_mismatch, and no DataRow at all.
+    let bin = c.extended("SELECT i FROM z ORDER BY i", &[], 1);
+    assert_eq!(error_codes(&bin), vec!["42804".to_string()]);
+    assert!(raw_rows(&bin).is_empty(), "no partial result");
+    // The session recovers at Sync; an integral REAL converts exactly.
+    let bin = c.extended("SELECT i FROM z WHERE i < 2", &[], 1);
+    ok(&bin);
+    assert_eq!(
+        raw_rows(&bin),
+        vec![vec![Some(1i64.to_be_bytes().to_vec())]]
+    );
+}

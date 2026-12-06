@@ -33,8 +33,9 @@
 <p>At load time the wrapper resolves the native library in this order:</p>
 <ul class="reqs">
 <li><span class="req-tag may">MAY</span> <code>TWILLDB_ENGINE_PATH</code> — an absolute library path, if set, overrides everything (handy for a custom build or a CI path).</li>
-<li><span class="req-tag should">SHOULD</span> the installed per-platform package for your host (the npm path above).</li>
-<li><span class="req-tag may">MAY</span> a locally built <code>libengine</code> under <code>target/release</code> then <code>target/debug</code> (the source-checkout path below).</li>
+<li><span class="req-tag may">MAY</span> in a twill-db <strong>source checkout</strong> (the wrapper sits in the repo, next to its <code>Cargo.toml</code>): the locally built <code>libengine</code> under <code>target/release</code>, then <code>target/debug</code>. This comes <em>before</em> the npm package so that, after <code>bun install</code> pulls a published engine into <code>node_modules</code>, tests still run the engine you just built — not a stale release.</li>
+<li><span class="req-tag should">SHOULD</span> the installed per-platform package for your host (the npm path above — the normal application path; an installed wrapper is never inside a checkout).</li>
+<li><span class="req-tag may">MAY</span> a <code>target/</code> build or library file under the working directory.</li>
 </ul>
 <pre data-lang="bash"><code>TWILLDB_ENGINE_PATH=/abs/path/libengine.so bun test</code></pre>
 <h3>From a source checkout</h3>

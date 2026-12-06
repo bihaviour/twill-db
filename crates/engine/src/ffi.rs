@@ -125,14 +125,93 @@ fn finish(c: &mut Connection, r: crate::error::Result<()>) -> c_int {
 pub extern "C" fn engine_open(url: *const c_char) -> *mut Connection {
     catch_unwind(AssertUnwindSafe(|| {
         let Some(url) = (unsafe { as_str(url) }) else {
+            set_open_status(MISUSE, "null or non-UTF-8 url");
             return std::ptr::null_mut();
         };
         match Connection::open(url) {
-            Ok(c) => Box::into_raw(Box::new(c)),
-            Err(_) => std::ptr::null_mut(),
+            Ok(c) => {
+                set_open_status(OK, "");
+                Box::into_raw(Box::new(c))
+            }
+            Err(e) => {
+                set_open_status(e.status as c_int, &e.message);
+                std::ptr::null_mut()
+            }
         }
     }))
-    .unwrap_or(std::ptr::null_mut())
+    .unwrap_or_else(|_| {
+        set_open_status(INTERNAL, "panic during engine_open");
+        std::ptr::null_mut()
+    })
+}
+
+// ---- open outcome (#141) ----------------------------------------------------
+
+thread_local! {
+    /// Status + message of the last `engine_open` on this thread, so a caller
+    /// holding no handle can tell a retryable lease-busy open
+    /// (`ENGINE_ERR_FENCED`) from a fatal one.
+    static OPEN_STATUS: std::cell::RefCell<(c_int, CString)> =
+        std::cell::RefCell::new((OK, CString::default()));
+}
+
+fn set_open_status(status: c_int, msg: &str) {
+    let _ = OPEN_STATUS.try_with(|s| *s.borrow_mut() = (status, cstring(msg)));
+}
+
+/// Status of the last `engine_open` on the calling thread (`ENGINE_OK` after
+/// a success). `ENGINE_ERR_FENCED` means another instance holds a live writer
+/// lease (retryable).
+#[no_mangle]
+pub extern "C" fn engine_open_status() -> c_int {
+    catch_unwind(|| OPEN_STATUS.try_with(|s| s.borrow().0).unwrap_or(INTERNAL)).unwrap_or(INTERNAL)
+}
+
+/// Message for the last failed `engine_open` on the calling thread; empty if
+/// it succeeded. Borrowed: valid until the next `engine_open` on this thread.
+#[no_mangle]
+pub extern "C" fn engine_open_error() -> *const c_char {
+    static EMPTY: &[u8] = b"\0";
+    catch_unwind(|| {
+        OPEN_STATUS
+            .try_with(|s| s.borrow().1.as_ptr())
+            .unwrap_or(EMPTY.as_ptr() as *const c_char)
+    })
+    .unwrap_or(EMPTY.as_ptr() as *const c_char)
+}
+
+// ---- writer lease (#141) ------------------------------------------------------
+
+/// Graceful step-down: stop accepting writes on the database `h` is connected
+/// to (every handle sharing it), wait for in-flight commits, release the lease.
+/// Later writes fail `ENGINE_ERR_FENCED`. Idempotent.
+#[no_mangle]
+pub extern "C" fn engine_drain(h: *mut Connection) -> c_int {
+    handle(h, |c| {
+        let r = c.drain();
+        finish(c, r)
+    })
+}
+
+/// Durably re-stamp the writer lease (explicit heartbeat). `ENGINE_ERR_FENCED`
+/// if a newer writer took over; `ENGINE_ERR_MISUSE` on a read-only handle.
+#[no_mangle]
+pub extern "C" fn engine_renew_lease(h: *mut Connection) -> c_int {
+    handle(h, |c| {
+        let r = c.renew_lease();
+        finish(c, r)
+    })
+}
+
+/// The writer's lease role: 0 writer, 1 draining, 2 fenced, 3 read-only;
+/// -1 for a NULL handle.
+#[no_mangle]
+pub extern "C" fn engine_writer_state(h: *mut Connection) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| match unsafe { h.as_ref() } {
+        Some(c) => c.writer_state() as c_int,
+        None => -1,
+    }))
+    .unwrap_or(-1)
 }
 
 /// Close a handle. Idempotent on NULL.
