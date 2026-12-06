@@ -49,6 +49,7 @@
 //! table's key columns), the one place to switch to a B-tree index later.
 
 use crate::catalog::{FkAction, ForeignKey};
+use crate::decimal::Decimal;
 use crate::error::{EngineError, EngineStatus, Result};
 use crate::exec::WriteCtx;
 use crate::store::{RowVersion, Store, PENDING};
@@ -805,23 +806,25 @@ fn pick(vals: &[Value], idx: &[usize]) -> Vec<Value> {
 }
 
 /// A hashable key for the values at `idx`, or `None` if any is NULL (MATCH
-/// SIMPLE: such a row references nothing). Integral reals compare equal to
-/// integers, so an `INTEGER` key matches a `REAL` column holding the same number.
+/// SIMPLE: such a row references nothing). Numbers compare by value the way
+/// Postgres compares them across `INTEGER` / `NUMERIC` / `REAL`: every finite
+/// number is keyed by its normalized exact decimal, so `5`, `5.00::numeric`
+/// and `5.0::real` are the same key (a `NUMERIC(10,0)` column referencing an
+/// `INTEGER` primary key matches).
 fn key_of(vals: &[Value], idx: &[usize]) -> Option<String> {
     let mut k = String::new();
     for &i in idx {
-        let part = match vals.get(i)? {
-            Value::Null => return None,
-            Value::Int(n) => format!("#{n}"),
-            Value::Real(r) if r.fract() == 0.0 && r.abs() < 9.0e15 => format!("#{}", *r as i64),
-            // Exact NUMERIC (#135): integral values share the integer key so a
-            // `NUMERIC(10,0)` column matches an `INTEGER` key; the rest are
-            // normalized so `1.5` and `1.50` are the same key (Postgres equality).
-            Value::Numeric(d) => match d.to_i64().filter(|_| d.is_integral()) {
-                Some(n) => format!("#{n}"),
-                None => format!("n{}", d.normalized()),
-            },
-            other => format!("{other:?}"),
+        let v = vals.get(i)?;
+        if v.is_null() {
+            return None;
+        }
+        let exact = match v {
+            Value::Real(r) => Decimal::from_f64(*r).ok(),
+            other => other.as_decimal(),
+        };
+        let part = match exact {
+            Some(d) => format!("#{}", d.normalized()),
+            None => format!("{v:?}"),
         };
         k.push_str(&part);
         k.push('\u{1}');
@@ -840,6 +843,7 @@ fn render_key(vals: &[Value]) -> String {
             Value::Text(s) => s.clone(),
             Value::Int(n) => n.to_string(),
             Value::Real(r) => r.to_string(),
+            Value::Numeric(d) => d.to_string(),
             Value::Null => "null".to_string(),
             other => other.render().unwrap_or_else(|| format!("{other:?}")),
         })

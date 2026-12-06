@@ -729,3 +729,44 @@ fn fk_keys_match_across_integer_and_numeric() {
     );
     let _ = fs::remove_file(&p);
 }
+
+/// #135 interplay: FK keys compare by numeric value across INTEGER / NUMERIC /
+/// REAL, as Postgres does — a NUMERIC(10,0) column referencing an INTEGER PK,
+/// and a NUMERIC PK referenced by an INTEGER column.
+#[test]
+fn numeric_and_integer_keys_match_by_value() {
+    let (_p, mut c) = fresh("numeric");
+    c.exec("CREATE TABLE inv (id INTEGER PRIMARY KEY)").unwrap();
+    c.exec("INSERT INTO inv VALUES (1), (2)").unwrap();
+    c.exec(
+        "CREATE TABLE pay (id INTEGER PRIMARY KEY, inv_id NUMERIC(10,0) \
+         REFERENCES inv(id) ON DELETE CASCADE ON UPDATE CASCADE)",
+    )
+    .unwrap();
+    c.exec("INSERT INTO pay VALUES (10, 1), (11, 2.0)").unwrap();
+    assert_eq!(
+        err(&mut c, "INSERT INTO pay VALUES (12, 3)").status,
+        EngineStatus::ErrConstraint
+    );
+    c.exec("UPDATE inv SET id = 5 WHERE id = 2").unwrap();
+    assert_eq!(
+        rows(&mut c, "SELECT inv_id FROM pay WHERE id = 11"),
+        vec![vec!["5".to_string()]]
+    );
+    c.exec("DELETE FROM inv WHERE id = 1").unwrap();
+    assert_eq!(count(&mut c, "pay"), 1);
+
+    c.exec("CREATE TABLE acct (code NUMERIC(6,2) PRIMARY KEY)")
+        .unwrap();
+    c.exec("INSERT INTO acct VALUES (7.50), (8)").unwrap();
+    c.exec("CREATE TABLE line (id INTEGER PRIMARY KEY, code INTEGER REFERENCES acct(code))")
+        .unwrap();
+    c.exec("INSERT INTO line VALUES (1, 8)").unwrap();
+    let e = err(&mut c, "INSERT INTO line VALUES (2, 9)");
+    assert!(e.message.contains("Key (code)=(9)"), "{}", e.message);
+    assert_eq!(
+        err(&mut c, "DELETE FROM acct WHERE code = 8.00").status,
+        EngineStatus::ErrConstraint
+    );
+    c.exec("DELETE FROM acct WHERE code = 7.5").unwrap();
+}
