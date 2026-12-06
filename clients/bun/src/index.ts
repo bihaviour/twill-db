@@ -42,16 +42,48 @@ function errorFrom(handle: Pointer, status: number): EngineError {
   return new EngineError(status, msg);
 }
 
+/** Options for {@link open}. */
+export interface OpenOptions {
+  /**
+   * Open a **read-only snapshot** (#142): the database as of its latest durable
+   * commit, opened without taking the single-writer lease — safe beside a live
+   * app or server writing the same `file://` / `gs://` / `s3://` / `r2://`
+   * database. Writes (DML, DDL, `branch()`) throw an `EngineError` with status
+   * `ERR_TXN`. The snapshot is fixed at open time; reopen to refresh. Same as
+   * adding `?mode=ro` to the URL.
+   */
+  readonly?: boolean;
+}
+
+/** Append the read-only open mode (`mode=ro`) to a connection string. */
+export function readOnlyUrl(url: string): string {
+  const hash = url.indexOf("#");
+  const base = hash < 0 ? url : url.slice(0, hash);
+  const frag = hash < 0 ? "" : url.slice(hash);
+  return `${base}${base.includes("?") ? "&" : "?"}mode=ro${frag}`;
+}
+
 /** Open a database. The storage backend is selected by the URL scheme. */
-export function open(url: string): Database {
-  const handle = lib.engine_open(cstr(url));
+export function open(url: string, options: OpenOptions = {}): Database {
+  const target = options.readonly ? readOnlyUrl(url) : url;
+  const handle = lib.engine_open(cstr(target));
   if (handle === null || (handle as unknown as number) === 0) {
     throw new EngineError(
       STATUS.ERR_STORAGE,
-      `engine_open failed for "${url}" (unknown scheme or storage init error)`,
+      `engine_open failed for "${target}" (unknown scheme, missing database, or storage init error)`,
     );
   }
-  return new Database(handle);
+  const db = new Database(handle);
+  if ((options.readonly || /[?&]mode=ro(&|#|$)/i.test(target)) && !db.readonly) {
+    // An engine predating #142 ignores `mode=ro` and would have opened
+    // read-WRITE (taking the writer lease): refuse rather than proceed.
+    db.close();
+    throw new EngineError(
+      STATUS.ERR_MISUSE,
+      "this libengine does not support read-only opens (mode=ro); rebuild it",
+    );
+  }
+  return db;
 }
 
 export class Database {
@@ -119,6 +151,12 @@ export class Database {
       throw errorFrom(h, STATUS.ERR_INTERNAL);
     }
     return new Database(child);
+  }
+
+  /** Whether this handle is a read-only snapshot (opened with `readonly` / `mode=ro`). */
+  get readonly(): boolean {
+    const rows = this.query<Record<string, string | null>>("SHOW transaction_read_only");
+    return rows[0]?.transaction_read_only === "on";
   }
 
   /** Commit LSN of the last commit on this connection. */

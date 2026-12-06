@@ -29,18 +29,51 @@ final class Database
         $this->handle = $handle;
     }
 
-    /** Open a database. The storage backend is selected by the URL scheme. */
-    public static function open(string $url): self
+    /**
+     * Open a database. The storage backend is selected by the URL scheme.
+     *
+     * With `$readonly` (or `?mode=ro` on the URL) the database opens as a
+     * read-only snapshot at its latest durable commit, without taking the
+     * single-writer lease — safe beside a live app or server (#142). Writes then
+     * throw an EngineError with status ERR_TXN; reopen to refresh the snapshot.
+     */
+    public static function open(string $url, bool $readonly = false): self
     {
+        $target = $readonly ? self::readOnlyUrl($url) : $url;
         $ffi = Engine::ffi();
-        $handle = $ffi->engine_open($url);
+        $handle = $ffi->engine_open($target);
         if (FFI::isNull($handle)) {
             throw new EngineError(
                 EngineError::ERR_STORAGE,
-                "engine_open failed for \"{$url}\" (unknown scheme or storage init error)"
+                "engine_open failed for \"{$target}\" (unknown scheme, missing database, or storage init error)"
             );
         }
-        return new self($handle);
+        $db = new self($handle);
+        if (($readonly || \preg_match('/[?&]mode=ro(&|#|$)/i', $target) === 1) && !$db->isReadOnly()) {
+            // An engine predating #142 ignores mode=ro and opened read-WRITE.
+            $db->close();
+            throw new EngineError(
+                EngineError::ERR_MISUSE,
+                'this libengine does not support read-only opens (mode=ro); rebuild it'
+            );
+        }
+        return $db;
+    }
+
+    /** Append the read-only open mode (`mode=ro`) to a connection string. */
+    public static function readOnlyUrl(string $url): string
+    {
+        $hash = \strpos($url, '#');
+        $base = $hash === false ? $url : \substr($url, 0, $hash);
+        $frag = $hash === false ? '' : \substr($url, $hash);
+        return $base . (\str_contains($base, '?') ? '&' : '?') . 'mode=ro' . $frag;
+    }
+
+    /** Whether this handle is a read-only snapshot (opened with mode=ro). */
+    public function isReadOnly(): bool
+    {
+        $rows = $this->query('SHOW transaction_read_only');
+        return ($rows[0]['transaction_read_only'] ?? null) === 'on';
     }
 
     private function h(): CData

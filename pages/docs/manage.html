@@ -149,6 +149,15 @@ twilldb serve file://./app.db --listen 127.0.0.1:5433</code></pre>
 </div>
 </section>
 
+<section id="read-only">
+<h2>Inspect a live embedded database (<code>--read-only</code>)</h2>
+<p>An app embedding the engine is its database's only writer, so opening the same <code>file://</code> or <code>gs://</code> database normally would contend for its lease. Add <code>--read-only</code> (or put <code>?mode=ro</code> on the URL) to the inspect commands — <code>sql</code>, <code>shell</code>, <code>tables</code>, <code>describe</code>, <code>stats</code>, <code>gen types</code>, <code>schema dump</code> — and the CLI opens a snapshot at the latest durable commit <strong>without taking the writer lease</strong>, so the app keeps writing undisturbed:</p>
+<pre data-lang="bash"><code>twilldb sql gs://acme-prod/app "SELECT count(*) FROM orders" --read-only
+twilldb schema dump file:///srv/app.db --read-only &gt; schema.sql
+twilldb shell 'gs://acme-prod/app?mode=ro'</code></pre>
+<p>Writes through a read-only open are rejected with a clear <code>read-only connection</code> error, and the write commands (<code>migrate</code>, <code>seed</code>, <code>db reset</code>, <code>branch</code>, <code>serve</code>) refuse the flag up front. The snapshot is fixed at open time — each CLI invocation is a fresh open, so it always reflects the latest commit. See <a href="read-only.html">Read-only snapshots</a> for the consistency model and the cold-read cost on object storage.</p>
+</section>
+
 <section id="live">
 <h2>Manage a live deployment (<code>postgres://</code>)</h2>
 <p>When a database is already being served — an <code>engine-server</code> (or a <code>twilldb serve</code>) holding the writer lease — you must not also open it embedded, or the two contend for the lease. Instead point the same commands at the server over <code>postgres://</code>: the server stays the sole writer and the CLI is just a wire client.</p>

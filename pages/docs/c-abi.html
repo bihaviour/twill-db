@@ -58,7 +58,7 @@
 <h2>Lifecycle</h2>
 <dl class="fields">
 <dt><code>EngineHandle* engine_open(const char* url)</code></dt>
-<dd>Open a connection. The NUL-terminated <code>url</code> selects the storage backend by scheme (<code>file://./local.db</code>, <code>s3://bucket/mydb?region=…</code>). Returns <code>NULL</code> on failure — the caller then has no handle to query.</dd>
+<dd>Open a connection. The NUL-terminated <code>url</code> selects the storage backend by scheme (<code>file://./local.db</code>, <code>s3://bucket/mydb?region=…</code>). Returns <code>NULL</code> on failure — the caller then has no handle to query. A <code>mode=ro</code> query parameter (<code>file://./local.db?mode=ro</code>) opens a <a href="read-only.html">read-only snapshot</a> without taking the writer lease; writes on it return <code>ENGINE_ERR_TXN</code>. Any other <code>mode=</code> value fails the open.</dd>
 <dt><code>void engine_close(EngineHandle* h)</code></dt>
 <dd>Close and free a connection. Idempotent on <code>NULL</code>.</dd>
 </dl>
