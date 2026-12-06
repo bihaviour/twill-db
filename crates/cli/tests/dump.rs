@@ -69,7 +69,9 @@ const FULL_SCHEMA: &[&str] = &[
     "INSERT INTO events VALUES (1, '2026-12-06', '23:59:59.999999', '2026-12-06 10:00:00.5', \
      '2026-12-06 10:00:00.123+05:30', '1 year 2 mons 3 days 04:05:06.7'), \
      (2, '1999-01-01', '00:00:00', '2000-02-29 00:00:00', '1970-01-01 00:00:00+00', '-3 days -00:00:01'), \
-     (3, NULL, NULL, NULL, NULL, NULL)",
+     (3, NULL, NULL, NULL, NULL, NULL), \
+     (4, 'infinity', NULL, 'infinity', '-infinity', NULL), \
+     (5, '-infinity', NULL, '-infinity', 'infinity', NULL)",
     // #134 B-tree indexes: plain, unique + partial, expression.
     "CREATE INDEX events_tz ON events (tz)",
     "CREATE UNIQUE INDEX accounts_owner_ratio ON accounts (owner, ratio) WHERE ratio IS NOT NULL",
@@ -125,10 +127,11 @@ fn round_trip_restores_every_type_and_feature() {
         "timestamptz dumped as a UTC instant"
     );
     assert!(sql.contains("'-3 days -00:00:01'::interval"));
+    assert!(sql.contains("'-infinity'::timestamptz") && sql.contains("'infinity'::date"));
 
     let report = run("restore", &[&dst, out.to_str().unwrap()]).unwrap();
     assert!(
-        report.contains("verified 7 table(s), 19 row(s)"),
+        report.contains("verified 7 table(s), 21 row(s)"),
         "{report}"
     );
     assert_eq!(checksum(&src), checksum(&dst));
