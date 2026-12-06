@@ -373,3 +373,207 @@ fn real_and_integer_columns_keep_float_behaviour() {
     assert_eq!(scalar(&mut db, "SELECT r * 2 FROM t"), "3.0");
     let _ = fs::remove_file(&p);
 }
+
+/// #155: Postgres 14+ `NaN` / `Infinity` / `-Infinity` in NUMERIC.
+#[test]
+fn special_values_follow_postgres() {
+    let (mut db, p) = open("special");
+    // Parsing is case-insensitive and accepts `inf`; rendering is Postgres'.
+    for (lit, out) in [
+        ("'NaN'", "NaN"),
+        ("'nan'", "NaN"),
+        ("'Infinity'", "Infinity"),
+        ("' +inf '", "Infinity"),
+        ("'-INFINITY'", "-Infinity"),
+    ] {
+        assert_eq!(scalar(&mut db, &format!("SELECT {lit}::numeric")), out);
+    }
+    // Non-finite REALs cast to the matching special value.
+    assert_eq!(scalar(&mut db, "SELECT 'inf'::real::numeric"), "Infinity");
+    assert_eq!(scalar(&mut db, "SELECT '-inf'::real::numeric"), "-Infinity");
+    assert_eq!(scalar(&mut db, "SELECT 'nan'::real::numeric"), "NaN");
+    assert_eq!(scalar(&mut db, "SELECT 'Infinity'::numeric::real"), "inf");
+
+    // Arithmetic.
+    for (sql, out) in [
+        ("'Infinity'::numeric - 'Infinity'::numeric", "NaN"),
+        ("0 * 'Infinity'::numeric", "NaN"),
+        ("'Infinity'::numeric * -2", "-Infinity"),
+        ("'Infinity'::numeric + 1.5", "Infinity"),
+        ("1.5 / 'Infinity'::numeric", "0"),
+        ("'NaN'::numeric + 1", "NaN"),
+        ("'NaN'::numeric / 0", "NaN"),
+        ("'Infinity'::numeric % 3", "NaN"),
+        ("7.5 % '-Infinity'::numeric", "7.5"),
+        ("-'-Infinity'::numeric", "Infinity"),
+    ] {
+        assert_eq!(scalar(&mut db, &format!("SELECT {sql}")), out, "{sql}");
+    }
+    for sql in ["SELECT 1 / 0::numeric", "SELECT 'Infinity'::numeric / 0"] {
+        let e = db.query(sql).unwrap_err().message;
+        assert_eq!(e, "division by zero", "{sql}");
+    }
+    let e = db
+        .query("SELECT 'NaN'::numeric::integer")
+        .unwrap_err()
+        .message;
+    assert_eq!(e, "cannot convert NaN to bigint");
+    let e = db
+        .query("SELECT 'inf'::numeric::integer")
+        .unwrap_err()
+        .message;
+    assert_eq!(e, "cannot convert infinity to bigint");
+
+    // Rounding-family functions keep a special value; abs/sign follow Postgres.
+    for (sql, out) in [
+        ("round('NaN'::numeric, 2)", "NaN"),
+        ("trunc('-Infinity'::numeric)", "-Infinity"),
+        ("ceil('Infinity'::numeric)", "Infinity"),
+        ("floor('NaN'::numeric)", "NaN"),
+        ("abs('-Infinity'::numeric)", "Infinity"),
+        ("sign('-Infinity'::numeric)", "-1"),
+        ("sign('NaN'::numeric)", "NaN"),
+    ] {
+        assert_eq!(scalar(&mut db, &format!("SELECT {sql}")), out, "{sql}");
+    }
+
+    // Storage, comparison, ordering, grouping (also through a B-tree index).
+    db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, n NUMERIC, m NUMERIC(5,2))")
+        .unwrap();
+    db.exec(
+        "INSERT INTO t VALUES (1, 'NaN', 'NaN'), (2, 'Infinity', 1), (3, '-Infinity', 2), \
+         (4, 1.5, 3), (5, 'nan', 4)",
+    )
+    .unwrap();
+    let ordered = vec!["-Infinity", "1.5", "Infinity", "NaN", "NaN"];
+    assert_eq!(col(&mut db, "SELECT n FROM t ORDER BY n"), ordered);
+    assert_eq!(
+        scalar(&mut db, "SELECT count(*) FROM t WHERE n = 'NaN'::numeric"),
+        "2"
+    );
+    assert_eq!(
+        scalar(&mut db, "SELECT count(*) FROM t WHERE n > 1e300"),
+        "3"
+    );
+    assert_eq!(
+        col(&mut db, "SELECT count(*) FROM t GROUP BY n ORDER BY n"),
+        vec!["1", "1", "1", "2"]
+    );
+    db.exec("CREATE INDEX t_n ON t (n)").unwrap();
+    assert_eq!(col(&mut db, "SELECT n FROM t ORDER BY n"), ordered);
+    assert_eq!(
+        col(
+            &mut db,
+            "SELECT id FROM t WHERE n = 'NaN'::numeric ORDER BY id"
+        ),
+        vec!["1", "5"]
+    );
+    assert_eq!(
+        col(&mut db, "SELECT id FROM t WHERE n = '-inf'::numeric"),
+        vec!["3"]
+    );
+
+    // A typmod column takes NaN but rejects an infinity (numeric field overflow).
+    assert_eq!(scalar(&mut db, "SELECT m FROM t WHERE id = 1"), "NaN");
+    let e = err(&mut db, "INSERT INTO t VALUES (9, 0, 'Infinity')");
+    assert!(e.starts_with("numeric field overflow"), "{e}");
+    assert!(e.contains("cannot hold an infinite value"), "{e}");
+    let e = err(&mut db, "UPDATE t SET m = '-inf' WHERE id = 2");
+    assert!(e.starts_with("numeric field overflow"), "{e}");
+
+    // Aggregates.
+    assert_eq!(scalar(&mut db, "SELECT sum(n) FROM t"), "NaN");
+    assert_eq!(scalar(&mut db, "SELECT min(n) FROM t"), "-Infinity");
+    assert_eq!(scalar(&mut db, "SELECT max(n) FROM t"), "NaN");
+    assert_eq!(
+        scalar(&mut db, "SELECT sum(n) FROM t WHERE id IN (2, 3)"),
+        "NaN"
+    );
+    assert_eq!(
+        scalar(&mut db, "SELECT avg(n) FROM t WHERE id IN (2, 4)"),
+        "Infinity"
+    );
+    assert_eq!(
+        scalar(
+            &mut db,
+            "SELECT sum(n) OVER (ORDER BY id) FROM t WHERE id IN (2, 4) ORDER BY id DESC LIMIT 1"
+        ),
+        "Infinity"
+    );
+
+    // The values (text in the WAL) survive a replay.
+    drop(db);
+    let mut db = Connection::open(&url(&p)).unwrap();
+    assert_eq!(col(&mut db, "SELECT n FROM t ORDER BY n"), ordered);
+    assert_eq!(scalar(&mut db, "SELECT m FROM t WHERE id = 1"), "NaN");
+    let _ = fs::remove_file(&p);
+}
+
+/// #156: `avg(integer)` and `sum(integer)` are exact NUMERIC, as Postgres'
+/// `avg(int)` / `sum(bigint)` — the static type matches the runtime value.
+#[test]
+fn integer_sum_and_avg_are_numeric() {
+    let (mut db, p) = open("intagg");
+    db.exec("CREATE TABLE t (g TEXT, x INTEGER, r REAL)")
+        .unwrap();
+    db.exec("INSERT INTO t VALUES ('a', 1, 0.5), ('a', 2, 0.25), ('b', 9223372036854775807, 1.0)")
+        .unwrap();
+    db.exec("CREATE TABLE g (name TEXT)").unwrap();
+    db.exec("INSERT INTO g VALUES ('a'), ('b')").unwrap();
+
+    let rs = db
+        .query("SELECT sum(x), avg(x), sum(r), avg(r) FROM t WHERE g = 'a'")
+        .unwrap();
+    assert_eq!(cell(&rs, 0, 0).as_deref(), Some("3"));
+    assert_eq!(cell(&rs, 0, 1).as_deref(), Some("1.5000000000000000"));
+    assert!(matches!(rs.rows[0][0], Value::Numeric(_)));
+    assert!(matches!(rs.rows[0][1], Value::Numeric(_)));
+    assert!(matches!(rs.rows[0][2], Value::Real(_)));
+    assert!(matches!(rs.rows[0][3], Value::Real(_)));
+    let numeric = ColumnType::Numeric(None);
+    assert_eq!(
+        rs.types,
+        vec![numeric, numeric, ColumnType::Real, ColumnType::Real]
+    );
+
+    // sum never overflows bigint.
+    assert_eq!(
+        scalar(&mut db, "SELECT sum(x) FROM t"),
+        "9223372036854775810"
+    );
+    assert_eq!(
+        col(&mut db, "SELECT avg(x) FROM t GROUP BY g ORDER BY g"),
+        // Postgres' division scale: ≥ 16 significant digits, so a 19-digit
+        // quotient needs no fraction digits.
+        vec!["1.5000000000000000", "9223372036854775807"]
+    );
+    // Empty input is NULL.
+    assert_eq!(scalar(&mut db, "SELECT sum(x) FROM t WHERE x < 0"), "NULL");
+
+    // The relational path and window aggregates type the same way.
+    let rs = db
+        .query("SELECT sum(t.x), avg(t.x), sum(t.r) FROM t JOIN g ON t.g = g.name")
+        .unwrap();
+    assert_eq!(rs.types, vec![numeric, numeric, ColumnType::Real]);
+    assert_eq!(cell(&rs, 0, 0).as_deref(), Some("9223372036854775810"));
+    let rs = db
+        .query("SELECT sum(x) OVER (), avg(x) OVER (), sum(r) OVER () FROM t WHERE g = 'a'")
+        .unwrap();
+    assert_eq!(rs.types, vec![numeric, numeric, ColumnType::Real]);
+    assert_eq!(cell(&rs, 0, 1).as_deref(), Some("1.5000000000000000"));
+    assert!(matches!(rs.rows[0][0], Value::Numeric(_)));
+
+    // A NUMERIC sum compares and casts back to an integer exactly.
+    assert_eq!(
+        scalar(&mut db, "SELECT sum(x)::integer FROM t WHERE g = 'a'"),
+        "3"
+    );
+    assert_eq!(
+        col(
+            &mut db,
+            "SELECT g FROM t GROUP BY g HAVING sum(x) > 2 ORDER BY g"
+        ),
+        vec!["a", "b"]
+    );
+    let _ = fs::remove_file(&p);
+}

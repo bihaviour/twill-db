@@ -389,10 +389,15 @@ pub const SQL_FEATURES: &[SqlFeatureCap] = &[
     SqlFeatureCap {
         feature: "ROWS BETWEEN n PRECEDING AND n FOLLOWING",
         support: Support::Answered,
-        note: "RANGE supports UNBOUNDED / CURRENT ROW bounds only",
+        note: "offsets may be expressions or bound parameters",
     },
     SqlFeatureCap {
-        feature: "RANGE offset frames / GROUPS frames / EXCLUDE / DISTINCT windows",
+        feature: "RANGE BETWEEN v PRECEDING AND v FOLLOWING; nth_value",
+        support: Support::Answered,
+        note: "one numeric or date/time ORDER BY key; interval offsets for date/time",
+    },
+    SqlFeatureCap {
+        feature: "GROUPS frames / EXCLUDE / DISTINCT windows",
         support: Support::Errored,
         note: "feature_not_supported (0A000)",
     },
