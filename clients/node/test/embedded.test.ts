@@ -166,3 +166,15 @@ test("read-only snapshot beside a live writer (#142)", () => {
     }
   });
 });
+
+test("NUMERIC is exact and surfaces as a string (never a lossy float)", () => {
+  withDb((db) => {
+    db.exec("CREATE TABLE pay (id INTEGER PRIMARY KEY, amt NUMERIC(24,2))");
+    db.query("INSERT INTO pay VALUES (?, ?)", [1, 19.99]);
+    db.query("INSERT INTO pay VALUES (?, ?)", [2, "1234567890123456789.125"]);
+    const rows = db.query<{ amt: string }>("SELECT amt FROM pay ORDER BY id");
+    assert.deepEqual(rows, [{ amt: "19.99" }, { amt: "1234567890123456789.13" }]);
+    assert.deepEqual(db.query("SELECT 0.1 + 0.2 AS s"), [{ s: "0.3" }]);
+    assert.throws(() => db.exec("INSERT INTO pay VALUES (3, 1e30)"), /numeric field overflow/);
+  });
+});

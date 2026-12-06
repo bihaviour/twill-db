@@ -5,6 +5,7 @@
 //! `ENGINE_ERR_SQL` rather than silently mis-parsed.
 
 use crate::catalog::PolicyCommand;
+use crate::decimal::{check_typmod, Decimal};
 use crate::error::{EngineError, Result};
 use crate::lex::{lex, Tok};
 use crate::value::{ColumnType, Value};
@@ -341,7 +342,9 @@ pub enum AggArg {
 pub enum Expr {
     Null,
     Int(i64),
-    Real(f64),
+    /// A decimal literal (`1.50`, `1e3`, or an integer beyond `i64`): an exact
+    /// NUMERIC at the literal's own scale, as Postgres types it (#135).
+    Numeric(Decimal),
     Str(String),
     Vector(Vec<f32>),
     /// A pre-computed value — produced when the relational planner folds a
@@ -454,6 +457,8 @@ pub enum CastTarget {
     Real,
     Text,
     Bool,
+    /// `::numeric` / `::numeric(p,s)` / `::decimal(p,s)` — exact decimal (#135).
+    Numeric(Option<(u16, u16)>),
     Passthrough,
 }
 
@@ -463,9 +468,8 @@ impl CastTarget {
         match w.to_ascii_lowercase().as_str() {
             "int" | "integer" | "int2" | "int4" | "int8" | "smallint" | "bigint" | "oid"
             | "serial" | "bigserial" => CastTarget::Int,
-            "real" | "float" | "float4" | "float8" | "double" | "numeric" | "decimal" => {
-                CastTarget::Real
-            }
+            "real" | "float" | "float4" | "float8" | "double" => CastTarget::Real,
+            "numeric" | "decimal" | "dec" => CastTarget::Numeric(None),
             "text" | "varchar" | "character" | "char" | "name" | "json" | "jsonb" | "uuid"
             | "citext" | "bytea" | "bpchar" => CastTarget::Text,
             "bool" | "boolean" => CastTarget::Bool,
@@ -1374,16 +1378,20 @@ impl Parser {
         if !self.skip(Tok::LParen) {
             return Ok(ty);
         }
-        let mut first_int: Option<i64> = None;
+        let mut ints: Vec<i64> = Vec::new();
+        let mut neg = false;
         while self.peek() != &Tok::RParen && self.peek() != &Tok::Eof {
-            if first_int.is_none() {
-                if let Tok::Int(n) = self.peek() {
-                    first_int = Some(*n);
-                }
+            match self.bump() {
+                Tok::Minus => neg = true,
+                Tok::Int(n) => ints.push(if std::mem::take(&mut neg) { -n } else { n }),
+                _ => {}
             }
-            self.bump();
         }
         self.expect(Tok::RParen)?;
+        let first_int = ints.first().copied();
+        if let ColumnType::Numeric(_) = ty {
+            return Ok(ColumnType::Numeric(Some(numeric_typmod(&ints)?)));
+        }
         if matches!(ty, ColumnType::Vector(_)) {
             let d = first_int.unwrap_or(0);
             if d <= 0 {
@@ -2514,14 +2522,23 @@ impl Parser {
         if self.skip(Tok::Dot) {
             word = self.ident()?; // schema-qualified: `pg_catalog.text`
         }
-        let target = CastTarget::from_word(&word);
+        let mut target = CastTarget::from_word(&word);
         self.eat_type_modifiers(&word);
         if self.skip(Tok::LParen) {
             // precision/scale, e.g. `(255)` or `(10, 2)` — consume balanced
+            let mut ints = Vec::new();
+            let mut neg = false;
             while self.peek() != &Tok::RParen && self.peek() != &Tok::Eof {
-                self.bump();
+                match self.bump() {
+                    Tok::Minus => neg = true,
+                    Tok::Int(n) => ints.push(if std::mem::take(&mut neg) { -n } else { n }),
+                    _ => {}
+                }
             }
             self.expect(Tok::RParen)?;
+            if let CastTarget::Numeric(_) = target {
+                target = CastTarget::Numeric(Some(numeric_typmod(&ints)?));
+            }
         }
         while self.skip(Tok::LBracket) {
             self.expect(Tok::RBracket)?; // array marker `[]`
@@ -2785,9 +2802,9 @@ impl Parser {
                 self.bump();
                 Ok(Expr::Int(n))
             }
-            Tok::Real(r) => {
+            Tok::Real(text) => {
                 self.bump();
-                Ok(Expr::Real(r))
+                Ok(Expr::Numeric(Decimal::parse(&text)?))
             }
             Tok::Str(s) => {
                 self.bump();
@@ -2885,7 +2902,7 @@ impl Parser {
         let neg = self.skip(Tok::Minus);
         let v = match self.bump() {
             Tok::Int(n) => n as f32,
-            Tok::Real(r) => r as f32,
+            Tok::Real(r) => r.parse::<f32>().unwrap_or(f32::NAN),
             other => {
                 return Err(EngineError::sql(format!(
                     "vector literal expects numbers, found {other:?}"
@@ -2994,11 +3011,21 @@ fn needs_space(prev: &Tok, cur: &Tok) -> bool {
         && !matches!(prev, Tok::LParen | Tok::DColon | Tok::Dot)
 }
 
+/// `(p)` / `(p, s)` integers of a NUMERIC/DECIMAL type → a validated typmod
+/// (`NUMERIC(p)` means scale 0, as in Postgres).
+fn numeric_typmod(ints: &[i64]) -> Result<(u16, u16)> {
+    match ints {
+        [p] => check_typmod(*p, 0),
+        [p, s] => check_typmod(*p, *s),
+        _ => Err(EngineError::sql("invalid NUMERIC type modifier")),
+    }
+}
+
 fn render_token(t: &Tok) -> String {
     match t {
         Tok::Word(w) => w.clone(),
         Tok::Int(n) => n.to_string(),
-        Tok::Real(r) => format!("{r}"),
+        Tok::Real(r) => r.clone(),
         Tok::Str(s) => format!("'{}'", s.replace('\'', "''")),
         Tok::Param => "?".to_string(),
         Tok::NumParam(n) => format!("${n}"),

@@ -543,11 +543,19 @@ fn put_opt_str(b: &mut Vec<u8>, s: Option<&str>) {
         None => b.push(0),
     }
 }
-/// Column type codec: the affinity tag, plus the dimension for `vector(n)`.
+/// Column type codec: the affinity tag, plus the dimension for `vector(n)` or
+/// the `(precision, scale)` typmod for `numeric` (precision 0 = unconstrained).
+/// Tag 5 is new with #135; logs written before it never contain it.
 fn put_coltype(b: &mut Vec<u8>, ty: ColumnType) {
     b.push(ty.tag());
-    if let ColumnType::Vector(d) = ty {
-        put_u32(b, d);
+    match ty {
+        ColumnType::Vector(d) => put_u32(b, d),
+        ColumnType::Numeric(tm) => {
+            let (p, s) = tm.unwrap_or((0, 0));
+            put_u32(b, p as u32);
+            put_u32(b, s as u32);
+        }
+        _ => {}
     }
 }
 fn put_value(b: &mut Vec<u8>, v: &Value) {
@@ -576,6 +584,12 @@ fn put_value(b: &mut Vec<u8>, v: &Value) {
             for x in vec {
                 b.extend_from_slice(&x.to_le_bytes());
             }
+        }
+        // Exact decimal as its canonical text (lossless, scale-preserving).
+        // Value tag 6 is new with #135; older logs never contain it.
+        Value::Numeric(d) => {
+            b.push(6);
+            put_str(b, &d.to_string());
         }
     }
 }
@@ -639,6 +653,12 @@ impl<'a> Cursor<'a> {
                 }
                 Value::Vector(v)
             }
+            6 => {
+                let s = self.str()?;
+                let d = crate::decimal::Decimal::parse(&s)
+                    .map_err(|_| EngineError::internal("bad numeric in WAL"))?;
+                Value::Numeric(d)
+            }
             other => return Err(EngineError::internal(format!("bad value tag {other}"))),
         })
     }
@@ -648,8 +668,96 @@ impl<'a> Cursor<'a> {
         let tag = self.u8()?;
         if tag == 4 {
             Ok(ColumnType::Vector(self.u32()?))
+        } else if tag == 5 {
+            let (p, s) = (self.u32()?, self.u32()?);
+            Ok(ColumnType::Numeric((p > 0).then_some((p as u16, s as u16))))
         } else {
             Ok(ColumnType::from_tag(tag))
         }
+    }
+}
+
+#[cfg(test)]
+mod numeric_tests {
+    //! #135: the NUMERIC column type and value codecs are additive — new tags
+    //! round-trip exactly, and a pre-#135 record (where a NUMERIC column was
+    //! recorded with the REAL tag) still decodes, keeping REAL affinity.
+    use super::*;
+    use crate::catalog::Column;
+    use crate::decimal::Decimal;
+
+    fn column(name: &str, ty: ColumnType) -> Column {
+        Column {
+            name: name.to_string(),
+            ty,
+            primary_key: false,
+            not_null: false,
+            unique: false,
+            autoincrement: false,
+            default_sql: None,
+        }
+    }
+
+    #[test]
+    fn numeric_type_and_value_round_trip() {
+        let schema = TableSchema {
+            name: "t".into(),
+            columns: vec![
+                column("a", ColumnType::Numeric(Some((10, 2)))),
+                column("b", ColumnType::Numeric(None)),
+                column("c", ColumnType::Vector(3)),
+            ],
+            foreign_keys: vec![],
+            checks: vec![],
+            uniques: vec![],
+            rls_enabled: false,
+            policies: vec![],
+        };
+        let rec = WalOp::CreateTable { schema }.encode();
+        let WalOp::CreateTable { schema } = WalOp::decode(&rec.bytes).unwrap() else {
+            panic!("not a CreateTable");
+        };
+        let tys: Vec<ColumnType> = schema.columns.iter().map(|c| c.ty).collect();
+        assert_eq!(
+            tys,
+            vec![
+                ColumnType::Numeric(Some((10, 2))),
+                ColumnType::Numeric(None),
+                ColumnType::Vector(3)
+            ]
+        );
+
+        let d = Decimal::parse("-123456789012345678901234567890.1200").unwrap();
+        let rec = WalOp::Insert {
+            table: "t".into(),
+            vid: 7,
+            values: vec![Value::Numeric(d), Value::Null, Value::Int(1)],
+        }
+        .encode();
+        let WalOp::Insert { values, .. } = WalOp::decode(&rec.bytes).unwrap() else {
+            panic!("not an Insert");
+        };
+        // Exact digits and the original scale survive.
+        assert_eq!(
+            values[0].render().as_deref(),
+            Some("-123456789012345678901234567890.1200")
+        );
+        assert!(values[1].is_null());
+    }
+
+    #[test]
+    fn pre_numeric_record_keeps_real_affinity() {
+        // A CreateTable as written before #135 (and before FK support): one
+        // `amt NUMERIC(10,2)` column recorded with the REAL tag (1).
+        let mut b = vec![OP_CREATE];
+        put_str(&mut b, "legacy");
+        put_u32(&mut b, 1);
+        put_str(&mut b, "amt");
+        b.push(ColumnType::Real.tag());
+        b.push(0);
+        let WalOp::CreateTable { schema } = WalOp::decode(&b).unwrap() else {
+            panic!("not a CreateTable");
+        };
+        assert_eq!(schema.columns[0].ty, ColumnType::Real);
     }
 }

@@ -1364,6 +1364,9 @@ fn describe_error(e: &EngineError) -> (&'static str, String) {
         EngineStatus::ErrSql if msg.starts_with("window \"") && msg.ends_with("does not exist") => {
             "42704" // undefined_object: `OVER w` with no `WINDOW w`
         }
+        // A value error (NUMERIC overflow, division by zero, bad input text) is a
+        // class-22 data exception; anything else stays a statement failure.
+        EngineStatus::ErrSql => data_exception(msg).unwrap_or("42601"),
         _ => "42601", // syntax_error / generic statement failure
     };
     (code, msg.to_string())
@@ -1385,6 +1388,23 @@ fn constraint_sqlstate(msg: &str) -> &'static str {
         "22000" // data_exception — pgvector's code for a dimension mismatch
     } else {
         "23000" // integrity_constraint_violation
+    }
+}
+
+/// The class-22 (data exception) SQLSTATE for an engine value error, matched on
+/// the fixed Postgres message texts the engine raises (NUMERIC, #135).
+fn data_exception(msg: &str) -> Option<&'static str> {
+    if msg.starts_with("numeric field overflow")
+        || msg.starts_with("value overflows numeric format")
+        || msg.starts_with("bigint out of range")
+    {
+        Some("22003") // numeric_value_out_of_range
+    } else if msg.starts_with("division by zero") {
+        Some("22012") // division_by_zero
+    } else if msg.starts_with("invalid input syntax for type") {
+        Some("22P02") // invalid_text_representation
+    } else {
+        None
     }
 }
 

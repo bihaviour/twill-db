@@ -287,6 +287,8 @@ fn sql_type_name(ty: ColumnType) -> String {
         ColumnType::Text => "text".to_string(),
         ColumnType::Blob => "blob".to_string(),
         ColumnType::Vector(n) => format!("vector({n})"),
+        ColumnType::Numeric(Some((p, s))) => format!("numeric({p},{s})"),
+        ColumnType::Numeric(None) => "numeric".to_string(),
     }
 }
 
