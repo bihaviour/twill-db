@@ -402,11 +402,6 @@ impl Database {
         self.store.read().unwrap().table_schemas()
     }
 
-    /// Run `f` under a read lock of the shared store (#140 dump reflection).
-    pub(crate) fn with_store<R>(&self, f: impl FnOnce(&Store) -> R) -> R {
-        f(&self.store.read().unwrap())
-    }
-
     /// Group-commit counters `(durable_appends, commits)`. Under concurrency
     /// `commits > durable_appends` means transactions coalesced into shared
     /// durable appends (the W1 lever; spec 09 Experiment 2). An observability
@@ -530,6 +525,7 @@ fn replay(storage: &dyn Storage, store: &mut Store) -> Result<()> {
     // checkpoint can be matched against the exact replayed head — see
     // [`warm_vector_indexes`].
     store.rebuild_autoinc();
+    store.sort_rows_by_vid();
     Ok(())
 }
 
@@ -607,6 +603,11 @@ pub(crate) fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
         WalOp::CreateIndex { def } => store.register_index(def),
         WalOp::DropIndex { name } => {
             store.drop_index(&name);
+        }
+        // B-tree index (#134): re-parse the definition and build from the rows
+        // replayed so far; later rows are maintained as they replay.
+        WalOp::CreateBtreeIndex { name, table, sql } => {
+            crate::btree::replay_create(store, &name, &table, &sql)
         }
         // Schema-evolution ops reshape the catalog and rows (stage 6D).
         op @ (WalOp::AlterAddColumn { .. }

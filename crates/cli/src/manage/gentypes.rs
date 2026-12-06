@@ -40,6 +40,9 @@ fn ts_type(ty: ColumnType) -> String {
         ColumnType::Vector(_) => "number[]".to_string(),
         // Exact decimal: surfaced as its exact text, never a lossy float.
         ColumnType::Numeric(_) => "string".to_string(),
+        // Date/time (#137): the embedded C ABI hands back Postgres text
+        // (ISO-8601 for date/timestamp[tz]); server-mode drivers map the OIDs.
+        ColumnType::Temporal(_) => "string".to_string(),
     }
 }
 

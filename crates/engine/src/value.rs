@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 
 use crate::decimal::Decimal;
+use crate::temporal::{Temporal, TemporalKind};
 
 /// A single SQL value (NULL or one of the storage classes). `Vector` is the
 /// Phase-5 fixed-length `f32` array (spec 12 — vector search in-core).
@@ -16,6 +17,9 @@ pub enum Value {
     Vector(Vec<f32>),
     /// Exact decimal (`NUMERIC`/`DECIMAL`, #135) — see [`crate::decimal`].
     Numeric(Decimal),
+    /// Native date/time value (`date`/`time`/`timestamp`/`timestamptz`/
+    /// `interval`, #137) — see [`crate::temporal`].
+    Temporal(Temporal),
 }
 
 impl Value {
@@ -32,6 +36,7 @@ impl Value {
             Value::Blob(_) => "BLOB",
             Value::Vector(_) => "VECTOR",
             Value::Numeric(_) => "NUMERIC",
+            Value::Temporal(t) => t.type_name(),
         }
     }
 
@@ -47,6 +52,7 @@ impl Value {
             Value::Blob(b) => Some(base64_encode(b)),
             Value::Vector(v) => Some(format_vector(v)),
             Value::Numeric(d) => Some(d.to_string()),
+            Value::Temporal(t) => Some(t.render()),
         }
     }
 
@@ -60,6 +66,7 @@ impl Value {
             Value::Blob(b) => Some(!b.is_empty()),
             Value::Vector(v) => Some(!v.is_empty()),
             Value::Numeric(d) => Some(!d.is_zero()),
+            Value::Temporal(t) => Some(!t.is_zero()),
         }
     }
 
@@ -94,6 +101,11 @@ impl Value {
     pub fn sql_cmp(&self, other: &Value) -> Option<Ordering> {
         if self.is_null() || other.is_null() {
             return None;
+        }
+        // Native date/time (#137): ordering within/among the temporal kinds,
+        // a text side parsed as the temporal side's type.
+        if let Some(o) = crate::temporal::cmp_values(self, other) {
+            return o;
         }
         if let Some(o) = crate::decimal::numeric_cmp(self, other) {
             return Some(o);
@@ -131,6 +143,7 @@ impl PartialEq for Value {
             (Value::Text(a), Value::Text(b)) => a == b,
             (Value::Blob(a), Value::Blob(b)) => a == b,
             (Value::Vector(a), Value::Vector(b)) => a == b,
+            (Value::Temporal(a), Value::Temporal(b)) => a == b,
             (Value::Numeric(_), _) | (_, Value::Numeric(_)) => {
                 crate::decimal::numeric_cmp(self, other) == Some(Ordering::Equal)
             }
@@ -153,11 +166,21 @@ pub enum ColumnType {
     /// is unconstrained (`None`). Tables created before #135 recorded NUMERIC
     /// columns as `Real` and keep that affinity on replay.
     Numeric(Option<(u16, u16)>),
+    /// Native date/time column (#137). Tables created before #137 recorded
+    /// `DATE`/`TIMESTAMP`/`TIME` columns as `Text` (and `INTERVAL` as
+    /// `Integer`) and keep that affinity on replay.
+    Temporal(TemporalKind),
 }
 
 impl ColumnType {
     pub fn from_sql(name: &str) -> ColumnType {
         let n = name.to_ascii_uppercase();
+        // Exact date/time spellings first (`INTERVAL` contains `INT`), so
+        // `DATETIME` and `UPDATED_AT`-style words keep their old affinity.
+        let words = n.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some(k) = TemporalKind::from_type_name(&words) {
+            return ColumnType::Temporal(k);
+        }
         if n.contains("INT") {
             ColumnType::Integer
         } else if n.contains("CHAR")
@@ -196,6 +219,7 @@ impl ColumnType {
             ColumnType::Blob => 3,
             ColumnType::Vector(_) => 4,
             ColumnType::Numeric(_) => 5,
+            ColumnType::Temporal(_) => 6,
         }
     }
 
@@ -219,6 +243,7 @@ impl ColumnType {
     pub fn coerce_checked(self, v: Value) -> crate::error::Result<Value> {
         match self {
             ColumnType::Numeric(typmod) => crate::decimal::to_numeric(v, typmod),
+            ColumnType::Temporal(k) => crate::temporal::coerce(k, v),
             _ => Ok(self.coerce(v)),
         }
     }
@@ -236,6 +261,13 @@ impl ColumnType {
             (ColumnType::Integer, Value::Numeric(d)) => match d.is_integral() {
                 true => d.to_i64().map_or(Value::Real(d.to_f64()), Value::Int),
                 false => Value::Real(d.to_f64()),
+            },
+            // A native date/time assigned to a TEXT column stores its
+            // Postgres text form (assignment cast, session zone).
+            (ColumnType::Text, Value::Temporal(t)) => Value::Text(t.render()),
+            (ColumnType::Temporal(k), v) => match crate::temporal::coerce(k, v.clone()) {
+                Ok(c) => c,
+                Err(_) => v,
             },
             (ColumnType::Vector(_), Value::Text(s)) => match parse_vector(&s) {
                 Some(v) => Value::Vector(v),

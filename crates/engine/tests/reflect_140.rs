@@ -69,7 +69,7 @@ fn constraints_views_and_indexes_reflect_and_survive_replay() {
             ),
         ]
     );
-    let ix = c.indexes();
+    let ix = c.vector_indexes();
     assert_eq!(ix.len(), 1);
     assert_eq!(
         (
@@ -79,10 +79,7 @@ fn constraints_views_and_indexes_reflect_and_survive_replay() {
         ),
         ("t_v", "t", "v")
     );
-    assert_eq!(
-        (ix[0].method, ix[0].metric, ix[0].m),
-        ("hnsw", "inner_product", 12)
-    );
+    assert_eq!((ix[0].metric, ix[0].m), ("inner_product", 12));
 }
 
 #[test]

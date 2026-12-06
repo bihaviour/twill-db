@@ -64,6 +64,16 @@ const FULL_SCHEMA: &[&str] = &[
     "CREATE TABLE cyc_b (id integer PRIMARY KEY, a_id integer REFERENCES cyc_a(id))",
     "ALTER TABLE cyc_a ADD CONSTRAINT cyc_a_b FOREIGN KEY (b_id) REFERENCES cyc_b (id)",
     "CREATE TABLE docs (id integer PRIMARY KEY, emb vector(3), body text)",
+    // #137 native date/time, incl. a non-UTC timestamptz input and a negative interval.
+    "CREATE TABLE events (id integer PRIMARY KEY, d date, t time, ts timestamp, tz timestamptz, iv interval)",
+    "INSERT INTO events VALUES (1, '2026-12-06', '23:59:59.999999', '2026-12-06 10:00:00.5', \
+     '2026-12-06 10:00:00.123+05:30', '1 year 2 mons 3 days 04:05:06.7'), \
+     (2, '1999-01-01', '00:00:00', '2000-02-29 00:00:00', '1970-01-01 00:00:00+00', '-3 days -00:00:01'), \
+     (3, NULL, NULL, NULL, NULL, NULL)",
+    // #134 B-tree indexes: plain, unique + partial, expression.
+    "CREATE INDEX events_tz ON events (tz)",
+    "CREATE UNIQUE INDEX accounts_owner_ratio ON accounts (owner, ratio) WHERE ratio IS NOT NULL",
+    "CREATE INDEX ledger_memo_lower ON ledger (lower(memo))",
     "CREATE INDEX docs_emb ON docs USING hnsw (emb) WITH (m = 8, ef_construction = 64, metric = 'l2')",
     "INSERT INTO accounts (owner, balance, ratio) VALUES ('alice', 1234567890.12, 0.1), \
      ('bob''s', 0, 'NaN'::float8), ('carol', 5, 'Infinity'::float8), ('dave', 7, '-Infinity'::float8), \
@@ -98,7 +108,7 @@ fn round_trip_restores_every_type_and_feature() {
 
     let out = dir.join("app.sql");
     let msg = run("dump", &[&src, "--out", out.to_str().unwrap()]).unwrap();
-    assert!(msg.contains("6 table(s)"), "{msg}");
+    assert!(msg.contains("7 table(s)"), "{msg}");
     let sql = fs::read_to_string(&out).unwrap();
     assert!(
         sql.contains("snapshot_lsn="),
@@ -108,10 +118,17 @@ fn round_trip_restores_every_type_and_feature() {
         sql.contains("99999999999999999999.000001"),
         "NUMERIC dumped exactly"
     );
+    // timestamptz carries an explicit offset (UTC) so a restore is zone-independent.
+    assert!(sql.contains("SET TIME ZONE 'UTC';"));
+    assert!(
+        sql.contains("'2026-12-06 04:30:00.123+00'::timestamptz"),
+        "timestamptz dumped as a UTC instant"
+    );
+    assert!(sql.contains("'-3 days -00:00:01'::interval"));
 
     let report = run("restore", &[&dst, out.to_str().unwrap()]).unwrap();
     assert!(
-        report.contains("verified 6 table(s), 16 row(s)"),
+        report.contains("verified 7 table(s), 19 row(s)"),
         "{report}"
     );
     assert_eq!(checksum(&src), checksum(&dst));
@@ -125,8 +142,16 @@ fn round_trip_restores_every_type_and_feature() {
     );
     let views = |c: &engine::Connection| c.views().into_iter().map(|v| v.sql).collect::<Vec<_>>();
     assert_eq!(views(&s), views(&d));
-    let ix = d.indexes();
+    let ix = d.vector_indexes();
     assert_eq!((ix.len(), ix[0].metric, ix[0].m), (1, "l2", 8));
+    let defs = |c: &engine::Connection| {
+        c.indexes()
+            .into_iter()
+            .map(|i| (i.name, i.definition))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(defs(&s), defs(&d), "B-tree + HNSW index definitions");
+    assert!(defs(&d).iter().any(|(n, _)| n == "ledger_memo_lower"));
     let pols = |c: &engine::Connection| {
         c.policies()
             .into_iter()

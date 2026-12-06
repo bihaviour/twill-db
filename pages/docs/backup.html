@@ -42,8 +42,8 @@ twilldb dump gs://prod/app --out gs://backups/app/2026-12-06.sql --verify</code>
 <ul>
 <li><strong>No lease, no fencing.</strong> The dump opens the database as a <a href="read-only.html">read-only snapshot</a> at its latest durable commit. The running writer — your Cloud Run service embedding <code>@twilldb/bun</code>, or an <code>engine-server</code> — keeps committing and is never fenced. Point the dump at the <em>storage</em> URL (<code>gs://…</code>, <code>file://…</code>), not at <code>postgres://</code>.</li>
 <li><strong>One snapshot for every table.</strong> All tables are read at the same LSN, so the backup is consistent across tables (a transfer that touched two tables is either fully in it or not at all). The LSN is in the header: <code>-- twilldb-dump: format=1 target=twill snapshot_lsn=48213</code>.</li>
-<li><strong>Everything needed to rebuild:</strong> tables with types, primary keys (incl. composite), <code>NOT NULL</code>, <code>UNIQUE</code> (incl. composite), <code>DEFAULT</code>, <code>CHECK</code>, <code>AUTOINCREMENT</code>; the rows; HNSW vector indexes; foreign keys with their <code>ON DELETE</code>/<code>ON UPDATE</code> actions; views (in dependency order); row-level security switches and policies.</li>
-<li><strong>Exact values.</strong> <code>NUMERIC</code> is written as its exact decimal text (never through a float); floats as their shortest round-trip text (<code>'0.1'::float8</code>, <code>'NaN'::float8</code>, <code>'Infinity'::float8</code>); text single-quoted with standard-conforming escaping; <code>bytea</code> as Postgres hex (<code>'\x00ff'::bytea</code>); vectors as <code>'[1,0.5,-2]'</code>.</li>
+<li><strong>Everything needed to rebuild:</strong> tables with types, primary keys (incl. composite), <code>NOT NULL</code>, <code>UNIQUE</code> (incl. composite), <code>DEFAULT</code>, <code>CHECK</code>, <code>AUTOINCREMENT</code>; the rows; B-tree indexes (unique, composite, expression, partial) and HNSW vector indexes; foreign keys with their <code>ON DELETE</code>/<code>ON UPDATE</code> actions; views (in dependency order); row-level security switches and policies.</li>
+<li><strong>Exact values.</strong> <code>NUMERIC</code> is written as its exact decimal text (never through a float); floats as their shortest round-trip text (<code>'0.1'::float8</code>, <code>'NaN'::float8</code>, <code>'Infinity'::float8</code>); text single-quoted with standard-conforming escaping; <code>bytea</code> as Postgres hex (<code>'\x00ff'::bytea</code>); vectors as <code>'[1,0.5,-2]'</code>; dates and times as Postgres text with an explicit cast — <code>timestamptz</code> as a UTC instant with its offset (<code>'2026-12-06 04:30:00.123+00'::timestamptz</code>, and the dump sets <code>TIME ZONE 'UTC'</code>), so a restore does not depend on any session time zone.</li>
 <li><strong>A checksum trailer</strong> with every table's row count and digest, so a restore verifies itself.</li>
 </ul>
 <p>Shape of the file (it is pg_dump-like, and readable):</p>
@@ -79,7 +79,7 @@ ledger 3 a9b4d2…
 * 9 9a02c7…          ← total rows, database digest</code></pre>
 <p>The checksum is <strong>deterministic and type-aware</strong>, and it is the same number whichever engine holds the data:</p>
 <ul>
-<li>Each cell is canonicalized by its column type: integers as base-10, floats as shortest round-trip text (so Postgres' <code>1e+300</code> and Twill's <code>1e300</code> agree), <code>NUMERIC</code> as its exact decimal at its stored scale, text as UTF-8, <code>bytea</code> as lowercase hex, vectors as <code>[a,b,…]</code>.</li>
+<li>Each cell is canonicalized by its column type: integers as base-10, floats as shortest round-trip text (so Postgres' <code>1e+300</code> and Twill's <code>1e300</code> agree), <code>NUMERIC</code> as its exact decimal at its stored scale, text as UTF-8, <code>bytea</code> as lowercase hex, vectors as <code>[a,b,…]</code>, dates/times as their Postgres text read with <code>TimeZone = UTC</code> (the checksum sets it on either engine).</li>
 <li>Each row is hashed (SHA-256 over length-prefixed cells, NULL distinct from empty); the table digest hashes the table name, column names and the <em>sorted</em> row hashes — row order never matters, duplicates count.</li>
 <li>The database digest hashes the per-table lines.</li>
 </ul>
@@ -152,6 +152,8 @@ twilldb db checksum 'postgres://ops@127.0.0.1:5432/app'   # same digest as the s
 <tr><td>real</td><td><code>float8</code>, values <code>'…'::float8</code></td><td>same</td></tr>
 <tr><td>numeric(p,s)</td><td><code>numeric(p,s)</code>, exact literals</td><td>same</td></tr>
 <tr><td>text</td><td><code>text</code></td><td>same</td></tr>
+<tr><td>date, time, timestamp, timestamptz, interval</td><td>same names; <code>'…'::type</code> literals, <code>timestamptz</code> in UTC with offset</td><td>same</td></tr>
+<tr><td>B-tree index (unique / expression / partial)</td><td>its Postgres-compatible <code>CREATE [UNIQUE] INDEX</code> definition</td><td>same</td></tr>
 <tr><td>blob</td><td><code>bytea</code>, <code>'\x…'::bytea</code></td><td>same</td></tr>
 <tr><td>vector(N) + HNSW</td><td><code>vector(N)</code>; <code>USING hnsw (col) WITH (m, ef_construction, ef_search, metric)</code></td><td>needs <strong>pgvector</strong>: <code>CREATE EXTENSION IF NOT EXISTS vector</code>, opclass <code>vector_cosine_ops</code> / <code>vector_l2_ops</code> / <code>vector_ip_ops</code>, <code>ef_search</code> dropped (a pgvector GUC)</td></tr>
 <tr><td><code>AUTOINCREMENT</code></td><td><code>… AUTOINCREMENT</code></td><td><code>GENERATED BY DEFAULT AS IDENTITY</code> + <code>setval(…, max+1)</code> after the data</td></tr>

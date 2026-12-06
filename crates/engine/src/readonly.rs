@@ -82,7 +82,7 @@ pub(crate) fn write_verb(stmt: &Stmt) -> Option<&'static str> {
         Stmt::Delete { .. } => "DELETE",
         Stmt::CreateTable { .. } => "CREATE TABLE",
         Stmt::DropTable { .. } => "DROP TABLE",
-        Stmt::CreateIndex { .. } => "CREATE INDEX",
+        Stmt::CreateIndex { .. } | Stmt::CreateBtreeIndex { .. } => "CREATE INDEX",
         Stmt::DropIndex { .. } => "DROP INDEX",
         Stmt::AlterTable { .. } => "ALTER TABLE",
         Stmt::CreateView { .. } => "CREATE VIEW",

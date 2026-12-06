@@ -45,8 +45,10 @@
 //! The checks are symmetric, so txn A inserting a child of `P` while txn B
 //! deletes `P` can never both commit, whichever statement runs first.
 //!
-//! Parent / child lookups go through [`KeyProbe`] (a per-statement hash of a
-//! table's key columns), the one place to switch to a B-tree index later.
+//! Parent / child lookups go through [`KeyProbe`]: a B-tree probe when an index
+//! (#134 — incl. the PK / UNIQUE constraint indexes) is led by the key columns,
+//! else a per-statement hash of the table's key columns. Referential actions
+//! find their child rows through the same index ([`action_rows`]).
 
 use crate::catalog::{FkAction, ForeignKey};
 use crate::decimal::Decimal;
@@ -502,7 +504,7 @@ fn apply_action(
         .collect();
     let mut deletes: Vec<(u64, Vec<Value>)> = Vec::new();
     let mut updates: Vec<(u64, Vec<Value>)> = Vec::new();
-    for r in &t.rows {
+    for r in action_rows(store, child, &t.rows, &cidx, removed) {
         let Some(k) = key_of(&r.values, &cidx) else {
             continue;
         };
@@ -596,6 +598,34 @@ fn apply_action(
     Ok(out)
 }
 
+/// The child versions a referential action must examine: the B-tree candidates
+/// for the removed keys when an index is led by the FK columns (#134), else
+/// every version. A superset in vid order — the caller still matches `key_of`.
+fn action_rows<'t>(
+    store: &'t Store,
+    child: &str,
+    rows: &'t [RowVersion],
+    cidx: &[usize],
+    removed: &[Removed],
+) -> Vec<&'t RowVersion> {
+    let mut vids: Vec<u64> = Vec::new();
+    for (old, _, _) in removed {
+        if old.iter().any(Value::is_null) {
+            continue; // a NULL key references nothing
+        }
+        match crate::btree::key_candidates_for(store, child, cidx, old) {
+            Some(v) => vids.extend(v),
+            None => return rows.iter().collect(),
+        }
+    }
+    vids.sort_unstable();
+    vids.dedup();
+    let Some(t) = store.table(child) else {
+        return Vec::new();
+    };
+    vids.into_iter().filter_map(|v| t.version(v)).collect()
+}
+
 /// A referencing row an action is about to rewrite must be one this snapshot
 /// could see and that no concurrent writer holds (first-committer-wins).
 fn check_actionable(r: &RowVersion, wc: &WriteCtx, table: &str) -> Result<()> {
@@ -626,13 +656,12 @@ fn check_deferred(store: &Store, deferred: &[Deferred], wc: &WriteCtx) -> Result
     let mut probes = Probes::default();
     for d in deferred {
         for key in &d.keys {
-            let k = full_key(key).unwrap_or_default();
             let parent = probes.get(store, &d.fk.foreign_table, &d.fk.foreign_columns, wc);
-            if parent.state(&k).live {
+            if parent.state(store, key).live {
                 continue; // the key survived the statement (e.g. re-inserted)
             }
             let children = probes.get(store, &d.child, &d.fk.columns, wc);
-            let st = children.state(&k);
+            let st = children.state(store, key);
             if st.live {
                 return Err(EngineError::constraint(format!(
                     "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\": Key ({})=({}) is still referenced from table \"{}\".",
@@ -693,7 +722,7 @@ fn check_children(store: &Store, changes: &[Change], wc: &WriteCtx) -> Result<()
             }
             let st = probes
                 .get(store, &fk.foreign_table, &fk.foreign_columns, wc)
-                .state(&k);
+                .state(store, &pick(vals, &cidx));
             // Another writer updating the parent row *without* changing its key
             // (pending delete + pending re-insert of the same key) leaves the key
             // in place whether it commits or aborts — no conflict (the analogue
@@ -737,39 +766,87 @@ struct KeyState {
 /// A table's key-column values → [`KeyState`], built by one scan. The single
 /// seam for key lookups: a B-tree secondary index (#134) can replace the scan
 /// here without touching the enforcement logic.
-struct KeyProbe {
-    keys: HashMap<String, KeyState>,
+enum KeyProbe {
+    /// One scan, hashed by key (no index covers the columns).
+    Hash(HashMap<String, KeyState>),
+    /// Per-key B-tree probes (#134) over `table`'s columns `idx`.
+    Indexed {
+        table: String,
+        idx: Vec<usize>,
+        owner: u64,
+    },
+}
+
+/// Fold one version of key `k` into its [`KeyState`] for writer `owner`.
+fn note_version(e: &mut KeyState, r: &RowVersion, committed_lsn: u64, owner: u64) -> bool {
+    if r.visible_to_writer(committed_lsn, owner) {
+        if r.delete_lsn == PENDING && r.owner != owner {
+            e.pending_delete_other = true;
+        } else {
+            e.live = true;
+        }
+        true
+    } else if pending_other_insert(r, owner) {
+        e.pending_insert_other = true;
+        true
+    } else {
+        false
+    }
 }
 
 impl KeyProbe {
     fn build(store: &Store, table: &str, cols: &[String], wc: &WriteCtx) -> KeyProbe {
         let mut keys: HashMap<String, KeyState> = HashMap::new();
         let Some(t) = store.table(table) else {
-            return KeyProbe { keys };
+            return KeyProbe::Hash(keys);
         };
         let Some(idx) = col_indices(&t.schema, cols) else {
-            return KeyProbe { keys };
+            return KeyProbe::Hash(keys);
         };
+        if crate::btree::covers(store, table, &idx) {
+            return KeyProbe::Indexed {
+                table: table.to_string(),
+                idx,
+                owner: wc.owner,
+            };
+        }
         for r in &t.rows {
             let Some(k) = key_of(&r.values, &idx) else {
                 continue;
             };
-            if r.visible_to_writer(store.committed_lsn, wc.owner) {
-                let e = keys.entry(k).or_default();
-                if r.delete_lsn == PENDING && r.owner != wc.owner {
-                    e.pending_delete_other = true;
-                } else {
-                    e.live = true;
-                }
-            } else if pending_other_insert(r, wc.owner) {
-                keys.entry(k).or_default().pending_insert_other = true;
+            let mut st = keys.get(&k).copied().unwrap_or_default();
+            if note_version(&mut st, r, store.committed_lsn, wc.owner) {
+                keys.insert(k, st);
             }
         }
-        KeyProbe { keys }
+        KeyProbe::Hash(keys)
     }
 
-    fn state(&self, key: &str) -> KeyState {
-        self.keys.get(key).copied().unwrap_or_default()
+    /// The state of the projected key `key` (one value per probed column).
+    fn state(&self, store: &Store, key: &[Value]) -> KeyState {
+        let Some(k) = full_key(key) else {
+            return KeyState::default();
+        };
+        match self {
+            KeyProbe::Hash(keys) => keys.get(&k).copied().unwrap_or_default(),
+            KeyProbe::Indexed { table, idx, owner } => {
+                let mut st = KeyState::default();
+                let Some(t) = store.table(table) else {
+                    return st;
+                };
+                let rows: Vec<&RowVersion> =
+                    match crate::btree::key_candidates_for(store, table, idx, key) {
+                        Some(vids) => vids.into_iter().filter_map(|v| t.version(v)).collect(),
+                        None => t.rows.iter().collect(),
+                    };
+                for r in rows {
+                    if key_of(&r.values, idx).as_deref() == Some(k.as_str()) {
+                        note_version(&mut st, r, store.committed_lsn, *owner);
+                    }
+                }
+                st
+            }
+        }
     }
 }
 
@@ -822,9 +899,12 @@ fn key_of(vals: &[Value], idx: &[usize]) -> Option<String> {
             Value::Real(r) => Decimal::from_f64(*r).ok(),
             other => other.as_decimal(),
         };
-        let part = match exact {
-            Some(d) => format!("#{}", d.normalized()),
-            None => format!("{v:?}"),
+        let part = match (exact, v) {
+            (Some(d), _) => format!("#{}", d.normalized()),
+            // Date/time (#137): the equality-consistent key (ignores the
+            // timestamptz display stamp; intervals key by span).
+            (None, Value::Temporal(t)) => t.key(),
+            (None, _) => format!("{v:?}"),
         };
         k.push_str(&part);
         k.push('\u{1}');
@@ -920,15 +1000,19 @@ mod tests {
         delete: u64,
         owner: u64,
     ) -> u64 {
-        let t = s.table_mut(t).unwrap();
+        let name = t;
+        let t = s.table_mut(name).unwrap();
         let vid = t.alloc_vid();
         t.rows.push(RowVersion {
             vid,
-            values,
+            values: values.clone(),
             create_lsn: create,
             delete_lsn: delete,
             owner,
         });
+        // Keep the B-tree indexes (#134: the PK index here) in step, as every
+        // real write path does.
+        s.btree_row_inserted(name, vid, &values);
         vid
     }
 

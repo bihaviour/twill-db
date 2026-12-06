@@ -21,6 +21,7 @@
 //! implemented and conformance-tested there, and becomes the cold-read path when
 //! `ObjectStorage` arrives in Phase 2.
 
+mod btree;
 mod catalog;
 mod datetime;
 mod db;
@@ -38,6 +39,8 @@ mod reflect;
 mod session;
 mod sql;
 mod store;
+mod temporal;
+mod tz;
 mod value;
 mod vector;
 mod wal;
@@ -47,14 +50,16 @@ pub mod conn;
 pub mod ffi;
 
 pub use conn::{
-    CatalogColumn, CatalogForeignKey, CatalogPolicy, CatalogTable, Connection, Statement,
+    CatalogColumn, CatalogForeignKey, CatalogIndex, CatalogPolicy, CatalogTable, Connection,
+    Statement,
 };
 pub use db::{Database, EngineStats};
 pub use decimal::Decimal;
 pub use erasure::{ExpiredBranches, PurgeHorizon, PurgeOptions, PurgeReport};
 pub use error::{EngineError, EngineStatus, Result};
 pub use exec::ResultSet;
-pub use reflect::{CatalogConstraints, CatalogIndex, CatalogView};
+pub use reflect::{CatalogConstraints, CatalogVectorIndex, CatalogView};
+pub use temporal::{Interval, Temporal, TemporalKind};
 pub use value::{ColumnType, Value};
 pub use vector::{IndexParams, Metric};
 

@@ -1,8 +1,9 @@
 //! Catalog reflection for logical backup (#140): the schema facts a dump must
 //! re-emit that [`Connection::catalog`] (the PostgREST-shaped surface) does not
 //! carry — `CHECK` predicates, composite `UNIQUE` constraints, `AUTOINCREMENT`
-//! columns, the RLS switch, views (their original `CREATE VIEW` text) and
-//! secondary indexes. Read-only and additive: no WAL, storage-seam or C ABI
+//! columns, the RLS switch, views (their original `CREATE VIEW` text) and the
+//! structured HNSW parameters (secondary indexes as a whole reflect through
+//! #134's [`Connection::indexes`]). Read-only and additive: no WAL, storage-seam or C ABI
 //! change. Like `catalog()`, every method reflects the connection's own DDL
 //! overlay inside a DDL transaction (#136), else the shared catalog.
 
@@ -29,15 +30,13 @@ pub struct CatalogView {
     pub sql: String,
 }
 
-/// A secondary index. Only the HNSW vector access method exists today; `method`
-/// names it so a future access method (B-tree, #134) reflects through the same
-/// shape.
-pub struct CatalogIndex {
+/// An HNSW vector index with its build parameters — structured, so a dump can
+/// map it to another dialect (pgvector opclasses). [`crate::CatalogIndex`]
+/// carries the same index as a Twill `CREATE INDEX` string.
+pub struct CatalogVectorIndex {
     pub name: String,
     pub table: String,
     pub column: String,
-    /// Access method (`hnsw`).
-    pub method: &'static str,
     /// Distance metric (`cosine` / `l2` / `inner_product`).
     pub metric: &'static str,
     pub m: usize,
@@ -70,7 +69,7 @@ impl Connection {
 
     /// Every view with its original definition, sorted by name.
     pub fn views(&self) -> Vec<CatalogView> {
-        self.with_visible_store(|st| {
+        self.with_store(|st| {
             st.view_defs()
                 .into_iter()
                 .map(|(name, sql)| CatalogView { name, sql })
@@ -78,17 +77,16 @@ impl Connection {
         })
     }
 
-    /// Every secondary index, sorted by name.
-    pub fn indexes(&self) -> Vec<CatalogIndex> {
-        let mut out: Vec<CatalogIndex> = self.with_visible_store(|st| {
+    /// Every HNSW vector index with its parameters, sorted by name.
+    pub fn vector_indexes(&self) -> Vec<CatalogVectorIndex> {
+        let mut out: Vec<CatalogVectorIndex> = self.with_store(|st| {
             st.index_names()
                 .iter()
                 .filter_map(|n| st.index_def(n))
-                .map(|d| CatalogIndex {
+                .map(|d| CatalogVectorIndex {
                     name: d.name,
                     table: d.table,
                     column: d.column,
-                    method: "hnsw",
                     metric: d.params.metric.as_name(),
                     m: d.params.m,
                     ef_construction: d.params.ef_construction,

@@ -24,7 +24,9 @@
 //!    the row hashes **sorted** — so row order never matters, duplicates count.
 //!
 //! The database digest is `SHA-256` over the sorted `<table> <rows> <digest>\n`
-//! lines. Row-level security is bypassed for the read (`SET twill.rls.bypass =
+//! lines. Date/time values (#137) are compared as their Postgres text form,
+//! read with `TimeZone = UTC`, ISO `DateStyle` and `postgres` `IntervalStyle`
+//! (set by the checksum read on either engine). Row-level security is bypassed for the read (`SET twill.rls.bypass =
 //! on` — Twill's explicit, off-by-default bypass; a Postgres table owner already
 //! bypasses RLS).
 
@@ -52,6 +54,8 @@ impl Kind {
             ColumnType::Text => Kind::Text,
             ColumnType::Blob => Kind::Blob,
             ColumnType::Vector(_) => Kind::Vector,
+            // #137: compared as their Postgres-compatible text (read in UTC).
+            ColumnType::Temporal(_) => Kind::Text,
         }
     }
 
@@ -292,7 +296,16 @@ fn shapes(conn: &mut Conn) -> Result<Vec<TableShape>, String> {
 /// `conn` has — a read-only embedded open is one fixed snapshot across tables.
 pub fn checksum_conn(conn: &mut Conn) -> Result<Vec<TableSum>, String> {
     // RLS must not hide rows from a verification read.
-    conn.exec("SET twill.rls.bypass = on")?;
+    // Session settings that fix the text form of date/time values (#137), so
+    // Twill and Postgres render a `timestamptz` / `interval` identically.
+    for set in [
+        "SET twill.rls.bypass = on",
+        "SET TIME ZONE 'UTC'",
+        "SET datestyle = 'ISO, MDY'",
+        "SET intervalstyle = 'postgres'",
+    ] {
+        conn.exec(set)?;
+    }
     let mut sums = Vec::new();
     for shape in shapes(conn)? {
         let cols: Vec<String> = shape.columns.iter().map(|(n, _)| q(n)).collect();

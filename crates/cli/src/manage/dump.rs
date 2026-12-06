@@ -46,8 +46,8 @@ use super::{
     CmdResult,
 };
 use engine::{
-    CatalogConstraints, CatalogForeignKey, CatalogIndex, CatalogPolicy, CatalogTable, CatalogView,
-    ColumnType, Connection, Value,
+    CatalogConstraints, CatalogForeignKey, CatalogPolicy, CatalogTable, CatalogVectorIndex,
+    CatalogView, ColumnType, Connection, Value,
 };
 use std::fmt::Write as _;
 
@@ -160,14 +160,26 @@ fn verify_by_restore(d: &Dump, target: Target) -> Result<String, super::CmdError
 /// Produce the dump of `conn` (a read-only snapshot). `now` stamps the header.
 pub fn dump(conn: &mut Connection, url: &str, target: Target, now: i64) -> Result<Dump, String> {
     // Dump readers see through RLS: the explicit, off-by-default bypass.
-    conn.exec("SET twill.rls.bypass = on")
-        .map_err(|e| e.to_string())?;
+    // UTC rendering for `timestamptz` (each value also carries its offset).
+    for set in ["SET twill.rls.bypass = on", "SET TIME ZONE 'UTC'"] {
+        conn.exec(set).map_err(|e| e.to_string())?;
+    }
     let lsn = conn.committed_lsn();
     let tables = conn.catalog();
     let cons = conn.constraints();
-    let views = conn.views();
-    let indexes = conn.indexes();
-    let policies = conn.policies();
+    let post = PostData {
+        // User B-tree indexes (#134) as their re-runnable, Postgres-compatible
+        // definition; PK / UNIQUE constraint indexes come from the table DDL.
+        btrees: conn
+            .indexes()
+            .into_iter()
+            .filter(|i| i.method == "btree" && !i.constraint)
+            .map(|i| i.definition)
+            .collect(),
+        vectors: conn.vector_indexes(),
+        views: conn.views(),
+        policies: conn.policies(),
+    };
 
     let mut w = String::new();
     header(&mut w, url, target, lsn, now, &tables);
@@ -189,7 +201,7 @@ pub fn dump(conn: &mut Connection, url: &str, target: Target, now: i64) -> Resul
     for t in &tables {
         sums.push(table_data(conn, &mut w, t, con_of(&t.name), target)?);
     }
-    post_data(&mut w, &tables, &cons, &indexes, &views, &policies, target);
+    post_data(&mut w, &tables, &cons, &post, target);
     w.push_str("\nCOMMIT;\n");
     trailer(&mut w, &sums);
     Ok(Dump { sql: w, lsn, sums })
@@ -213,6 +225,7 @@ fn header(w: &mut String, url: &str, target: Target, lsn: u64, now: i64, tables:
     );
     w.push_str("\nSET client_encoding = 'UTF8';\n");
     w.push_str("SET standard_conforming_strings = on;\n");
+    w.push_str("SET TIME ZONE 'UTC';\n");
     w.push_str("SET twill.rls.bypass = on;\n");
 }
 
@@ -321,6 +334,8 @@ pub fn sql_type(ty: ColumnType) -> String {
         ColumnType::Vector(n) => format!("vector({n})"),
         ColumnType::Numeric(Some((p, s))) => format!("numeric({p},{s})"),
         ColumnType::Numeric(None) => "numeric".into(),
+        // #137: date / time / timestamp / timestamptz / interval.
+        ColumnType::Temporal(k) => k.sql_name().into(),
     }
 }
 
@@ -418,6 +433,10 @@ pub fn sql_literal(v: &Value) -> String {
         Value::Text(s) => quote_str(s),
         Value::Blob(b) => format!("'\\x{}'::bytea", checksum::hex(b)),
         Value::Vector(_) => quote_str(&v.render().unwrap_or_default()),
+        // #137: Postgres-compatible text with an explicit cast; `timestamptz`
+        // renders with its offset (the dump also sets the session to UTC), so a
+        // restore is time-zone independent.
+        Value::Temporal(t) => format!("{}::{}", quote_str(&t.render()), t.kind().sql_name()),
     }
 }
 
@@ -437,19 +456,28 @@ pub fn quote_str(s: &str) -> String {
 
 // ---- post-data --------------------------------------------------------------
 
+/// The catalog objects emitted after the data.
+struct PostData {
+    btrees: Vec<String>,
+    vectors: Vec<CatalogVectorIndex>,
+    views: Vec<CatalogView>,
+    policies: Vec<CatalogPolicy>,
+}
+
 fn post_data(
     w: &mut String,
     tables: &[CatalogTable],
     cons: &[CatalogConstraints],
-    indexes: &[CatalogIndex],
-    views: &[CatalogView],
-    policies: &[CatalogPolicy],
+    post: &PostData,
     target: Target,
 ) {
-    if !indexes.is_empty() {
+    if !post.btrees.is_empty() || !post.vectors.is_empty() {
         w.push('\n');
     }
-    for ix in indexes {
+    for def in &post.btrees {
+        let _ = writeln!(w, "{};", def.trim().trim_end_matches(';'));
+    }
+    for ix in &post.vectors {
         w.push_str(&create_index(ix, target));
     }
     let fks: Vec<(&str, &CatalogForeignKey)> = tables
@@ -462,22 +490,21 @@ fn post_data(
     for (t, fk) in fks {
         let _ = writeln!(w, "ALTER TABLE {} ADD {};", ident(t), fk_clause(fk));
     }
-    if !views.is_empty() {
+    if !post.views.is_empty() {
         w.push('\n');
     }
-    for v in order_views(views) {
+    for v in order_views(&post.views) {
         let _ = writeln!(w, "{};", v.sql.trim().trim_end_matches(';'));
     }
-    rls(w, cons, policies, target);
+    rls(w, cons, &post.policies, target);
 }
 
-fn create_index(ix: &CatalogIndex, target: Target) -> String {
+fn create_index(ix: &CatalogVectorIndex, target: Target) -> String {
     match target {
         Target::Twill => format!(
-            "CREATE INDEX {} ON {} USING {} ({}) WITH (m = {}, ef_construction = {}, ef_search = {}, metric = '{}');\n",
+            "CREATE INDEX {} ON {} USING hnsw ({}) WITH (m = {}, ef_construction = {}, ef_search = {}, metric = '{}');\n",
             ident(&ix.name),
             ident(&ix.table),
-            ix.method,
             ident(&ix.column),
             ix.m,
             ix.ef_construction,
@@ -492,10 +519,9 @@ fn create_index(ix: &CatalogIndex, target: Target) -> String {
                 _ => "vector_cosine_ops",
             };
             format!(
-                "CREATE INDEX {} ON {} USING {} ({} {ops}) WITH (m = {}, ef_construction = {});\n",
+                "CREATE INDEX {} ON {} USING hnsw ({} {ops}) WITH (m = {}, ef_construction = {});\n",
                 ident(&ix.name),
                 ident(&ix.table),
-                ix.method,
                 ident(&ix.column),
                 ix.m,
                 ix.ef_construction

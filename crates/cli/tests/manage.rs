@@ -449,6 +449,75 @@ fn db_reset_is_safe_by_default_and_rebuilds() {
 }
 
 #[test]
+fn date_time_columns_in_gen_types_and_schema_dump() {
+    // #137: native date/time columns map to TS strings (the embedded ABI hands
+    // back Postgres text) and dump as re-parseable Postgres type names.
+    let dir = scratch("temporal");
+    let url = db_url(&dir);
+    manage::run(
+        "sql",
+        &args(&[
+            &url,
+            "CREATE TABLE ev (id integer primary key, day date NOT NULL, \
+             at timestamp with time zone DEFAULT now(), local_at timestamp, \
+             dur interval, t time)",
+        ]),
+    )
+    .unwrap();
+    let ts = manage::run("gen", &args(&["types", &url])).unwrap();
+    assert!(ts.contains("day: string;"), "date mapping: {ts}");
+    assert!(
+        ts.contains("at: string | null;"),
+        "timestamptz mapping: {ts}"
+    );
+    assert!(ts.contains("dur: string | null;"), "interval mapping: {ts}");
+
+    let dump = manage::run("schema", &args(&["dump", &url])).unwrap();
+    for want in [
+        "day date NOT NULL",
+        "at timestamptz DEFAULT",
+        "local_at timestamp",
+        "dur interval",
+        "t time",
+    ] {
+        assert!(dump.contains(want), "{want}: {dump}");
+    }
+    // The dump re-parses into the same native types.
+    let dir2 = scratch("temporal2");
+    let url2 = db_url(&dir2);
+    for stmt in dump.split(';') {
+        let s = stmt.trim();
+        if !s.is_empty() {
+            manage::run("sql", &args(&[&url2, s])).unwrap();
+        }
+    }
+    let d = manage::run("describe", &args(&[&url2, "ev"])).unwrap();
+    assert!(
+        d.contains("timestamptz") && d.contains("interval"),
+        "got: {d}"
+    );
+    // Values render in Postgres text form.
+    manage::run(
+        "sql",
+        &args(&[
+            &url,
+            "INSERT INTO ev (id, day, at) VALUES (1, '2024-01-31', '2024-01-31 10:00+07')",
+        ]),
+    )
+    .unwrap();
+    let out = manage::run(
+        "sql",
+        &args(&[&url, "SELECT day + INTERVAL '1 month', at FROM ev"]),
+    )
+    .unwrap();
+    assert!(out.contains("2024-02-29 00:00:00"), "got: {out}");
+    assert!(out.contains("2024-01-31 03:00:00+00"), "got: {out}");
+
+    fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&dir2).ok();
+}
+
+#[test]
 fn schema_dump_reconstructs_reparseable_ddl() {
     let dir = scratch("schemadump");
     let url = db_url(&dir);
@@ -471,7 +540,32 @@ fn schema_dump_reconstructs_reparseable_ddl() {
     )
     .unwrap();
 
+    // User indexes (#134) follow the tables; constraint-backed ones do not.
+    for ix in [
+        "CREATE INDEX books_author ON books (author_id)",
+        "CREATE UNIQUE INDEX authors_lname ON authors ((lower(name))) WHERE country <> 'XX'",
+        "CREATE INDEX books_emb ON books USING hnsw (embedding)",
+    ] {
+        manage::run("sql", &args(&[&url, ix])).unwrap();
+    }
+
     let dump = manage::run("schema", &args(&["dump", &url])).unwrap();
+    assert!(
+        dump.contains("CREATE INDEX books_author ON books USING btree (author_id);"),
+        "btree index: {dump}"
+    );
+    assert!(
+        dump.contains("CREATE UNIQUE INDEX authors_lname ON authors USING btree ((lower(name))) WHERE (country <> 'XX');"),
+        "expression/partial index: {dump}"
+    );
+    assert!(
+        dump.contains("CREATE INDEX books_emb ON books USING hnsw (embedding)"),
+        "hnsw: {dump}"
+    );
+    assert!(
+        !dump.contains("authors_pkey"),
+        "constraint index re-emitted: {dump}"
+    );
     assert!(dump.contains("CREATE TABLE authors ("), "got: {dump}");
     assert!(dump.contains("id integer PRIMARY KEY"), "pk inline: {dump}");
     assert!(dump.contains("name text NOT NULL"), "not null: {dump}");
@@ -498,6 +592,15 @@ fn schema_dump_reconstructs_reparseable_ddl() {
     let tables = manage::run("tables", &args(&[&url2])).unwrap();
     assert!(tables.contains("authors"), "got: {tables}");
     assert!(tables.contains("books"), "got: {tables}");
+    let plan = manage::run(
+        "sql",
+        &args(&[&url2, "EXPLAIN SELECT id FROM books WHERE author_id = 1"]),
+    )
+    .unwrap();
+    assert!(
+        plan.contains("books_author"),
+        "replayed index unused: {plan}"
+    );
 
     fs::remove_dir_all(&dir).ok();
     fs::remove_dir_all(&dir2).ok();
@@ -695,8 +798,18 @@ fn postgres_transport_runs_sql_and_reflects_catalog() {
         "FK missing: {desc}"
     );
 
+    manage::run(
+        "sql",
+        &args(&[&pg, "CREATE INDEX books_author ON books (author_id)"]),
+    )
+    .unwrap();
+
     // `schema dump` reconstructs reparseable DDL purely from the wire reflection.
     let dump = manage::run("schema", &args(&["dump", &pg])).unwrap();
+    assert!(
+        dump.contains("CREATE INDEX books_author ON books USING btree (author_id);"),
+        "wire index (twill.indexes): {dump}"
+    );
     assert!(dump.contains("CREATE TABLE authors"), "got: {dump}");
     assert!(dump.contains("name text NOT NULL"), "got: {dump}");
     // UNIQUE / DEFAULT round-trip over the wire reflection too (twill.catalog).

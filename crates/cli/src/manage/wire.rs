@@ -22,7 +22,8 @@
 //! (rejected for `postgres://` in [`super`]).
 
 use engine::{
-    CatalogColumn, CatalogForeignKey, CatalogTable, ColumnType, EngineStats, ResultSet, Value,
+    CatalogColumn, CatalogForeignKey, CatalogTable, ColumnType, EngineStats, ResultSet,
+    TemporalKind, Value,
 };
 use twill_bench::pgclient::{ExecError, PgClient, QueryResult};
 
@@ -70,6 +71,31 @@ impl WireConn {
         let cols = self.run("SHOW twill.catalog")?;
         let rels = self.run("SHOW twill.relationships")?;
         Ok(assemble_catalog(&cols, &rels))
+    }
+
+    /// Reflect the index list over the wire (`twill.indexes`, #134). A server
+    /// predating the surface errors; that reads as "no indexes" so `schema
+    /// dump` still emits the tables.
+    pub fn indexes(&mut self) -> Result<Vec<engine::CatalogIndex>, String> {
+        let Ok(r) = self.run("SHOW twill.indexes") else {
+            return Ok(Vec::new());
+        };
+        Ok(r.rows
+            .iter()
+            .map(|row| engine::CatalogIndex {
+                table: cell(row, 0),
+                name: cell(row, 1),
+                method: if cell(row, 2) == "hnsw" {
+                    "hnsw"
+                } else {
+                    "btree"
+                },
+                unique: cell(row, 3) == "1",
+                primary: cell(row, 4) == "1",
+                constraint: cell(row, 5) == "1",
+                definition: cell(row, 6),
+            })
+            .collect())
     }
 
     /// Pull the `twill.stats` observability surface and rebuild an [`EngineStats`]
@@ -223,6 +249,15 @@ fn parse_column_type(s: &str) -> ColumnType {
             .map(ColumnType::Vector)
             .unwrap_or(ColumnType::Text),
         "numeric" => ColumnType::Numeric(None),
+        "date" => ColumnType::Temporal(TemporalKind::Date),
+        "time" | "time without time zone" => ColumnType::Temporal(TemporalKind::Time),
+        "timestamp" | "timestamp without time zone" => {
+            ColumnType::Temporal(TemporalKind::Timestamp)
+        }
+        "timestamptz" | "timestamp with time zone" => {
+            ColumnType::Temporal(TemporalKind::TimestampTz)
+        }
+        "interval" => ColumnType::Temporal(TemporalKind::Interval),
         s if s.starts_with("numeric(") && s.ends_with(')') => {
             let inner = &s[8..s.len() - 1];
             match inner.split_once(',').map(|(p, sc)| (p.parse(), sc.parse())) {
@@ -243,6 +278,7 @@ fn pg_type_name(ty: ColumnType) -> &'static str {
         ColumnType::Real => "real",
         ColumnType::Blob => "bytea",
         ColumnType::Numeric(_) => "numeric",
+        ColumnType::Temporal(k) => k.pg_name(),
         // `vector(N)` flattens to text on the pgwire reflection path, matching the
         // engine's own `catalog()`.
         ColumnType::Text | ColumnType::Vector(_) => "text",

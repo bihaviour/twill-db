@@ -119,7 +119,7 @@ twilldb branch delete file://./app.db 2               # (or discard the preview)
 <h2>Generate TypeScript types</h2>
 <p><code>gen types</code> reflects the live schema and emits a TypeScript interface per table for the <a href="connect-bun.html"><code>@twilldb/bun</code></a> client, so your <code>db.query&lt;Row&gt;()</code> calls stay statically typed against the real schema:</p>
 <pre data-lang="bash"><code>twilldb gen types file://./app.db --out src/db-types.ts</code></pre>
-<p>Storage classes map to TS as you'd expect: <code>integer</code>/<code>real</code> → <code>number</code>, <code>text</code> and <code>numeric(p,s)</code> → <code>string</code> (an exact decimal is never narrowed to a float), <code>blob</code> → <code>Uint8Array</code>, and a <code>vector(N)</code> column → <code>number[]</code>. A nullable column is widened with <code>| null</code>. Without <code>--out</code> the types print to stdout.</p>
+<p>Storage classes map to TS as you'd expect: <code>integer</code>/<code>real</code> → <code>number</code>, <code>text</code> and <code>numeric(p,s)</code> → <code>string</code> (an exact decimal is never narrowed to a float), <code>date</code>/<code>time</code>/<code>timestamp</code>/<code>timestamptz</code>/<code>interval</code> → <code>string</code> (the embedded client returns PostgreSQL text), <code>blob</code> → <code>Uint8Array</code>, and a <code>vector(N)</code> column → <code>number[]</code>. A nullable column is widened with <code>| null</code>. Without <code>--out</code> the types print to stdout.</p>
 </section>
 
 <section>

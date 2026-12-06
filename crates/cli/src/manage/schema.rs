@@ -10,6 +10,9 @@
 //! round-trip (over both the embedded and `postgres://` transports). Tables are
 //! emitted in foreign-key dependency order so the dump replays. Table-level / composite `UNIQUE` and `CHECK` constraints are not
 //! part of the reflected catalog and so are not emitted (noted in the docs).
+//! User-created indexes (B-tree and HNSW, #134) follow the tables as `CREATE
+//! INDEX` statements; the indexes backing PRIMARY KEY / UNIQUE are implied by
+//! the table DDL and not repeated.
 
 use super::{open, positional, CmdError::Runtime, CmdError::Usage, CmdResult};
 use engine::{CatalogForeignKey, CatalogTable, ColumnType};
@@ -25,7 +28,15 @@ pub fn cmd_schema(args: &[String]) -> CmdResult {
             if tables.is_empty() {
                 return Ok("-- (no tables)".to_string());
             }
-            Ok(dump_ddl(&tables))
+            let mut ddl = dump_ddl(&tables);
+            // User indexes (#134) follow the tables; constraint-backed ones are
+            // implied by the table DDL.
+            for ix in conn.indexes().map_err(Runtime)? {
+                if !ix.constraint {
+                    ddl.push_str(&format!("\n\n{};", ix.definition));
+                }
+            }
+            Ok(ddl)
         }
         other => Err(Usage(format!(
             "unknown `schema` subcommand '{other}' (only `dump` is supported)"
@@ -147,5 +158,6 @@ fn sql_type(ty: ColumnType) -> String {
         ColumnType::Vector(n) => format!("vector({n})"),
         ColumnType::Numeric(Some((p, s))) => format!("numeric({p},{s})"),
         ColumnType::Numeric(None) => "numeric".to_string(),
+        ColumnType::Temporal(k) => k.sql_name().to_string(),
     }
 }
