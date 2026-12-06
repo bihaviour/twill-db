@@ -1213,6 +1213,9 @@ impl Parser {
                 } else {
                     ty = ColumnType::from_sql(&tyname);
                 }
+                // Multi-word type names (`double precision`, `character
+                // varying`, `timestamp with time zone`) — same as `::` casts.
+                self.eat_type_modifiers(&tyname);
                 ty = self.parse_type_size(ty)?;
             }
         }
