@@ -9,9 +9,7 @@ use crate::datapath;
 use crate::introspect::{self, Canned, SERVER_VERSION};
 use crate::protocol::{read_message, read_startup, Frontend, Out, Startup};
 use crate::reflect;
-use crate::types::{
-    column_type_oid, decode_param, encode_value, infer_column_oid, type_len, OID_TEXT,
-};
+use crate::types::{encode_row, format_at, infer_column_oid, result_oid, type_len, OID_TEXT};
 use engine::{Connection, EngineError, EngineStatus, Value};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -27,6 +25,11 @@ struct Prepared {
     /// Highest `$n` seen — the parameter count reported by `Describe`.
     nparams: usize,
     param_oids: Vec<i32>,
+    /// Per `$n`, the type OID the engine inferred from the statement for an
+    /// undeclared parameter (#132), or `0` where nothing determines it. Used to
+    /// decode a parameter the client left at OID 0 and reported in
+    /// ParameterDescription; a declared OID always wins.
+    inferred_oids: Vec<i32>,
     /// How to shape the engine result before sending it (e.g. wrap a PostgREST
     /// read into its `body`/`page_total` response).
     postprocess: Postprocess,
@@ -133,6 +136,9 @@ pub fn serve(mut stream: impl Read + Write, db_url: &str) -> io::Result<()> {
     out.parameter_status("server_encoding", "UTF8");
     out.parameter_status("client_encoding", "UTF8");
     out.parameter_status("DateStyle", "ISO, MDY");
+    out.parameter_status("IntervalStyle", "postgres");
+    out.parameter_status("TimeZone", "UTC");
+    out.parameter_status("integer_datetimes", "on");
     out.parameter_status("standard_conforming_strings", "on");
     out.parameter_status(
         "application_name",
@@ -249,6 +255,9 @@ impl Session {
         match introspect::intercept(sql, &self.user, &self.database) {
             Canned::Reflect(kind) => reflect::reflect(kind, &self.conn.catalog()),
             Canned::Stats => introspect::stats_rows(&self.conn.stats()),
+            Canned::Catalog(introspect::CatalogKind::Indexes) => {
+                introspect::indexes_rows(&self.conn.indexes())
+            }
             Canned::Catalog(kind) => introspect::catalog_reflect(kind, &self.conn.catalog()),
             other => other,
         }
@@ -264,7 +273,7 @@ impl Session {
             } => {
                 let oids = resolve_oids(oids, &columns, &rows);
                 crate::metrics::query_ok(rows.len());
-                self.send_rows(out, &columns, &oids, &rows, &[]);
+                self.send_rows(out, &columns, &oids, &rows);
                 out.command_complete(&tag);
                 Ok(())
             }
@@ -279,7 +288,7 @@ impl Session {
             Canned::SetConfig(calls) => match self.apply_set_config(&calls, &[]) {
                 Ok(m) => {
                     crate::metrics::query_ok(m.rows.len());
-                    self.send_rows(out, &m.columns, &m.oids, &m.rows, &[]);
+                    self.send_rows(out, &m.columns, &m.oids, &m.rows);
                     out.command_complete(&m.tag);
                     Ok(())
                 }
@@ -309,7 +318,7 @@ impl Session {
                         if !rs.columns.is_empty() {
                             let oids = engine_oids(&rs);
                             crate::metrics::query_ok(rs.rows.len());
-                            self.send_rows(out, &rs.columns, &oids, &rs.rows, &[]);
+                            self.send_rows(out, &rs.columns, &oids, &rs.rows);
                             out.command_complete(&format!("SELECT {}", rs.rows.len()));
                         } else {
                             crate::metrics::query_ok(0);
@@ -355,6 +364,7 @@ impl Session {
                     order: vec![],
                     nparams,
                     param_oids,
+                    inferred_oids: vec![],
                     postprocess,
                 },
             );
@@ -372,6 +382,7 @@ impl Session {
                     order: vec![],
                     nparams,
                     param_oids,
+                    inferred_oids: vec![],
                     postprocess: Postprocess::PgrstEmbed(embed),
                 },
             );
@@ -402,16 +413,23 @@ impl Session {
         }
         let prepared = if to_engine {
             let (rewritten, order) = rewrite_placeholders(&engine_sql);
-            if let Err(e) = self.conn.prepare(&rewritten) {
-                let (code, msg) = describe_error(&e);
-                return self.fail(out, code, &msg);
-            }
+            let engine_types = match self.conn.prepare(&rewritten) {
+                // PostgREST templates keep their own (declared) typing.
+                Ok(st) if matches!(postprocess, Postprocess::None) => st.param_types(),
+                Ok(_) => vec![],
+                Err(e) => {
+                    let (code, msg) = describe_error(&e);
+                    return self.fail(out, code, &msg);
+                }
+            };
             let nparams = order.iter().copied().max().unwrap_or(0);
+            let inferred_oids = crate::params::inferred_oids(&engine_types, &order, nparams);
             Prepared {
                 sql: rewritten,
                 order,
                 nparams,
                 param_oids,
+                inferred_oids,
                 postprocess,
             }
         } else {
@@ -426,6 +444,7 @@ impl Session {
                 order: vec![],
                 nparams,
                 param_oids,
+                inferred_oids: vec![],
                 postprocess: Postprocess::None,
             }
         };
@@ -445,18 +464,28 @@ impl Session {
         if self.skip_until_sync {
             return;
         }
-        if !self.stmts.contains_key(&stmt) {
+        let Some(prep) = self.stmts.get(&stmt) else {
             return self.fail(
                 out,
                 "26000",
                 &format!("unknown prepared statement '{stmt}'"),
             );
-        }
-        let values: Vec<Value> = params
+        };
+        // Decode each parameter as the type the client declared in Parse
+        // (#157); an undeclared one (OID 0) takes the type the engine inferred
+        // from the statement (#132), else keeps the untyped inference.
+        let decoded: Result<Vec<Value>, _> = params
             .iter()
             .enumerate()
-            .map(|(i, raw)| decode_param(raw, fmt_at(&param_formats, i)))
+            .map(|(i, raw)| {
+                let oid = crate::params::effective_oid(&prep.param_oids, &prep.inferred_oids, i);
+                crate::params::decode_typed(raw, format_at(&param_formats, i), oid, i + 1)
+            })
             .collect();
+        let values = match decoded {
+            Ok(v) => v,
+            Err((code, msg)) => return self.fail(out, code, &msg),
+        };
         self.portals.insert(
             portal,
             Portal {
@@ -569,16 +598,32 @@ impl Session {
         }
         let p = self.portals.get(&portal).unwrap();
         let m = p.materialized.as_ref().unwrap();
-        if m.has_rows {
-            for row in &m.rows {
-                let cols: Vec<Option<Vec<u8>>> = row
-                    .iter()
-                    .enumerate()
-                    .map(|(c, v)| encode_value(v, fmt_at(&p.result_formats, c)))
-                    .collect();
-                out.data_row(&cols);
+        // Encode every row against the advertised OIDs before sending any, so
+        // a value the requested binary type cannot carry is a clean error
+        // rather than a half-sent result with mismatched bytes (#158).
+        let encoded: Result<Vec<_>, String> = if m.has_rows {
+            m.rows
+                .iter()
+                .map(|row| encode_row(row, &m.oids, &p.result_formats))
+                .collect()
+        } else {
+            Ok(Vec::new())
+        };
+        let rows = match encoded {
+            Ok(rows) => rows,
+            Err(msg) => {
+                if let Some(p) = self.portals.get_mut(&portal) {
+                    p.materialized = None;
+                }
+                crate::metrics::query_err();
+                return self.fail(out, "42804", &msg);
             }
+        };
+        for cols in &rows {
+            out.data_row(cols);
         }
+        let p = self.portals.get(&portal).unwrap();
+        let m = p.materialized.as_ref().unwrap();
         crate::metrics::query_ok(if m.has_rows { m.rows.len() } else { 0 });
         out.command_complete(&m.tag);
         if !self.conn.in_transaction() {
@@ -1078,9 +1123,7 @@ impl Session {
             let columns: Vec<String> = (0..ncols)
                 .map(|c| st.column_name(c).unwrap_or("").to_string())
                 .collect();
-            let oids: Vec<i32> = (0..ncols)
-                .map(|c| st.column_type(c).map(column_type_oid).unwrap_or(OID_TEXT))
-                .collect();
+            let oids: Vec<i32> = (0..ncols).map(|c| result_oid(st.column_type(c))).collect();
             let mut rows = Vec::new();
             while st.step().map_err(|e| split_err(&e))? {
                 let row: Vec<Value> = (0..ncols)
@@ -1127,9 +1170,7 @@ impl Session {
             let columns = (0..nc)
                 .map(|c| st.column_name(c).unwrap_or("").to_string())
                 .collect();
-            let oids = (0..nc)
-                .map(|c| st.column_type(c).map(column_type_oid).unwrap_or(OID_TEXT))
-                .collect();
+            let oids = (0..nc).map(|c| result_oid(st.column_type(c))).collect();
             Ok(Some((columns, oids)))
         } else {
             Ok(None)
@@ -1138,21 +1179,12 @@ impl Session {
 
     // ---- shared result encoding -----------------------------------------
 
-    fn send_rows(
-        &self,
-        out: &mut Out,
-        columns: &[String],
-        oids: &[i32],
-        rows: &[Vec<Value>],
-        formats: &[i16],
-    ) {
-        out.row_description(&fields(columns, oids, formats));
+    /// Send a simple-protocol result: RowDescription + DataRows, all text.
+    fn send_rows(&self, out: &mut Out, columns: &[String], oids: &[i32], rows: &[Vec<Value>]) {
+        out.row_description(&fields(columns, oids, &[]));
         for row in rows {
-            let cols: Vec<Option<Vec<u8>>> = row
-                .iter()
-                .enumerate()
-                .map(|(c, v)| encode_value(v, fmt_at(formats, c)))
-                .collect();
+            // Text format cannot fail: only binary conversion refuses a value.
+            let cols = encode_row(row, oids, &[]).expect("text encoding is infallible");
             out.data_row(&cols);
         }
     }
@@ -1238,20 +1270,22 @@ fn param(params: &[(String, String)], key: &str) -> Option<String> {
 
 /// Result/parameter format code at index `i`: empty => all text; len 1 => that
 /// code for all columns; otherwise per-index.
-fn fmt_at(formats: &[i16], i: usize) -> i16 {
-    match formats.len() {
-        0 => 0,
-        1 => formats[0],
-        _ => *formats.get(i).unwrap_or(&0),
-    }
-}
-
 fn param_oids_for(p: &Prepared) -> Vec<i32> {
-    if p.param_oids.len() == p.nparams {
+    let base = if p.param_oids.len() == p.nparams {
         p.param_oids.clone()
     } else {
         vec![crate::types::OID_TEXT; p.nparams]
-    }
+    };
+    // Report what an undeclared parameter resolved to (#132), as Postgres does.
+    base.into_iter()
+        .enumerate()
+        .map(
+            |(i, oid)| match crate::params::effective_oid(&p.param_oids, &p.inferred_oids, i) {
+                0 => oid,
+                resolved => resolved,
+            },
+        )
+        .collect()
 }
 
 /// Whether a statement returns rows (so a statement-`Describe` should emit a
@@ -1270,7 +1304,7 @@ fn fields(columns: &[String], oids: &[i32], formats: &[i16]) -> Vec<(String, i32
         .enumerate()
         .map(|(c, name)| {
             let oid = oids.get(c).copied().unwrap_or(OID_TEXT);
-            (name.clone(), oid, type_len(oid), fmt_at(formats, c))
+            (name.clone(), oid, type_len(oid), format_at(formats, c))
         })
         .collect()
 }
@@ -1278,12 +1312,7 @@ fn fields(columns: &[String], oids: &[i32], formats: &[i16]) -> Vec<(String, i32
 /// OIDs from the engine's declared column types (accurate even for 0 rows).
 fn engine_oids(rs: &engine::ResultSet) -> Vec<i32> {
     (0..rs.columns.len())
-        .map(|c| {
-            rs.types
-                .get(c)
-                .map(|t| column_type_oid(*t))
-                .unwrap_or(OID_TEXT)
-        })
+        .map(|c| result_oid(rs.types.get(c).copied()))
         .collect()
 }
 
@@ -1342,11 +1371,35 @@ fn describe_error(e: &EngineError) -> (&'static str, String) {
         // serialization_failure: first-committer-wins conflict or a fenced
         // writer. A retry-able class — clients (pgbench --max-tries) may retry.
         EngineStatus::ErrConflict => "40001",
+        // #141: this server's engine is no longer the writer — fenced by a
+        // newer instance or draining for a rollout. Nothing was committed;
+        // retry on a fresh connection to the current writer. Class 57
+        // (operator intervention) with a Twill-specific subcode, distinct from
+        // 40001 so clients can tell "reconnect" from "re-run here".
+        EngineStatus::ErrFenced => "57T01",
         EngineStatus::ErrConstraint => constraint_sqlstate(msg),
         EngineStatus::ErrTxn => "25000", // invalid_transaction_state
         // A lost-writer step-down whose durability is unconfirmed: retry-able.
         EngineStatus::ErrStorage if msg.starts_with("durability unconfirmed") => "40001",
         EngineStatus::ErrSql if is_unsupported(msg) => "0A000", // feature_not_supported
+        // Foreign-key DDL (#133): duplicate_table for a RENAME onto an existing
+        // relation, dependent_objects_still_exist for a DROP of a referenced
+        // table/column, invalid_foreign_key for a reference to a non-unique key.
+        EngineStatus::ErrSql
+            if msg.starts_with("relation \"") && msg.ends_with("already exists") =>
+        {
+            "42P07"
+        }
+        EngineStatus::ErrSql
+            if msg.starts_with("cannot drop") && msg.contains("other objects depend on it") =>
+        {
+            "2BP01"
+        }
+        EngineStatus::ErrSql
+            if msg.starts_with("there is no unique constraint matching given keys") =>
+        {
+            "42830"
+        }
         // windowing_error: a window call outside the select list / ORDER BY, or
         // nested inside another window (#138).
         EngineStatus::ErrSql
@@ -1364,16 +1417,24 @@ fn describe_error(e: &EngineError) -> (&'static str, String) {
         EngineStatus::ErrSql if msg.starts_with("window \"") && msg.ends_with("does not exist") => {
             "42704" // undefined_object: `OVER w` with no `WINDOW w`
         }
+        // A value error (NUMERIC overflow, division by zero, bad input text) is a
+        // class-22 data exception; anything else stays a statement failure.
+        EngineStatus::ErrSql => data_exception(msg).unwrap_or("42601"),
         _ => "42601", // syntax_error / generic statement failure
     };
     (code, msg.to_string())
 }
 
 /// The precise SQLSTATE for an engine constraint error, matched on the fixed
-/// message texts `exec.rs` raises. The engine does not enforce foreign keys
-/// (metadata only), so `23503` never arises.
+/// message texts `exec.rs` / `fk.rs` raise (foreign keys are enforced since #133,
+/// with Postgres' own message texts).
 fn constraint_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with("UNIQUE constraint failed") {
+    if (msg.starts_with("insert or update on table")
+        || msg.starts_with("update or delete on table"))
+        && msg.contains("violates foreign key constraint")
+    {
+        "23503" // foreign_key_violation
+    } else if msg.starts_with("UNIQUE constraint failed") {
         "23505" // unique_violation (PRIMARY KEY or UNIQUE)
     } else if msg.starts_with("NOT NULL constraint failed") {
         "23502" // not_null_violation
@@ -1385,6 +1446,36 @@ fn constraint_sqlstate(msg: &str) -> &'static str {
         "22000" // data_exception — pgvector's code for a dimension mismatch
     } else {
         "23000" // integrity_constraint_violation
+    }
+}
+
+/// The class-22 (data exception) SQLSTATE for an engine value error, matched on
+/// the fixed Postgres message texts the engine raises (NUMERIC, #135).
+fn data_exception(msg: &str) -> Option<&'static str> {
+    if msg.starts_with("numeric field overflow")
+        || msg.starts_with("value overflows numeric format")
+        || msg.starts_with("bigint out of range")
+    {
+        Some("22003") // numeric_value_out_of_range
+    } else if msg.starts_with("division by zero") {
+        Some("22012") // division_by_zero
+    } else if msg.starts_with("invalid input syntax for type timestamp")
+        || msg.starts_with("invalid input syntax for type date")
+        || msg.starts_with("invalid input syntax for type time")
+    {
+        Some("22007") // invalid_datetime_format (#137)
+    } else if msg.starts_with("invalid input syntax for type") {
+        Some("22P02") // invalid_text_representation
+    } else if msg.starts_with("date/time field value out of range")
+        || msg.starts_with("timestamp out of range")
+        || msg.starts_with("date out of range")
+        || msg.starts_with("interval out of range")
+    {
+        Some("22008") // datetime_field_overflow
+    } else if msg.starts_with("time zone \"") || msg.starts_with("invalid value for parameter") {
+        Some("22023") // invalid_parameter_value
+    } else {
+        None
     }
 }
 
@@ -1518,4 +1609,17 @@ fn split_statements(sql: &str) -> Vec<String> {
         out.push(cur.trim().to_string());
     }
     out
+}
+
+#[cfg(test)]
+mod lease_sqlstate_tests {
+    use super::*;
+
+    #[test]
+    fn fenced_writer_maps_to_a_distinct_retryable_sqlstate() {
+        let e = EngineError::new(EngineStatus::ErrFenced, "writer fenced: ...");
+        assert_eq!(describe_error(&e).0, "57T01");
+        let c = EngineError::new(EngineStatus::ErrConflict, "conflict");
+        assert_eq!(describe_error(&c).0, "40001");
+    }
 }

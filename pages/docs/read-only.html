@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Read-only snapshots · Twill DB docs</title>
+<meta name="description" content="Open a live Twill DB database read-only — ad-hoc SQL, exports and backups against production without stopping the app or taking the writer lease. Consistency, refresh, and cold-read cost.">
+<link rel="stylesheet" href="../assets/app.css">
+<script>try{var t=localStorage.getItem('bd-theme')||((window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<button class="nav-toggle" aria-label="Toggle navigation">☰</button>
+<div class="layout">
+<aside class="sidebar" id="sidebar"></aside>
+<main class="content" id="main">
+<article>
+<header class="page-header">
+<div class="spec-meta">
+<span class="badge badge-status status-review">User guide</span>
+<span class="spec-date">Guide</span>
+</div>
+<h1>Read-only snapshots</h1>
+<p class="lede">Embedded mode makes your app the database's only writer. When you need ad-hoc SQL, a report, an export, or a backup against production, open the same database <strong>read-only</strong>: you get a consistent snapshot at its latest durable commit, and the running app keeps writing — no lease taken, nothing stopped.</p>
+</header>
+
+<section>
+<h2>Open read-only</h2>
+<p>Read-only mode rides the connection string: add <code>?mode=ro</code> (the SQLite URI convention) to any embedded URL — <code>file://</code>, <code>gs://</code>, <code>s3://</code>, or <code>r2://</code>. Every front end accepts it, and each also has a named option:</p>
+<pre data-lang="bash"><code># CLI — the inspect commands take --read-only (or a ?mode=ro url)
+twilldb sql gs://acme-prod/app "SELECT count(*) FROM orders" --read-only
+twilldb tables file://./app.db --read-only
+twilldb schema dump gs://acme-prod/app --read-only
+twilldb shell 'file://./app.db?mode=ro'</code></pre>
+<pre data-lang="ts"><code>// @twilldb/bun (and @twilldb/node — same surface)
+import { open } from "@twilldb/bun";
+using db = open("gs://acme-prod/app", { readonly: true });   // == "gs://acme-prod/app?mode=ro"
+db.readonly;                                // true
+db.query("SELECT status, count(*) AS n FROM orders GROUP BY status");</code></pre>
+<pre data-lang="php"><code>// twilldb/twilldb (PHP)
+$db = Twill\Database::open('file:///srv/app.db', readonly: true);</code></pre>
+<pre data-lang="c"><code>/* C ABI — no new symbol: the mode is part of the URL */
+engine_t *db = engine_open("file:///srv/app.db?mode=ro");</code></pre>
+<p>Native Rust embedders call <code>Connection::open_read_only(url)</code> (or <code>Connection::open</code> with <code>?mode=ro</code>); <code>Connection::is_read_only()</code> and <code>SHOW transaction_read_only</code> (<code>on</code>/<code>off</code>) report the mode.</p>
+</section>
+
+<section>
+<h2>What it never does to the live writer</h2>
+<p>A read-only open replays the durable WAL into a private, in-memory snapshot. It makes <strong>no mutating storage call at all</strong>, so the app (or <code>engine-server</code>) that holds the database is neither fenced nor blocked:</p>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> not acquire, renew, or release the single-writer fence — the writer's epoch and lease are untouched, so its next commit succeeds.</li>
+<li><span class="req-tag must">MUST</span> not append to the WAL, write pages or layers, flush, compact, or set the retention floor. Beneath the engine's own rejection, the storage handle itself refuses every mutating call.</li>
+<li><span class="req-tag must">MUST</span> not take the write lane — a read-only open beside a writer that is mid-transaction neither waits for it nor sees its uncommitted rows.</li>
+<li><span class="req-tag must">MUST</span> for <code>file://</code>, open the file with a read-only handle, never create it, and never "heal" a torn trailing frame. A torn tail may be the writer's in-flight append; the snapshot simply stops at the last complete frame.</li>
+<li><span class="req-tag must">MUST</span> in-process, stay private: a read-only open never shares (or is shared as) the writable <code>Database</code> other handles to the same URL use.</li>
+</ul>
+<p>A database that does not exist is an error (<code>no database at …</code>) — a mistyped path or bucket never silently shows an empty database, and nothing is created.</p>
+</section>
+
+<section>
+<h2>Consistency: a snapshot at open time</h2>
+<p>The snapshot is the <strong>latest durable commit as of the open</strong>. Only whole transactions are visible: the WAL replay groups each transaction's records up to its commit marker, so a concurrent writer can never be seen half-applied, on any backend.</p>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> treat the snapshot as fixed — commits the writer makes after the open are <em>not</em> visible on that handle, and its committed LSN never advances. Every query on the handle (and every <code>BEGIN … COMMIT</code> on it) reads the same state, which is exactly what an export or backup wants.</li>
+<li><span class="req-tag should">SHOULD</span> <strong>refresh by reopening</strong>: close the handle and open read-only again to see newer commits. There is no in-place refresh; a fresh open re-reads the durable log.</li>
+<li><span class="req-tag may">MAY</span> open several read-only snapshots at once (e.g. one per report); each is independent.</li>
+</ul>
+</section>
+
+<section>
+<h2>Writes are rejected</h2>
+<p>DML (<code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code>), DDL (<code>CREATE</code>/<code>DROP</code>/<code>ALTER</code>, indexes, views, policies), and branch create/delete fail before touching anything, with status <code>ENGINE_ERR_TXN</code> (an <code>EngineError</code> with status <code>ERR_TXN</code> in the clients) and a clear message:</p>
+<pre data-lang="text"><code>cannot execute INSERT in a read-only connection (opened with mode=ro; reopen without it to write)</code></pre>
+<p>Reads, <code>BEGIN</code>/<code>COMMIT</code>/<code>ROLLBACK</code>, <code>SET</code>/<code>SHOW</code>, <code>EXPLAIN</code>, catalog reflection, vector search, and <code>branch list</code> all work.</p>
+</section>
+
+<section>
+<h2>Cost: cold reads from object storage</h2>
+<p>A read-only open is a <strong>cold open</strong>. It does not reuse the live writer's in-memory state or its local cache — it rebuilds the snapshot from durable storage:</p>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> expect, on <code>gs://</code> / <code>s3://</code> / <code>r2://</code>, one LIST of the commit log plus one GET per log segment (and the lease, retention, and branch-pointer objects) on every open — the whole log is replayed, so open time and request count grow with the log's length, and each GET is billed as a Class B / GET operation at your provider's rate. Vector indexes are warmed from their page checkpoint when it matches, otherwise rebuilt in memory.</li>
+<li><span class="req-tag should">SHOULD</span> keep a snapshot handle open for a batch of queries instead of reopening per query — after the open, every query is served from memory with no further object-store reads.</li>
+<li><span class="req-tag should">SHOULD</span> run the reader near the bucket (same region) for large logs; egress and per-request latency dominate the open.</li>
+<li><span class="req-tag may">MAY</span> on <code>file://</code>, treat the open as a sequential read of the database file — cheap, and no other cost.</li>
+</ul>
+</section>
+
+<section>
+<h2>Limits</h2>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> open the base database — a read-only open of a branch (<code>#branch=</code>) is refused for now.</li>
+<li><span class="req-tag must">MUST</span> use an embedded URL: over <code>postgres://</code> the server is already the sole writer and the CLI is just a client, so <code>--read-only</code> is refused there.</li>
+<li><span class="req-tag should">SHOULD</span> pair the client library with a matching <code>libengine</code>: a client asked for <code>readonly</code> verifies the mode took effect and refuses an engine that predates read-only support (which would have opened read-write).</li>
+</ul>
+</section>
+
+<section>
+<h2>Related</h2>
+<div class="xref-grid">
+<a class="xref" href="manage.html"><span class="xref-title">Manage a database (CLI)</span><span class="xref-desc">The inspect commands that take --read-only.</span></a>
+<a class="xref" href="storage-gs.html"><span class="xref-title">gs:// (Google Cloud)</span><span class="xref-desc">Bucket layout and what each open reads.</span></a>
+<a class="xref" href="branching.html"><span class="xref-title">Branching</span><span class="xref-desc">When you need to write against a copy of production instead.</span></a>
+<a class="xref" href="../specs/03-storage-interface.html"><span class="xref-title">Storage interface (spec)</span><span class="xref-desc">The read-only open beside the seam, and the fence it never takes.</span></a>
+</div>
+</section>
+
+<nav class="page-nav" id="page-nav"></nav>
+</article>
+<footer class="doc-footer">Twill DB documentation · Licensed under BUSL-1.1. · <a href="../author/index.html">Author</a></footer>
+</main>
+<aside class="toc"><div class="toc-inner"><p class="toc-title">On this page</p><nav id="toc"></nav></div></aside>
+</div>
+<script src="../assets/docs-section.js"></script>
+<script src="../assets/app.js"></script>
+</body>
+</html>

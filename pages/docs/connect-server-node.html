@@ -40,6 +40,7 @@ const rows = await sql`SELECT id, body FROM notes ORDER BY id DESC LIMIT 50`;
 
 await sql`INSERT INTO notes (body, ts) VALUES (${"hello"}, ${new Date().toISOString()})`;</code></pre>
 <p><strong>Breakdown:</strong> the <code>${...}</code> interpolations are <em>not</em> string concatenation — <code>Bun.sql</code> turns them into Parse/Bind parameters, which the server's extended protocol handles. That's both safe (no injection) and what lets the engine plan the statement.</p>
+<p><strong>Parameter types:</strong> <code>Bun.sql</code> declares numbers and booleans but sends strings untyped, and <code>pg</code> sends every value untyped. Like Postgres, the server types an untyped parameter from the statement: the column it is inserted into or assigned to, the column it is compared with (<code>=</code>, <code>&lt;</code>, <code>IN</code>, <code>BETWEEN</code>), an explicit <code>${x}::numeric</code> cast, or <code>LIMIT</code>/<code>OFFSET</code>. So <code>${"007"}</code> into a <code>TEXT</code> column stays <code>"007"</code>, <code>${"12.50"}</code> into <code>NUMERIC(10,2)</code> stays exact, and <code>${"abc"}</code> for an <code>INTEGER</code> column fails with <code>22P02</code> (<code>invalid input syntax for type bigint</code>) instead of being stored. Where nothing in the statement fixes the type (e.g. <code>SELECT ${x}</code>), the value is read as an integer or number if it looks like one, else text &mdash; add a cast to pin it.</p>
 </section>
 
 <section>

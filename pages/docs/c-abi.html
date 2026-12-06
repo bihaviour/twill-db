@@ -36,7 +36,7 @@
 
 <section>
 <h2>Status codes</h2>
-<p>Every non-constructor function returns an <code>EngineStatus</code>. The seven codes are exhaustive.</p>
+<p>Every non-constructor function returns an <code>EngineStatus</code>. The eight codes are exhaustive (ABI v4 added <code>ENGINE_ERR_FENCED</code>).</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Code</th><th>Value</th><th>Meaning</th></tr></thead>
@@ -49,6 +49,7 @@
 <tr><td><code>ENGINE_ERR_TXN</code></td><td>5</td><td>Illegal state-machine transition (e.g. DDL inside a transaction).</td></tr>
 <tr><td><code>ENGINE_ERR_MISUSE</code></td><td>6</td><td>Null handle, use-after-free, or bad argument.</td></tr>
 <tr><td><code>ENGINE_ERR_INTERNAL</code></td><td>7</td><td>A bug — a caught panic. The engine stays defined; never UB.</td></tr>
+<tr><td><code>ENGINE_ERR_FENCED</code></td><td>8</td><td>Not (or no longer) the writer — a newer writer fenced this one, it is draining, or (from <code>engine_open_status</code>) another instance holds a live lease. Nothing was committed. Retryable: close and retry against the current writer. See <a href="deploy-cloud-run.html">Deploy on Cloud Run</a>.</td></tr>
 </tbody>
 </table>
 </div>
@@ -58,7 +59,9 @@
 <h2>Lifecycle</h2>
 <dl class="fields">
 <dt><code>EngineHandle* engine_open(const char* url)</code></dt>
-<dd>Open a connection. The NUL-terminated <code>url</code> selects the storage backend by scheme (<code>file://./local.db</code>, <code>s3://bucket/mydb?region=…</code>). Returns <code>NULL</code> on failure — the caller then has no handle to query.</dd>
+<dd>Open a connection. The NUL-terminated <code>url</code> selects the storage backend by scheme (<code>file://./local.db</code>, <code>s3://bucket/mydb?region=…</code>). Returns <code>NULL</code> on failure — the caller then has no handle to query. A <code>mode=ro</code> query parameter (<code>file://./local.db?mode=ro</code>) opens a <a href="read-only.html">read-only snapshot</a> without taking the writer lease; writes on it return <code>ENGINE_ERR_TXN</code>. Any other <code>mode=</code> value fails the open. The writer-lease policy rides the URL too (ABI v4): <code>lease=wait|takeover|fail</code> (default <code>wait</code>), <code>lease_wait_ms</code> (default 10000) and <code>lease_ttl_ms</code> (default 10000).</dd>
+<dt><code>EngineStatus engine_open_status(void)</code> · <code>const char* engine_open_error(void)</code></dt>
+<dd>Status and message of the last <code>engine_open</code> on the calling thread (<code>ENGINE_OK</code> / empty after a success), so a <code>NULL</code> open can be told apart: <code>ENGINE_ERR_FENCED</code> = lease busy (retryable). The message is borrowed until the next <code>engine_open</code> on that thread.</dd>
 <dt><code>void engine_close(EngineHandle* h)</code></dt>
 <dd>Close and free a connection. Idempotent on <code>NULL</code>.</dd>
 </dl>
@@ -112,6 +115,18 @@
 </section>
 
 <section>
+<h2>Writer lease</h2>
+<dl class="fields">
+<dt><code>EngineStatus engine_drain(EngineHandle* h)</code></dt>
+<dd>Graceful step-down (SIGTERM, rollout): stop accepting writes on the database <code>h</code> is connected to (every handle sharing it), wait for in-flight commits to become durable, then release the writer lease so a waiting instance acquires at once. Later writes return <code>ENGINE_ERR_FENCED</code>; reads keep working. Idempotent.</dd>
+<dt><code>EngineStatus engine_renew_lease(EngineHandle* h)</code></dt>
+<dd>Durably re-stamp the writer lease now (writes also renew it lazily once half the TTL has elapsed). <code>ENGINE_ERR_FENCED</code> if a newer writer took over; <code>ENGINE_ERR_MISUSE</code> on a read-only handle.</dd>
+<dt><code>int engine_writer_state(EngineHandle* h)</code></dt>
+<dd><code>0</code> writer, <code>1</code> draining, <code>2</code> fenced (close and reopen), <code>3</code> read-only; <code>-1</code> for a <code>NULL</code> handle.</dd>
+</dl>
+</section>
+
+<section>
 <h2>Result and row access</h2>
 <p>Read a buffered <code>EngineResult</code> by row and column. Returned <code>const char*</code> pointers are borrowed and valid until <code>engine_result_free(r)</code>.</p>
 <dl class="fields">
@@ -153,7 +168,7 @@
 <dt><code>long long engine_last_lsn(EngineHandle* h)</code></dt>
 <dd>Commit LSN of the last commit.</dd>
 <dt><code>int engine_abi_version(void)</code></dt>
-<dd>The ABI version this library exports — currently <code>3</code>. Check it against <code>ENGINE_ABI_VERSION</code> at load time.</dd>
+<dd>The ABI version this library exports — currently <code>4</code>. Check it against <code>ENGINE_ABI_VERSION</code> at load time.</dd>
 </dl>
 </section>
 

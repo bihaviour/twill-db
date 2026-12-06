@@ -78,6 +78,30 @@ test("transaction commits on return and rolls back on throw", () => {
   expect(db.query("SELECT COUNT(*) AS c FROM t")[0]).toEqual({ c: "2" });
 });
 
+test("DDL is transactional: rolls back with DML on throw (#136)", () => {
+  using db = open(url);
+  db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+
+  expect(() =>
+    db.transaction((tx) => {
+      tx.exec("CREATE TABLE side (id INTEGER PRIMARY KEY)");
+      tx.exec("ALTER TABLE t ADD COLUMN note TEXT");
+      tx.exec("INSERT INTO t VALUES (1, 'x')");
+      throw new Error("boom");
+    }),
+  ).toThrow("boom");
+  // Neither the new table, the new column, nor the row survived.
+  expect(() => db.query("SELECT * FROM side")).toThrow();
+  expect(db.query("SELECT COUNT(*) AS c FROM t")[0]).toEqual({ c: "0" });
+  expect(() => db.exec("INSERT INTO t (id, note) VALUES (5, 'y')")).toThrow();
+
+  db.transaction((tx) => {
+    tx.exec("CREATE TABLE side (id INTEGER PRIMARY KEY)");
+    tx.exec("INSERT INTO side VALUES (7)");
+  });
+  expect(db.query("SELECT id FROM side")[0]).toEqual({ id: "7" });
+});
+
 test("MVCC snapshot isolation across two handles", () => {
   {
     using setup = open(url);
@@ -167,4 +191,47 @@ test("use-after-close is misuse, not a crash", () => {
   db.close();
   db.close(); // idempotent
   expect(() => db.exec("SELECT 1")).toThrow(/closed/);
+});
+
+test("NUMERIC is exact and surfaces as a string (never a lossy float)", () => {
+  using db = open(url);
+  db.exec("CREATE TABLE pay (id INTEGER PRIMARY KEY, amt NUMERIC(24,2))");
+  // A JS number binds through its shortest text; a string keeps every digit.
+  db.query("INSERT INTO pay VALUES (?, ?)", [1, 19.99]);
+  db.query("INSERT INTO pay VALUES (?, ?)", [2, "1234567890123456789.125"]);
+  const rows = db.query<{ amt: string }>("SELECT amt FROM pay ORDER BY id");
+  expect(rows).toEqual([{ amt: "19.99" }, { amt: "1234567890123456789.13" }]);
+  expect(typeof rows[0]!.amt).toBe("string");
+  expect(db.query<{ s: string }>("SELECT 0.1 + 0.2 AS s")).toEqual([{ s: "0.3" }]);
+  expect(db.query<{ t: string }>("SELECT sum(amt) AS t FROM pay")).toEqual([
+    { t: "1234567890123456809.12" },
+  ]);
+  // Overflow is a typed SQL error with the Postgres message.
+  expect(() => db.exec("INSERT INTO pay VALUES (3, 1e30)")).toThrow(/numeric field overflow/);
+  // sum/avg over integers are exact NUMERIC, as in Postgres (#156).
+  expect(db.query("SELECT sum(id) AS s, avg(id) AS a FROM pay")).toEqual([
+    { s: "3", a: "1.5000000000000000" },
+  ]);
+  // NaN / ±Infinity are NUMERIC values (#155); a typmod column rejects infinity.
+  expect(db.query("SELECT 'nan'::numeric AS n, '-inf'::numeric AS i")).toEqual([
+    { n: "NaN", i: "-Infinity" },
+  ]);
+  expect(() => db.exec("INSERT INTO pay VALUES (4, 'Infinity')")).toThrow(/infinite value/);
+});
+
+test("date/time columns: Date params in, Postgres text out (#137)", () => {
+  using db = open(url);
+  db.exec("CREATE TABLE ev (id INTEGER PRIMARY KEY, due DATE, at TIMESTAMPTZ)");
+  db.query("INSERT INTO ev VALUES (?, ?, ?)", [1, "2024-01-31", new Date("2024-01-31T03:00:00Z")]);
+  const rows = db.query<{ next: string; at: string; early: string }>(
+    "SELECT due + INTERVAL '1 month' AS next, at, at - INTERVAL '30 days' AS early FROM ev",
+  );
+  expect(rows).toEqual([
+    { next: "2024-02-29 00:00:00", at: "2024-01-31 03:00:00+00", early: "2024-01-01 03:00:00+00" },
+  ]);
+  // The Postgres text form round-trips through Date.
+  expect(new Date(rows[0]!.at).toISOString()).toBe("2024-01-31T03:00:00.000Z");
+  db.exec("SET TIME ZONE 'Asia/Jakarta'");
+  expect(db.query<{ at: string }>("SELECT at FROM ev")).toEqual([{ at: "2024-01-31 10:00:00+07" }]);
+  expect(() => db.exec("INSERT INTO ev (id, due) VALUES (2, 'soon')")).toThrow(/invalid input syntax/);
 });

@@ -59,10 +59,22 @@ because the storage seam never moves. See the per-phase implementation maps unde
 SQL gap map in `pages/specs/16-sql-compatibility.html`, and the RLS design in
 `pages/specs/17-row-level-security.html` for the deliberate scope decisions.
 
+**Production readiness (epic #132)** followed, as independently-merged sub-issues
+over the same seam: read-only snapshot opens (`?mode=ro`, #142), exact `NUMERIC`
+(`decimal.rs`, #135), transactional DDL (`ddl.rs`, #136), window functions
+(`window.rs`, #138), enforced foreign keys (`fk.rs`, #133), secondary B-tree
+indexes (`btree.rs`, #134), native date/time types (`temporal.rs`, #137),
+physical erasure + history retention (`purge_history`, #139 —
+`STORAGE_TRAIT_VERSION` 4, gated by the new conformance test C9), logical dump/restore portable to stock PostgreSQL
+(`twilldb dump`/`restore`/`db checksum`, #140), and the Cloud Run lease-handoff
+profile (drain / renew / `fence_status` / `ENGINE_ERR_FENCED`, #141 —
+`STORAGE_TRAIT_VERSION` 5, `ENGINE_ABI_VERSION` 4). All of #133–#142 have landed; status and the `gs://` go-live
+caveat (no native GCS client yet) are tracked in `pages/specs/13-roadmap.html#production-readiness`.
+
 ## Layout
 
 ```
-crates/storage    # the pluggable `Storage` trait (the seam) + LocalFileStorage + ObjectStorage (LSM+CAS over the object/ client seam) + BranchStorage (copy-on-write) + C1–C8 conformance suite
+crates/storage    # the pluggable `Storage` trait (the seam) + LocalFileStorage + ObjectStorage (LSM+CAS over the object/ client seam) + BranchStorage (copy-on-write) + C1–C9 conformance suite
 crates/engine     # libengine: SQL → MVCC → WAL, plus the stable C ABI (include/engine.h)
 crates/server     # engine-server: the engine behind a Postgres-wire listener (pgwire subset); links the engine unchanged
 crates/controller # lifecycle controller: scale-to-zero instances, lease heartbeat, keep-warm + thundering-herd admission (Phase 4)
@@ -126,6 +138,9 @@ cargo run -p twilldb-cli --features manage -- branch create file://./app.db x  #
 cargo run -p twilldb-cli --features manage -- schema dump file://./app.db      # reconstructed CREATE TABLE DDL from catalog()
 cargo run -p twilldb-cli --features manage -- db reset file://./app.db --force # drop -> re-migrate -> seed (safe-by-default)
 cargo run -p twilldb-cli --features manage -- serve file://./app.db            # run the engine behind pgwire (wraps engine-server)
+cargo run -p twilldb-cli --features manage -- dump gs://b/app --out gs://backups/app.sql --verify  # logical backup (#140): schema+data from a read-only snapshot, no lease
+cargo run -p twilldb-cli --features manage -- restore file://./new.db app.sql  # one-txn restore into a fresh db + checksum verify
+cargo run -p twilldb-cli --features manage -- db checksum file://./app.db     # per-table rows + type-aware digest (also stock Postgres over postgres://)
 cargo run -p twilldb-cli --features manage -- sql postgres://u@host:5432/app "SELECT 1"  # same commands over the wire (Milestone 3)
 cargo test -p twilldb-cli --features manage   # management tests (cargo build -p twilldb-cli stays lean — the gate)
 
@@ -158,7 +173,8 @@ intact, because every later phase depends on them:
 - **The `Storage` trait is `async` and signature-stable.** It is async (even
   though `LocalFileStorage` is synchronous) so Phase 2's network-bound
   `ObjectStorage` drops in with no signature change — and it did: `ObjectStorage`
-  is additive, `STORAGE_TRAIT_VERSION` stays `1`. The synchronous C ABI bridges
+  was additive, `STORAGE_TRAIT_VERSION` stayed `1` (it is `5` today, after
+  #139/#141). The synchronous C ABI bridges
   to it with a tiny dependency-free `block_on` in `crates/storage/src/lib.rs`. Do
   not make the trait sync or add backend-specific concepts to it.
 - **Backend is chosen by URL scheme** in `open_storage` (`file://` →
@@ -168,7 +184,7 @@ intact, because every later phase depends on them:
   returns the commit LSN — never ack from a buffer. `LocalFileStorage`
   (`crates/storage/src/local.rs`) writes CRC-checked, length-prefixed frames and
   recovers by discarding a torn trailing frame, so every acked commit survives a
-  crash. This is gated by the C1–C8 conformance suite (`crates/storage/src/conformance.rs`).
+  crash. This is gated by the C1–C9 conformance suite (`crates/storage/src/conformance.rs`).
 - **The C ABI (`crates/engine/include/engine.h`) is frozen** and hand-written to
   match `crates/engine/src/ffi.rs`. Every export is wrapped in `catch_unwind`
   (no Rust panic crosses FFI → `ENGINE_ERR_INTERNAL`); null handles →
@@ -183,7 +199,10 @@ state machine + commit durability). Supporting modules: `store.rs` (MVCC row
 versions + visibility, plus the vector-index registry), `wal.rs` (engine-owned WAL
 op encoding), `db.rs` (shared `Database` + cross-handle registry + WAL replay),
 `group_commit.rs` (coalesces concurrent commits into one durable append — the W1
-lever), `catalog.rs`, `value.rs`, `vector.rs` (Phase 5: the HNSW access method).
+lever), `catalog.rs`, `value.rs`, `vector.rs` (Phase 5: the HNSW access method),
+`btree.rs` (#134: secondary B-tree indexes — composite/expression/partial/unique,
+PK/UNIQUE backing, the single-table index planner; derived from the rows like
+HNSW, never a visibility authority — see `pages/specs/02-engine-core.html#btree-indexes`).
 
 - **MVCC / snapshot isolation.** Every row version is stamped `create_lsn` /
   `delete_lsn`; readers capture a snapshot LSN and filter by visibility
@@ -249,19 +268,35 @@ These are deliberate, not omissions — don't "fix" them without checking the ro
 - `engine_branch` is implemented as of Phase 4: it forks a copy-on-write branch
   at the connection's committed LSN and returns a new branch-bound handle.
   Branch-of-branch and branching inside a transaction are rejected (NULL + error).
-- DDL (`CREATE`/`DROP TABLE`, `CREATE`/`DROP INDEX`) runs in autocommit only;
-  inside an explicit transaction it returns `ENGINE_ERR_TXN`. Row DML is fully
-  transactional.
-- The SQL surface is a focused subset; unsupported syntax returns `ENGINE_ERR_SQL`
-  (joins, subqueries, CTEs, DISTINCT remain out of scope). Phase 5 adds the
+- DDL (`CREATE`/`ALTER`/`DROP TABLE`, `CREATE`/`DROP INDEX` incl. HNSW, views,
+  policies) is **transactional** as of #136 (it was autocommit-only in Phase 1):
+  the first DDL in a transaction takes the write lane, quiesces group commit and
+  works on a private copy-on-write `Store` overlay (`crates/engine/src/ddl.rs`)
+  that the transaction's later statements also use; `COMMIT` appends its mixed
+  DDL+DML ops as one WAL batch with one commit marker (no WAL format change —
+  replay already applies a group in order) and only then swaps the overlay in.
+  `ROLLBACK`/`ROLLBACK TO SAVEPOINT` discard/restore the overlay. A txn whose
+  snapshot predates a committed schema change to a table gets `ENGINE_ERR_CONFLICT`
+  writing it (per-table runtime `schema_lsn`). New DDL kinds plug into
+  `ddl::execute`. `twilldb migrate up` runs each file in one transaction.
+- The SQL surface is a focused subset; unsupported syntax returns `ENGINE_ERR_SQL`.
+  Phase 1 shipped single-table only; joins, subqueries, non-recursive CTEs and
+  `DISTINCT` arrived in Phase 6B. Still rejected by design: recursive CTEs,
+  `LATERAL`, `GROUPING SETS`/`ROLLUP`/`CUBE`, and correlated subqueries under
+  aggregation or nested deeper than one level — see
+  `pages/specs/16-sql-compatibility.html` for the authoritative map. Phase 5 adds the
   `vector(N)` type, the `<->`/`<=>`/`<#>` distance operators, and HNSW indexes.
   The PostgREST-compat work (#27) additionally grows the *engine* surface with
   `::` casts, `GROUP BY`/`HAVING`, `LIMIT … OFFSET`, scalar functions, and
   `json_agg`/`json_build_object` (single-table). The engine also tracks
   **foreign-key metadata** (parsed from inline `REFERENCES` / table-level
   `FOREIGN KEY`, persisted in the `CreateTable` WAL op, exposed via
-  `Connection::catalog`); it is metadata only — the engine does not enforce
-  referential integrity in this phase. The PostgREST-specific glue (version
+  `Connection::catalog`). Since #133 the engine **enforces** them
+  (`crates/engine/src/fk.rs`, a post-statement phase hooked from `conn.rs`):
+  MATCH SIMPLE, composite keys, `ON DELETE`/`ON UPDATE` `NO ACTION`/`RESTRICT`/
+  `CASCADE`/`SET NULL`/`SET DEFAULT`; cascaded effects are ordinary logged row
+  ops (replay never re-runs actions); actions persist in an additive trailing
+  `CreateTable` section + `AddForeignKey`/`DropConstraint` WAL ops. The PostgREST-specific glue (version
   probe, binary catalog reflection — tables *and* FK relationships — and
   data-path rewriting of PostgREST's fixed `pgrst_source` query templates —
   GET/POST/PATCH/DELETE *and* FK-embedding reads — into engine-runnable SQL)
@@ -282,9 +317,12 @@ These are deliberate, not omissions — don't "fix" them without checking the ro
   relevant spec page and keep the matching `pages/specs/phase-*.html` implementation
   map accurate. User-facing behaviour changes should also be reflected in the docs
   under `pages/docs/`.
-- Storage-trait changes must keep all C1–C8 conformance tests green (and the
+- Storage-trait changes must keep all C1–C9 conformance tests green (and the
   Phase-4 branching battery, `crates/storage/tests/branching.rs`) and bump
-  `STORAGE_TRAIT_VERSION` per the trait's versioning policy (currently `3`).
+  `STORAGE_TRAIT_VERSION` per the trait's versioning policy (currently `5` — v4 is
+  #139 physical erasure: `purge_history` / `scan_for_bytes` / retention marks, gated
+  by conformance C9 and the purge crash sweep in `crates/storage/tests/crash_safety.rs`;
+  v5 is #141's `fence_status` lease liveness surface).
 - Engine-behaviour or ABI changes: update `engine.h`, the Rust FFI tests
   (`crates/engine/tests/ffi.rs`), and re-run `bun test` against a fresh release build.
 

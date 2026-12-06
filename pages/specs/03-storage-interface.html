@@ -138,6 +138,10 @@ pub trait Storage: Send + Sync + 'static {
     /// Voluntarily relinquish the token so the next writer can acquire fast.
     async fn release_fence(&amp;self, token: FenceToken) -&gt; Result&lt;(), StorageError&gt;;
 
+    /// v4 (#141): observe the durable lease (epoch, owner, wall-clock expiry)
+    /// without acquiring it. Default Ok(None) = liveness not published.
+    async fn fence_status(&amp;self) -&gt; Result&lt;Option&lt;LeaseInfo&gt;, StorageError&gt; { Ok(None) }
+
     // ---- Snapshot / branch (copy-on-write) ------------------------------
     /// Create a branch as a new LSN pointer over shared immutable layers.
     async fn create_branch(
@@ -432,6 +436,24 @@ pub fn open_storage(url: &amp;str) -&gt; Result&lt;Box&lt;dyn Storage&gt;, Stora
 <p class="callout-title">The Bun open call is one string</p>
 <p><code>engine_open("file://./local.db")</code> versus <code>engine_open("s3://bucket/mydb")</code> is the entire difference between pure-embedded and disaggregated (source §5). The trait makes "storage choice is config, not a rebuild" literally true. See <a href="08-bun-integration.html">08</a>.</p>
 </div>
+
+<h3>Lease liveness and the handoff (#141, trait v5)</h3>
+<p>Fencing correctness rests only on the monotonic CAS epoch. A rollout needs one more, purely <em>liveness</em>, fact: is the current holder still alive (so a new instance should wait for it to drain) or gone (so it may take over now)? <code>fence_status()</code> reports the durable lease record — <code>LeaseInfo { epoch, owner, expires_at_ms }</code> — which every <code>acquire_fence</code>/<code>renew_fence</code> stamps with <code>now + ttl</code> and <code>release_fence</code> stamps <code>0</code> (epoch kept). The TTL is the backend-neutral URL parameter <code>lease_ttl_ms</code> (default 10 000, bounds 50–600 000). This is the one additive trait change of #141, so <code>STORAGE_TRAIT_VERSION</code> is <strong>5</strong> (v4 was #139's erasure surface); the default <code>Ok(None)</code> keeps every other backend valid (the engine then degrades its wait policy to take-over).</p>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> (<code>file://</code>) make the fence real across handles/processes on one file: every mutating call runs under an exclusive OS lock on the sidecar <code>&lt;db&gt;.lease</code>, first catching up on frames another handle appended (healing a torn foreign tail). A stale writer then sees the newer <code>Fence</code> frame and fails <code>Fenced</code> before writing; no two handles ever write at the same offset. The sidecar also carries the lease record.</li>
+<li><span class="req-tag must">MUST</span> (object stores) not let an append that passed its fence check just before a take-over be missed by the new holder's replay: when <code>acquire_fence</code> replaces a lease that was <em>not</em> cleanly released, it seals the log tail with an empty barrier segment (zero items, no LSN) at the next slot, catching up on and retrying past any segment that beat it. A straggler then loses the slot CAS, re-reads the lease and is fenced. After a clean release it only catches up (no barrier), so scale-to-zero cycles never grow the log.</li>
+<li><span class="req-tag must">MUST</span> compose with #139's purge: a purge is a fenced write that holds the fence for its whole duration. <code>file://</code> runs it under the cross-handle lock, and every other handle detects the replaced file (its <code>(dev, inode)</code> no longer matches the path) and reloads from the new file instead of reading or appending to the zero-filled old inode; a read-only open retries until the file it recovered is the one the path names. On object stores the checkpoint PUT (the purge's commit point) is fence-checked before and after — a checkpoint published by an instance that lost the lease in between is withdrawn before any cleanup — and every cleanup write is fence-checked, so a fenced-out purger issues no further write (at most the one already in flight lands). Catch-up after a foreign purge reloads from the bucket (one LIST detects it). Gated by <code>exp4d_lease_takeover_during_purge_mem</code> (take-over at every write of the purge) and the purge cases in <code>crates/storage/tests/lease_handoff.rs</code>.</li>
+<li><span class="req-tag must">MUST</span> (<code>FsObjectStore</code> floor) make each CAS atomic across processes sharing the root (<code>flock</code> on <code>&lt;root&gt;/.cas-lock</code>), not just within one.</li>
+</ul>
+
+<h3>Read-only open (#142)</h3>
+<p>Operators need ad-hoc SQL, exports, and backups against a database whose writer is live. <code>open_storage_read_only(url)</code> (<code>crates/storage/src/readonly.rs</code>) is a <strong>constructor beside the seam, not a trait change</strong> — the trait and <code>STORAGE_TRAIT_VERSION</code> (3 at the time) were unchanged. It opens the same durable state a writer would replay, then wraps it in <code>ReadOnlyStorage</code>, which forwards the read surface (<code>get_page(s)</code>, <code>scan_wal</code>, <code>durable_lsn</code>, <code>get_commit_lsn</code>, <code>resolve/list_branches</code>, <code>pitr_floor</code>, <code>stats</code>) and rejects every mutating method with <code>Invalid</code>.</p>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> make no mutating storage call: no <code>acquire_fence</code>/<code>renew_fence</code>/<code>release_fence</code>, <code>append_wal</code>, <code>put_page</code>, <code>flush</code>, compaction, branch create/delete, or retention change — the live writer's epoch, lease, and log are untouched.</li>
+<li><span class="req-tag must">MUST</span> for <code>file://</code>, use <code>LocalFileStorage::open_read_only</code>: a read-only OS handle that never creates the file, never writes the header, and never truncates a torn trailing frame (it may be the writer's in-flight append); recovery stops at the last good frame as usual.</li>
+<li><span class="req-tag must">MUST</span> for object stores, rely on <code>ObjectStorage</code> recovery being pure reads (LIST + GET of log, layers, lease, retention, branch pointers); a prefix nothing was ever written under is <code>NotFound</code>, not an empty database.</li>
+</ul>
+<p>The engine selects it with a <code>?mode=ro</code> connection-string parameter (stripped before backend dispatch), so the frozen C ABI is unchanged. <code>Database::open_read_only</code> replays into a private, unregistered snapshot holding no fence; see <a href="02-engine-core.html">02</a> and the user guide <a href="../docs/read-only.html">Read-only snapshots</a>.</p>
 </section>
 
 <section>
@@ -541,6 +563,7 @@ pub async fn run_conformance(make: impl Fn() -&gt; BoxFut&lt;Box&lt;dyn Storage&
 <li><span class="req-tag may">MAY</span> Mark associated types <code>#[non_exhaustive]</code> (e.g. <code>StorageError</code>) so new error variants are a minor, not major, change — callers already handle a default arm.</li>
 <li><span class="req-tag must-not">MUST NOT</span> Leak backend-specific concepts (S3 keys, file offsets, LSM layer ids) into the trait surface; doing so would couple the engine to one backend and break the seam.</li>
 </ul>
+<p><strong>Version history.</strong> v2 (Phase 4) added the branch write path (<code>list_branches</code> / <code>delete_branch</code>); v3 (#53) the read-only <code>stats()</code> surface. <strong>v4 (#139)</strong> adds physical erasure &amp; history retention: <code>purge_history(token, horizon, base)</code> replaces every WAL record at-or-below a committed horizon with an engine-built base image and erases every stored page image, crash-atomically and under the writer fence; <code>scan_for_bytes(needle)</code> is the verify-purge proof (opaque artifact labels, no keys or paths cross the seam); <code>record_retention_mark</code> / <code>retention_marks</code> are the durable LSN&harr;wall-clock map time-based retention needs. The methods have refusing defaults, but the contract of <code>scan_wal</code> grows (it may begin with a base image stamped just below the floor instead of at LSN&nbsp;1), hence the major bump. Both in-tree backends pass the new C9 conformance check. See <a href="04-object-storage-backend.html#erasure">04 — Erasure &amp; history retention</a>.</p>
 </section>
 
 <section>

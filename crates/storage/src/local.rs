@@ -21,7 +21,31 @@
 //! of N records consumes N consecutive LSNs (the last is the commit boundary); a
 //! page image consumes one. Metadata frames (fence/retention/branch) consume
 //! none, keeping the data LSN sequence gap-free.
+//!
+//! ## Several handles on one file (#141)
+//!
+//! Two processes (or two isolated handles in one process — an old and a new
+//! instance overlapping during a rollout) may open the same `.db` file. Each
+//! keeps a private append offset, so every mutating call runs under an OS-level
+//! exclusive lock on the sidecar `<db>.lease` file and first *catches up* on any
+//! frames another handle appended (re-reading the durable log, healing a torn
+//! foreign tail). That makes the fence real across handles: a stale writer sees
+//! the newer `Fence` frame and fails `Fenced` before writing a byte, and no two
+//! handles ever write at the same offset. The same sidecar carries the advisory
+//! lease liveness record (`epoch | owner | expires_at_ms`, see
+//! [`crate::lease`]) that [`Storage::fence_status`] reports.
+//!
+//! ## Erasure (#139, format 2)
+//!
+//! [`Storage::purge_history`] rewrites the whole file (see [`purge`]): a
+//! *checkpoint* frame carries the engine's base image with explicit LSNs
+//! (`H-n+1 ..= H`), a *skip* frame stands in for erased page images above the
+//! horizon so later LSNs are unchanged, and *mark* frames hold the retention
+//! clock. A file containing any of them is stamped format 2 so an older build
+//! refuses it loudly instead of truncating at the "unknown" frame.
 
+use crate::erasure::{ErasureScan, PurgeOutcome, RetentionMark};
+use crate::lease::now_ms;
 use crate::types::*;
 use crate::Storage;
 use async_trait::async_trait;
@@ -32,10 +56,14 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+mod purge;
+
 const MAGIC: &[u8; 8] = b"BYDESIGN";
 const FORMAT_VERSION: u32 = 1;
+/// Format stamped once a file holds an erasure frame (checkpoint/skip/mark).
+const FORMAT_ERASURE: u32 = 2;
 const HEADER_SIZE: u64 = 64;
-const FENCE_LEASE: Duration = Duration::from_secs(10);
+const FENCE_LEASE: Duration = crate::lease::DEFAULT_LEASE_TTL;
 
 /// A page's version chain: `(version_lsn, image)` entries in ascending LSN.
 type PageChain = Vec<(u64, Box<[u8; PAGE_SIZE]>)>;
@@ -47,6 +75,12 @@ const T_FENCE: u8 = 3;
 const T_RETENTION: u8 = 4;
 const T_BRANCH: u8 = 5;
 const T_BRANCH_DEL: u8 = 6;
+/// Erasure checkpoint: the base image standing in for the purged prefix (#139).
+const T_CHECKPOINT: u8 = 7;
+/// Erased LSNs (page images dropped by a purge): consumes `count` LSNs.
+const T_SKIP: u8 = 8;
+/// Retention-clock mark `lsn | unix_ms` (#139); consumes no LSN.
+const T_MARK: u8 = 9;
 
 /// A parsed frame with its replay-assigned LSN(s).
 enum Frame {
@@ -73,6 +107,19 @@ enum Frame {
     BranchDel {
         id: u64,
     },
+    /// The base image of an erased prefix: `records` carry explicit LSNs ending
+    /// at `horizon`; the next LSN after this frame is `horizon + 1`.
+    Checkpoint {
+        horizon: u64,
+        next_branch_id: u64,
+        records: Vec<(Lsn, WalRecord)>,
+    },
+    /// `first..=last` erased LSNs (page images dropped by a purge).
+    Skip {
+        first: u64,
+        last: u64,
+    },
+    Mark(RetentionMark),
 }
 
 struct Inner {
@@ -93,24 +140,68 @@ struct Inner {
     /// the rest of `Inner` — `stats()` is sampled at scenario boundaries, never
     /// on a hot inner loop, so the brief lock is fine.
     stats: StorageStats,
+    /// Retention-clock marks (#139), ascending by LSN.
+    marks: Vec<RetentionMark>,
+    /// The header's format version (1, or 2 once an erasure frame exists).
+    format: u32,
 }
 
 /// Pure-embedded backend persisting all state in one `.db` file.
 pub struct LocalFileStorage {
     path: PathBuf,
     inner: Mutex<Inner>,
+    /// The `<db>.lease` sidecar (#141): the cross-handle append lock and the
+    /// lease liveness record. `None` for a read-only open (which never writes).
+    lease_file: Option<File>,
+    /// Lease liveness TTL stamped by acquire/renew (URL `lease_ttl_ms`).
+    lease_ttl: Duration,
 }
 
 impl LocalFileStorage {
     /// Open (creating if absent) the `.db` file named by a `file://` URL.
     pub fn open(url: &str) -> Result<LocalFileStorage, StorageError> {
         let path = parse_file_url(url)?;
+        let lease_ttl = crate::lease::lease_ttl_from_url(url)?;
+        let lease_path = lease_sidecar(&path);
+        let lease_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lease_path)
+            .map_err(|e| StorageError::Invalid(format!("cannot open {lease_path:?}: {e}")))?;
+        // Header creation, recovery and torn-tail healing all run under the
+        // cross-handle lock: healing must never truncate another live handle's
+        // in-flight frame.
+        lease_file
+            .lock()
+            .map_err(|e| StorageError::Transient(format!("lock {lease_path:?}: {e}")))?;
+        let opened = Self::open_locked(&path);
+        let _ = lease_file.unlock();
+        let inner = opened?;
+        Ok(LocalFileStorage {
+            path,
+            inner: Mutex::new(inner),
+            lease_file: Some(lease_file),
+            lease_ttl,
+        })
+    }
+
+    /// Override the lease liveness TTL (#141; default
+    /// [`crate::DEFAULT_LEASE_TTL`], or the URL's `lease_ttl_ms`).
+    pub fn with_lease_ttl(mut self, ttl: Duration) -> LocalFileStorage {
+        self.lease_ttl = ttl;
+        self
+    }
+
+    /// The body of [`LocalFileStorage::open`], run under the sidecar lock.
+    fn open_locked(path: &std::path::Path) -> Result<Inner, StorageError> {
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false) // never truncate: the file is our durable log
-            .open(&path)
+            .open(path)
             .map_err(|e| StorageError::Invalid(format!("cannot open {path:?}: {e}")))?;
 
         let file_len = file
@@ -132,6 +223,8 @@ impl LocalFileStorage {
                 branches: HashMap::new(),
                 next_branch_id: 1,
                 stats: StorageStats::default(),
+                marks: Vec::new(),
+                format: FORMAT_VERSION,
             }
         } else {
             recover(file)?
@@ -153,16 +246,195 @@ impl LocalFileStorage {
                 .sync_all()
                 .map_err(|e| StorageError::DurabilityUnconfirmed(e.to_string()))?;
         }
+        Ok(inner)
+    }
 
+    /// Open an **existing** `.db` file for reading only (#142). Unlike
+    /// [`LocalFileStorage::open`] this never creates the file, never writes a
+    /// header, and never heals (truncates) a torn trailing frame — the torn tail
+    /// may be a live writer's in-flight append. The OS handle is read-only, so
+    /// any write attempted through it would fail at the OS as well. Recovery
+    /// stops at the last good frame exactly as a writer's would, so the view is
+    /// the durable prefix at open time.
+    pub fn open_read_only(url: &str) -> Result<LocalFileStorage, StorageError> {
+        let path = parse_file_url(url)?;
+        // #141 × #139: a purge by the live writer may rename a rewritten file
+        // over the path and zero-fill the inode we opened while we read it.
+        // Retry until the snapshot we recovered is the file the path names.
+        let mut attempt = 0;
+        let inner = loop {
+            attempt += 1;
+            match Self::read_only_inner(&path) {
+                Ok(inner) if !replaced(&inner.file, &path) => break inner,
+                Err(e) if attempt >= 3 => return Err(e),
+                Ok(inner) if attempt >= 3 => break inner,
+                _ => continue,
+            }
+        };
         Ok(LocalFileStorage {
             path,
             inner: Mutex::new(inner),
+            lease_file: None,
+            lease_ttl: FENCE_LEASE,
         })
+    }
+
+    /// One attempt of [`LocalFileStorage::open_read_only`]'s recovery.
+    fn read_only_inner(path: &std::path::Path) -> Result<Inner, StorageError> {
+        let file = OpenOptions::new().read(true).open(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                StorageError::NotFound(format!("no database at {path:?}"))
+            } else {
+                StorageError::Invalid(format!("cannot open {path:?} read-only: {e}"))
+            }
+        })?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| StorageError::Transient(e.to_string()))?
+            .len();
+        let inner = if file_len < HEADER_SIZE {
+            // A writer created the file but has not yet made its header durable:
+            // an empty database (nothing is committed yet).
+            Inner {
+                file,
+                end: HEADER_SIZE,
+                next_lsn: 1,
+                durable_lsn: 0,
+                commit_lsn: 0,
+                epoch: 0,
+                retention_floor: 0,
+                pages: HashMap::new(),
+                branches: HashMap::new(),
+                next_branch_id: 1,
+                stats: StorageStats::default(),
+                marks: Vec::new(),
+                format: FORMAT_VERSION,
+            }
+        } else {
+            recover(file)?
+        };
+        Ok(inner)
     }
 
     /// The backing file path (for diagnostics / branch sibling files).
     pub fn path(&self) -> &std::path::Path {
         &self.path
+    }
+
+    /// Run a mutation under the cross-handle lock (#141), after catching up on
+    /// any frames another handle appended. See the module docs.
+    fn locked<T>(
+        &self,
+        f: impl FnOnce(&mut Inner) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let mut g = self.inner.lock().unwrap();
+        let Some(lf) = &self.lease_file else {
+            return Err(StorageError::Invalid(
+                "storage was opened read-only (no writer fence is held)".into(),
+            ));
+        };
+        lf.lock()
+            .map_err(|e| StorageError::Transient(format!("lease lock: {e}")))?;
+        let r = catch_up(&mut g, &self.path).and_then(|()| f(&mut g));
+        let _ = lf.unlock();
+        r
+    }
+
+    /// Overwrite the lease liveness record (caller holds the sidecar lock).
+    /// Advisory, so it is not fsync'd: a lost stamp only shortens a wait.
+    fn write_lease(&self, epoch: u64, owner: u128, expires_ms: u64) -> Result<(), StorageError> {
+        let Some(mut lf) = self.lease_file.as_ref() else {
+            return Ok(());
+        };
+        let bytes = crate::lease::encode_lease(epoch, owner, expires_ms);
+        lf.seek(SeekFrom::Start(0))
+            .and_then(|_| lf.write_all(&bytes))
+            .map_err(|e| StorageError::Transient(format!("lease write: {e}")))
+    }
+
+    /// Read the lease liveness record (caller holds the sidecar lock).
+    fn read_lease(&self) -> Option<crate::LeaseInfo> {
+        let mut lf = self.lease_file.as_ref()?;
+        let mut buf = [0u8; 32];
+        lf.seek(SeekFrom::Start(0)).ok()?;
+        let n = lf.read(&mut buf).ok()?;
+        crate::lease::decode_lease(&buf[..n])
+    }
+}
+
+/// The `<db>.lease` sidecar path for a database file.
+fn lease_sidecar(path: &std::path::Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".lease");
+    PathBuf::from(p)
+}
+
+/// Bring `g` up to date with frames another handle appended to the shared
+/// file since `g` last looked (#141). Cheap when nothing changed (one `fstat`);
+/// otherwise re-reads the durable log and heals a torn foreign tail. Caller
+/// holds the sidecar lock, so no other handle is mid-append.
+fn catch_up(g: &mut Inner, path: &std::path::Path) -> Result<(), StorageError> {
+    if replaced(&g.file, path) {
+        // A purge (#139) by the lease holder renamed a rewritten file over the
+        // path and zero-filled the inode we hold: never read or append to it —
+        // reopen the path and rebuild from the new file.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| StorageError::Transient(format!("reopen {path:?}: {e}")))?;
+        let stats = g.stats;
+        *g = recover(file)?;
+        g.stats = stats;
+        return Ok(());
+    }
+    let len = g
+        .file
+        .metadata()
+        .map_err(|e| StorageError::Transient(e.to_string()))?
+        .len();
+    if len == g.end {
+        return Ok(());
+    }
+    let file = g
+        .file
+        .try_clone()
+        .map_err(|e| StorageError::Transient(e.to_string()))?;
+    let stats = g.stats;
+    let mut fresh = recover(file)?;
+    fresh.stats = stats;
+    if len > fresh.end {
+        // A torn trailing frame left by a crashed handle: heal it so the next
+        // catch-up is a no-op and our next frame lands on a clean boundary.
+        fresh
+            .file
+            .set_len(fresh.end)
+            .map_err(|e| StorageError::Transient(e.to_string()))?;
+        fresh
+            .file
+            .sync_all()
+            .map_err(|e| StorageError::DurabilityUnconfirmed(e.to_string()))?;
+    }
+    *g = fresh;
+    Ok(())
+}
+
+/// Whether `path` no longer names the file `file` has open (its inode was
+/// replaced by a rename, e.g. a #139 purge). Unix compares `(dev, ino)`;
+/// elsewhere a rename over an open file is refused by the OS, so `false`.
+fn replaced(file: &File, path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (file.metadata(), std::fs::metadata(path)) {
+            (Ok(a), Ok(b)) => (a.dev(), a.ino()) != (b.dev(), b.ino()),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
+        false
     }
 }
 
@@ -189,6 +461,26 @@ impl Inner {
 
         self.end += buf.len() as u64;
         self.stats.fsyncs += 1;
+        Ok(())
+    }
+
+    /// Stamp the header format 2 before the first erasure frame is appended, so
+    /// an older build refuses the file instead of truncating at the new frame.
+    /// A single in-place 4-byte write + fsync of the header.
+    fn ensure_erasure_format(&mut self) -> Result<(), StorageError> {
+        if self.format >= FORMAT_ERASURE {
+            return Ok(());
+        }
+        self.file
+            .seek(SeekFrom::Start(8))
+            .map_err(|e| StorageError::Transient(e.to_string()))?;
+        self.file
+            .write_all(&FORMAT_ERASURE.to_le_bytes())
+            .map_err(|e| StorageError::DurabilityUnconfirmed(e.to_string()))?;
+        self.file
+            .sync_all()
+            .map_err(|e| StorageError::DurabilityUnconfirmed(e.to_string()))?;
+        self.format = FORMAT_ERASURE;
         Ok(())
     }
 }
@@ -235,9 +527,6 @@ impl Storage for LocalFileStorage {
         if records.is_empty() {
             return Err(StorageError::Invalid("append_wal: empty batch".into()));
         }
-        let mut g = self.inner.lock().unwrap();
-        check_fence(&g, token)?;
-
         // payload: count:u32 | (len:u32 | bytes)*
         let mut payload = Vec::new();
         payload.extend_from_slice(&(records.len() as u32).to_le_bytes());
@@ -246,16 +535,19 @@ impl Storage for LocalFileStorage {
             payload.extend_from_slice(&r.bytes);
         }
         let wal_bytes = payload.len() as u64;
-        g.append_frame(T_WAL, &payload)?;
+        self.locked(|g| {
+            check_fence(g, token)?;
+            g.append_frame(T_WAL, &payload)?;
 
-        let first = g.next_lsn;
-        let last = first + records.len() as u64 - 1;
-        g.next_lsn = last + 1;
-        g.durable_lsn = last;
-        g.commit_lsn = last;
-        g.stats.wal_appends += 1;
-        g.stats.wal_bytes += wal_bytes;
-        Ok(Lsn(last))
+            let first = g.next_lsn;
+            let last = first + records.len() as u64 - 1;
+            g.next_lsn = last + 1;
+            g.durable_lsn = last;
+            g.commit_lsn = last;
+            g.stats.wal_appends += 1;
+            g.stats.wal_bytes += wal_bytes;
+            Ok(Lsn(last))
+        })
     }
 
     async fn put_page(
@@ -271,39 +563,56 @@ impl Storage for LocalFileStorage {
                 PAGE_SIZE
             )));
         }
-        let mut g = self.inner.lock().unwrap();
-        check_fence(&g, token)?;
-
         let mut payload = Vec::with_capacity(8 + PAGE_SIZE);
         payload.extend_from_slice(&page_id.0.to_le_bytes());
         payload.extend_from_slice(image);
-        g.append_frame(T_PAGE, &payload)?;
+        self.locked(|g| {
+            check_fence(g, token)?;
+            g.append_frame(T_PAGE, &payload)?;
 
-        let lsn = g.next_lsn;
-        g.next_lsn = lsn + 1;
-        g.durable_lsn = lsn;
-        let mut boxed = Box::new([0u8; PAGE_SIZE]);
-        boxed[..image.len()].copy_from_slice(image);
-        g.pages.entry(page_id.0).or_default().push((lsn, boxed));
-        Ok(Lsn(lsn))
+            let lsn = g.next_lsn;
+            g.next_lsn = lsn + 1;
+            g.durable_lsn = lsn;
+            let mut boxed = Box::new([0u8; PAGE_SIZE]);
+            boxed[..image.len()].copy_from_slice(image);
+            g.pages.entry(page_id.0).or_default().push((lsn, boxed));
+            Ok(Lsn(lsn))
+        })
     }
 
     async fn scan_wal(&self, after: Lsn) -> Result<Vec<LogEntry>, StorageError> {
         // Recovery read: re-parse the durable log and return WAL records past
         // `after`. Called once at engine open; not on the hot path.
         let path = self.path.clone();
-        let mut file = OpenOptions::new()
-            .read(true)
-            .open(&path)
-            .map_err(|e| StorageError::Transient(e.to_string()))?;
-        let (frames, _end, _next) = read_log(&mut file)?;
+        let read = || -> Result<ParsedLog, StorageError> {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .open(&path)
+                .map_err(|e| StorageError::Transient(e.to_string()))?;
+            // A file whose header is not yet durable holds no records (only reachable
+            // through a read-only open racing a brand-new writer; see `open_read_only`).
+            if file.metadata().map(|m| m.len()).unwrap_or(0) < HEADER_SIZE {
+                return Ok((Vec::new(), HEADER_SIZE, 1, 0));
+            }
+            read_log(&mut file)
+        };
+        // A purge (#139) by another handle can replace the file between our open
+        // and read, zero-filling the inode we opened; the path then names the new
+        // file, so one re-open settles it.
+        let (frames, _end, _next, _fmt) = match read() {
+            Err(StorageError::Corruption(_)) => read()?,
+            other => other?,
+        };
         let mut out = Vec::new();
         for f in frames {
-            if let Frame::Wal { records, .. } = f {
-                for (lsn, rec) in records {
-                    if lsn.0 > after.0 {
-                        out.push(LogEntry { lsn, record: rec });
-                    }
+            // A checkpoint's base image (#139) replays exactly like WAL records.
+            let records = match f {
+                Frame::Wal { records, .. } | Frame::Checkpoint { records, .. } => records,
+                _ => continue,
+            };
+            for (lsn, rec) in records {
+                if lsn.0 > after.0 {
+                    out.push(LogEntry { lsn, record: rec });
                 }
             }
         }
@@ -328,62 +637,101 @@ impl Storage for LocalFileStorage {
     }
 
     async fn acquire_fence(&self, owner: WriterId) -> Result<FenceToken, StorageError> {
-        let mut g = self.inner.lock().unwrap();
-        let new_epoch = g.epoch + 1;
-        g.append_frame(T_FENCE, &new_epoch.to_le_bytes())?;
-        g.epoch = new_epoch;
-        Ok(FenceToken {
-            epoch: new_epoch,
-            owner,
-            lease_until: Instant::now() + FENCE_LEASE,
+        let ttl = self.lease_ttl;
+        self.locked(|g| {
+            // Caught up under the lock, so `g.epoch` is the durable epoch: the
+            // bump fences every prior holder, in this process or another.
+            let new_epoch = g.epoch + 1;
+            g.append_frame(T_FENCE, &new_epoch.to_le_bytes())?;
+            g.epoch = new_epoch;
+            let _ = self.write_lease(new_epoch, owner.0, now_ms() + ttl.as_millis() as u64);
+            Ok(FenceToken {
+                epoch: new_epoch,
+                owner,
+                lease_until: Instant::now() + ttl,
+            })
         })
     }
 
     async fn renew_fence(&self, token: &FenceToken) -> Result<FenceToken, StorageError> {
-        let g = self.inner.lock().unwrap();
-        if token.epoch != g.epoch {
-            return Err(StorageError::Fenced {
-                held: token.epoch,
-                current: g.epoch,
-            });
-        }
-        Ok(FenceToken {
-            epoch: token.epoch,
-            owner: token.owner,
-            lease_until: Instant::now() + FENCE_LEASE,
+        let ttl = self.lease_ttl;
+        self.locked(|g| {
+            check_fence(g, token)?;
+            self.write_lease(
+                token.epoch,
+                token.owner.0,
+                now_ms() + ttl.as_millis() as u64,
+            )?;
+            Ok(FenceToken {
+                epoch: token.epoch,
+                owner: token.owner,
+                lease_until: Instant::now() + ttl,
+            })
         })
     }
 
-    async fn release_fence(&self, _token: FenceToken) -> Result<(), StorageError> {
-        // The next acquire bumps the epoch regardless, so release is a no-op here
-        // (idempotent). A future revision MAY persist a release marker.
-        Ok(())
+    async fn release_fence(&self, token: FenceToken) -> Result<(), StorageError> {
+        // Clean handoff: stamp the lease expired while KEEPING the epoch, so a
+        // waiting peer sees the slot free immediately; the released token can
+        // never re-pass the fence (a fresh acquire still bumps the epoch).
+        // Best-effort and idempotent: if we've been fenced, nothing to do.
+        if self.lease_file.is_none() {
+            return Ok(());
+        }
+        self.locked(|g| {
+            if token.epoch == g.epoch {
+                let _ = self.write_lease(token.epoch, token.owner.0, 0);
+            }
+            Ok(())
+        })
+    }
+
+    async fn fence_status(&self) -> Result<Option<crate::LeaseInfo>, StorageError> {
+        if self.lease_file.is_none() {
+            return Ok(None);
+        }
+        self.locked(|g| {
+            if g.epoch == 0 {
+                return Ok(None);
+            }
+            Ok(Some(match self.read_lease() {
+                Some(l) if l.epoch == g.epoch => l,
+                // No (or a stale) liveness stamp for the current epoch — e.g. a
+                // file written before #141: liveness unknown, so not live.
+                _ => crate::LeaseInfo {
+                    epoch: g.epoch,
+                    owner: WriterId(0),
+                    expires_at_ms: 0,
+                },
+            }))
+        })
     }
 
     async fn create_branch(&self, _name: &str, base_lsn: Lsn) -> Result<BranchId, StorageError> {
-        let mut g = self.inner.lock().unwrap();
-        if base_lsn.0 < g.retention_floor {
-            return Err(StorageError::NotFound(format!(
-                "base lsn {} below PITR floor {}",
-                base_lsn.0, g.retention_floor
-            )));
-        }
-        let id = g.next_branch_id;
-        // Pointer frame: id | base_lsn | parent (ROOT for branches off this line).
-        let mut payload = Vec::with_capacity(24);
-        payload.extend_from_slice(&id.to_le_bytes());
-        payload.extend_from_slice(&base_lsn.0.to_le_bytes());
-        payload.extend_from_slice(&BranchId::ROOT.0.to_le_bytes());
-        g.append_frame(T_BRANCH, &payload)?;
-        g.next_branch_id += 1;
-        let bref = BranchRef {
-            id: BranchId(id),
-            parent: BranchId::ROOT,
-            base_lsn,
-            head_lsn: base_lsn,
-        };
-        g.branches.insert(id, bref);
-        Ok(BranchId(id))
+        self.locked(|g| {
+            if base_lsn.0 < g.retention_floor {
+                return Err(StorageError::NotFound(format!(
+                    "base lsn {} below PITR floor {}",
+                    base_lsn.0, g.retention_floor
+                )));
+            }
+            let id = g.next_branch_id;
+            // Pointer frame: id | base_lsn | parent (ROOT for branches off this line).
+            let mut payload = Vec::with_capacity(24);
+            payload.extend_from_slice(&id.to_le_bytes());
+            payload.extend_from_slice(&base_lsn.0.to_le_bytes());
+            payload.extend_from_slice(&BranchId::ROOT.0.to_le_bytes());
+            g.append_frame(T_BRANCH, &payload)?;
+            g.next_branch_id += 1;
+            let bref = BranchRef {
+                id: BranchId(id),
+                parent: BranchId::ROOT,
+                base_lsn,
+                head_lsn: base_lsn,
+            };
+            g.branches.insert(id, bref);
+            Ok(BranchId(id))
+        })
     }
 
     async fn resolve_branch(&self, branch: BranchId) -> Result<BranchRef, StorageError> {
@@ -410,8 +758,7 @@ impl Storage for LocalFileStorage {
     }
 
     async fn delete_branch(&self, branch: BranchId) -> Result<(), StorageError> {
-        {
-            let mut g = self.inner.lock().unwrap();
+        self.locked(|g| {
             if !g.branches.contains_key(&branch.0) {
                 return Err(StorageError::NotFound(format!("branch {}", branch.0)));
             }
@@ -424,25 +771,30 @@ impl Storage for LocalFileStorage {
             // Append a tombstone (the log is append-only) and drop from the map.
             g.append_frame(T_BRANCH_DEL, &branch.0.to_le_bytes())?;
             g.branches.remove(&branch.0);
-        }
-        // Reclaim the branch's diverged data: its single sibling overlay file.
+            Ok(())
+        })?;
+        // Reclaim the branch's diverged data: its sibling overlay file (and the
+        // overlay's lease sidecar, #141).
         let mut p = self.path.clone().into_os_string();
         p.push(format!(".branch-{}", branch.0));
-        let _ = std::fs::remove_file(std::path::PathBuf::from(p));
+        let overlay = std::path::PathBuf::from(p);
+        let _ = std::fs::remove_file(lease_sidecar(&overlay));
+        let _ = std::fs::remove_file(overlay);
         Ok(())
     }
 
     async fn set_retention_floor(&self, lsn: Lsn) -> Result<(), StorageError> {
-        let mut g = self.inner.lock().unwrap();
-        if lsn.0 < g.retention_floor {
-            return Err(StorageError::Invalid(format!(
-                "retention floor must move forward: {} < {}",
-                lsn.0, g.retention_floor
-            )));
-        }
-        g.append_frame(T_RETENTION, &lsn.0.to_le_bytes())?;
-        g.retention_floor = lsn.0;
-        Ok(())
+        self.locked(|g| {
+            if lsn.0 < g.retention_floor {
+                return Err(StorageError::Invalid(format!(
+                    "retention floor must move forward: {} < {}",
+                    lsn.0, g.retention_floor
+                )));
+            }
+            g.append_frame(T_RETENTION, &lsn.0.to_le_bytes())?;
+            g.retention_floor = lsn.0;
+            Ok(())
+        })
     }
 
     async fn pitr_floor(&self) -> Result<Lsn, StorageError> {
@@ -451,6 +803,47 @@ impl Storage for LocalFileStorage {
 
     fn stats(&self) -> StorageStats {
         self.inner.lock().unwrap().stats
+    }
+
+    async fn purge_history(
+        &self,
+        token: &FenceToken,
+        horizon: Lsn,
+        base: &[WalRecord],
+    ) -> Result<PurgeOutcome, StorageError> {
+        // Under the cross-handle lock (#141): no other handle can append to
+        // (or acquire the fence in) the file this purge is about to replace,
+        // and every other handle notices the replacement on its next call.
+        self.locked(|g| purge::purge(&self.path, g, token, horizon.0, base))
+    }
+
+    async fn scan_for_bytes(&self, needle: &[u8]) -> Result<ErasureScan, StorageError> {
+        purge::scan_files(&self.path, needle)
+    }
+
+    async fn record_retention_mark(
+        &self,
+        token: &FenceToken,
+        mark: RetentionMark,
+    ) -> Result<(), StorageError> {
+        self.locked(|g| {
+            check_fence(g, token)?;
+            if g.marks.contains(&mark) {
+                return Ok(());
+            }
+            g.ensure_erasure_format()?;
+            let mut payload = Vec::with_capacity(16);
+            payload.extend_from_slice(&mark.lsn.0.to_le_bytes());
+            payload.extend_from_slice(&mark.unix_ms.to_le_bytes());
+            g.append_frame(T_MARK, &payload)?;
+            g.marks.push(mark);
+            g.marks.sort_by_key(|m| m.lsn);
+            Ok(())
+        })
+    }
+
+    async fn retention_marks(&self) -> Result<Vec<RetentionMark>, StorageError> {
+        Ok(self.inner.lock().unwrap().marks.clone())
     }
 }
 
@@ -477,10 +870,7 @@ fn parse_file_url(url: &str) -> Result<PathBuf, StorageError> {
 }
 
 fn write_header(file: &mut File) -> Result<(), StorageError> {
-    let mut header = [0u8; HEADER_SIZE as usize];
-    header[0..8].copy_from_slice(MAGIC);
-    header[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-    header[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+    let header = header_bytes(FORMAT_VERSION);
     file.seek(SeekFrom::Start(0))
         .map_err(|e| StorageError::Transient(e.to_string()))?;
     file.write_all(&header)
@@ -490,15 +880,51 @@ fn write_header(file: &mut File) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// The 64-byte file header for format `version`.
+fn header_bytes(version: u32) -> [u8; HEADER_SIZE as usize] {
+    let mut header = [0u8; HEADER_SIZE as usize];
+    header[0..8].copy_from_slice(MAGIC);
+    header[8..12].copy_from_slice(&version.to_le_bytes());
+    header[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+    header
+}
+
+/// Encode one frame (`len | tag | payload | crc`) into `out`.
+fn encode_frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
+    out.extend_from_slice(&((payload.len() + 1) as u32).to_le_bytes());
+    out.push(tag);
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&crc32_pair(tag, payload).to_le_bytes());
+}
+
 /// Read and validate the header + every good frame, returning the parsed frames,
-/// the offset of the end of the last good frame, and the next LSN to assign.
-fn read_log(file: &mut File) -> Result<(Vec<Frame>, u64, u64), StorageError> {
+/// the offset of the end of the last good frame, the next LSN to assign, and the
+/// header's format version.
+type ParsedLog = (Vec<Frame>, u64, u64, u32);
+fn read_log(file: &mut File) -> Result<ParsedLog, StorageError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|e| StorageError::Transient(e.to_string()))?;
     let mut all = Vec::new();
     file.read_to_end(&mut all)
         .map_err(|e| StorageError::Transient(e.to_string()))?;
+    let fmt = check_header(&all)?;
 
+    let mut frames = Vec::new();
+    let mut pos = HEADER_SIZE as usize;
+    let mut next_lsn: u64 = 1;
+    while let Some((tag, payload, frame_end)) = next_good_frame(&all, pos) {
+        let Some(frame) = parse_frame(tag, payload, &mut next_lsn) else {
+            break; // malformed payload / unknown tag: treat as torn boundary
+        };
+        frames.push(frame);
+        pos = frame_end;
+    }
+
+    Ok((frames, pos as u64, next_lsn, fmt))
+}
+
+/// Validate the 64-byte header, returning its format version.
+fn check_header(all: &[u8]) -> Result<u32, StorageError> {
     if all.len() < HEADER_SIZE as usize {
         return Err(StorageError::Corruption("file shorter than header".into()));
     }
@@ -506,7 +932,7 @@ fn read_log(file: &mut File) -> Result<(Vec<Frame>, u64, u64), StorageError> {
         return Err(StorageError::Corruption("bad magic".into()));
     }
     let fmt = u32::from_le_bytes(all[8..12].try_into().unwrap());
-    if fmt != FORMAT_VERSION {
+    if fmt != FORMAT_VERSION && fmt != FORMAT_ERASURE {
         return Err(StorageError::Invalid(format!(
             "unsupported format version {fmt} (expected {FORMAT_VERSION})"
         )));
@@ -517,118 +943,165 @@ fn read_log(file: &mut File) -> Result<(Vec<Frame>, u64, u64), StorageError> {
             "page size mismatch: file {ps} vs build {PAGE_SIZE}"
         )));
     }
+    Ok(fmt)
+}
 
-    let mut frames = Vec::new();
-    let mut pos = HEADER_SIZE as usize;
-    let mut next_lsn: u64 = 1;
-    let total = all.len();
-
-    while pos + 4 <= total {
-        let len = u32::from_le_bytes(all[pos..pos + 4].try_into().unwrap()) as usize;
-        let frame_end = pos + 4 + len + 4;
-        if len == 0 || frame_end > total {
-            break; // torn / truncated trailing frame
-        }
-        let body = &all[pos + 4..pos + 4 + len];
-        let crc_stored = u32::from_le_bytes(all[pos + 4 + len..frame_end].try_into().unwrap());
-        if crc32(body) != crc_stored {
-            break; // torn frame; stop here
-        }
-        let tag = body[0];
-        let payload = &body[1..];
-        match tag {
-            T_WAL => {
-                if payload.len() < 4 {
-                    break;
-                }
-                let count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
-                let mut p = 4;
-                let mut records = Vec::with_capacity(count);
-                let mut torn = false;
-                for _ in 0..count {
-                    if p + 4 > payload.len() {
-                        torn = true;
-                        break;
-                    }
-                    let rlen = u32::from_le_bytes(payload[p..p + 4].try_into().unwrap()) as usize;
-                    p += 4;
-                    if p + rlen > payload.len() {
-                        torn = true;
-                        break;
-                    }
-                    let lsn = Lsn(next_lsn);
-                    next_lsn += 1;
-                    records.push((lsn, WalRecord::new(payload[p..p + rlen].to_vec())));
-                    p += rlen;
-                }
-                if torn || records.len() != count {
-                    break;
-                }
-                let commit_lsn = records.last().map(|(l, _)| *l).unwrap_or(Lsn::ZERO);
-                frames.push(Frame::Wal {
-                    records,
-                    commit_lsn,
-                });
-            }
-            T_PAGE => {
-                if payload.len() < 8 {
-                    break;
-                }
-                let page_id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                let image = payload[8..].to_vec();
-                let lsn = Lsn(next_lsn);
-                next_lsn += 1;
-                frames.push(Frame::Page {
-                    lsn,
-                    page_id,
-                    image,
-                });
-            }
-            T_FENCE => {
-                if payload.len() < 8 {
-                    break;
-                }
-                let epoch = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                frames.push(Frame::Fence { epoch });
-            }
-            T_RETENTION => {
-                if payload.len() < 8 {
-                    break;
-                }
-                let floor = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                frames.push(Frame::Retention { floor });
-            }
-            T_BRANCH => {
-                if payload.len() < 24 {
-                    break;
-                }
-                let id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                let base_lsn = u64::from_le_bytes(payload[8..16].try_into().unwrap());
-                let parent = u64::from_le_bytes(payload[16..24].try_into().unwrap());
-                frames.push(Frame::Branch {
-                    id,
-                    base_lsn,
-                    parent,
-                });
-            }
-            T_BRANCH_DEL => {
-                if payload.len() < 8 {
-                    break;
-                }
-                let id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                frames.push(Frame::BranchDel { id });
-            }
-            _ => break, // unknown tag: treat as torn boundary
-        }
-        pos = frame_end;
+/// The CRC-valid frame starting at `pos` as `(tag, payload, frame_end)`, or
+/// `None` at the end of the log or a torn / truncated / corrupt trailing frame.
+fn next_good_frame(all: &[u8], pos: usize) -> Option<(u8, &[u8], usize)> {
+    if pos + 4 > all.len() {
+        return None;
     }
+    let len = u32::from_le_bytes(all[pos..pos + 4].try_into().unwrap()) as usize;
+    let frame_end = pos + 4 + len + 4;
+    if len == 0 || frame_end > all.len() {
+        return None; // torn / truncated trailing frame
+    }
+    let body = &all[pos + 4..pos + 4 + len];
+    let crc_stored = u32::from_le_bytes(all[pos + 4 + len..frame_end].try_into().unwrap());
+    if crc32(body) != crc_stored {
+        return None; // torn frame; stop here
+    }
+    Some((body[0], &body[1..], frame_end))
+}
 
-    Ok((frames, pos as u64, next_lsn))
+/// Little-endian `u64` at `off`, or `None` if the payload is too short.
+fn le_u64(payload: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(
+        payload.get(off..off + 8)?.try_into().unwrap(),
+    ))
+}
+
+/// Parse one frame payload by tag, advancing `next_lsn` for LSN-consuming
+/// frames. `None` = malformed payload or unknown tag (a torn boundary).
+fn parse_frame(tag: u8, payload: &[u8], next_lsn: &mut u64) -> Option<Frame> {
+    match tag {
+        T_WAL => parse_wal(payload, next_lsn),
+        T_PAGE => {
+            let page_id = le_u64(payload, 0)?;
+            let lsn = Lsn(*next_lsn);
+            *next_lsn += 1;
+            Some(Frame::Page {
+                lsn,
+                page_id,
+                image: payload[8..].to_vec(),
+            })
+        }
+        T_FENCE => Some(Frame::Fence {
+            epoch: le_u64(payload, 0)?,
+        }),
+        T_RETENTION => Some(Frame::Retention {
+            floor: le_u64(payload, 0)?,
+        }),
+        T_BRANCH => parse_branch(payload),
+        T_BRANCH_DEL => Some(Frame::BranchDel {
+            id: le_u64(payload, 0)?,
+        }),
+        T_CHECKPOINT => {
+            let f = parse_checkpoint(payload, *next_lsn)?;
+            if let Frame::Checkpoint { horizon, .. } = &f {
+                *next_lsn = horizon + 1;
+            }
+            Some(f)
+        }
+        T_SKIP => parse_skip(payload, next_lsn),
+        T_MARK => Some(Frame::Mark(RetentionMark {
+            lsn: Lsn(le_u64(payload, 0)?),
+            unix_ms: le_u64(payload, 8)?,
+        })),
+        _ => None, // unknown tag: treat as torn boundary
+    }
+}
+
+/// A WAL batch `count | (len | bytes)*`; each record consumes one LSN.
+fn parse_wal(payload: &[u8], next_lsn: &mut u64) -> Option<Frame> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let mut p = 4;
+    let mut records = Vec::with_capacity(count);
+    for _ in 0..count {
+        if p + 4 > payload.len() {
+            return None;
+        }
+        let rlen = u32::from_le_bytes(payload[p..p + 4].try_into().unwrap()) as usize;
+        p += 4;
+        if p + rlen > payload.len() {
+            return None;
+        }
+        let lsn = Lsn(*next_lsn);
+        *next_lsn += 1;
+        records.push((lsn, WalRecord::new(payload[p..p + rlen].to_vec())));
+        p += rlen;
+    }
+    let commit_lsn = records.last().map(|(l, _)| *l).unwrap_or(Lsn::ZERO);
+    Some(Frame::Wal {
+        records,
+        commit_lsn,
+    })
+}
+
+/// A branch pointer `id | base_lsn | parent`.
+fn parse_branch(payload: &[u8]) -> Option<Frame> {
+    Some(Frame::Branch {
+        id: le_u64(payload, 0)?,
+        base_lsn: le_u64(payload, 8)?,
+        parent: le_u64(payload, 16)?,
+    })
+}
+
+/// A run of `count` erased LSNs (#139).
+fn parse_skip(payload: &[u8], next_lsn: &mut u64) -> Option<Frame> {
+    let count = le_u64(payload, 0)?;
+    if count == 0 {
+        return None;
+    }
+    let f = Frame::Skip {
+        first: *next_lsn,
+        last: *next_lsn + count - 1,
+    };
+    *next_lsn += count;
+    Some(f)
+}
+
+/// Parse a checkpoint payload `horizon | next_branch_id | count | (len | bytes)*`.
+/// `None` on a malformed payload or one that would move the LSN stream backwards.
+fn parse_checkpoint(payload: &[u8], next_lsn: u64) -> Option<Frame> {
+    if payload.len() < 20 {
+        return None;
+    }
+    let horizon = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+    let next_branch_id = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+    let count = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as u64;
+    if count == 0 || count > horizon || horizon + 1 < next_lsn {
+        return None;
+    }
+    let mut p = 20;
+    let mut records = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        if p + 4 > payload.len() {
+            return None;
+        }
+        let rlen = u32::from_le_bytes(payload[p..p + 4].try_into().unwrap()) as usize;
+        p += 4;
+        if p + rlen > payload.len() {
+            return None;
+        }
+        let lsn = Lsn(horizon - count + 1 + i);
+        records.push((lsn, WalRecord::new(payload[p..p + rlen].to_vec())));
+        p += rlen;
+    }
+    Some(Frame::Checkpoint {
+        horizon,
+        next_branch_id,
+        records,
+    })
 }
 
 /// Rebuild [`Inner`] from a non-empty file.
 fn recover(mut file: File) -> Result<Inner, StorageError> {
-    let (frames, end, next_lsn) = read_log(&mut file)?;
+    let (frames, end, next_lsn, format) = read_log(&mut file)?;
     let mut durable_lsn = 0u64;
     let mut commit_lsn = 0u64;
     let mut epoch = 0u64;
@@ -636,6 +1109,7 @@ fn recover(mut file: File) -> Result<Inner, StorageError> {
     let mut pages: HashMap<u64, PageChain> = HashMap::new();
     let mut branches: HashMap<u64, BranchRef> = HashMap::new();
     let mut next_branch_id = 1u64;
+    let mut marks: Vec<RetentionMark> = Vec::new();
 
     for f in frames {
         match f {
@@ -675,8 +1149,24 @@ fn recover(mut file: File) -> Result<Inner, StorageError> {
             Frame::BranchDel { id } => {
                 branches.remove(&id);
             }
+            Frame::Checkpoint {
+                horizon,
+                next_branch_id: nb,
+                ..
+            } => {
+                durable_lsn = durable_lsn.max(horizon);
+                commit_lsn = commit_lsn.max(horizon);
+                next_branch_id = next_branch_id.max(nb);
+            }
+            Frame::Skip { last, .. } => durable_lsn = durable_lsn.max(last),
+            Frame::Mark(m) => {
+                if !marks.contains(&m) {
+                    marks.push(m);
+                }
+            }
         }
     }
+    marks.sort_by_key(|m| m.lsn);
 
     Ok(Inner {
         file,
@@ -690,6 +1180,8 @@ fn recover(mut file: File) -> Result<Inner, StorageError> {
         branches,
         next_branch_id,
         stats: StorageStats::default(),
+        marks,
+        format,
     })
 }
 
