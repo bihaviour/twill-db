@@ -172,6 +172,7 @@ fn pg_type_name(ty: ColumnType) -> &'static str {
         ColumnType::Text => "text",
         ColumnType::Blob => "bytea",
         ColumnType::Vector(_) => "text",
+        ColumnType::Numeric(_) => "numeric",
     }
 }
 

@@ -350,14 +350,15 @@ SELECT author_id, id FROM ranked WHERE rn = 1;</code></pre>
 
 <section>
 <h2>Types and storage classes</h2>
-<p>Every value belongs to one of six storage classes. A declared column type maps to a storage class by affinity (the same keyword rules SQLite uses), and values are lightly coerced toward the column's class where lossless.</p>
+<p>Every value belongs to one of seven storage classes. A declared column type maps to a storage class by affinity (the same keyword rules SQLite uses), and values are lightly coerced toward the column's class where lossless.</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Storage class</th><th>Holds</th><th>Declared types that map to it</th></tr></thead>
 <tbody>
 <tr><td><code>NULL</code></td><td>The absence of a value</td><td>—</td></tr>
 <tr><td><code>INTEGER</code></td><td>64-bit signed integer</td><td>Any type name containing <code>INT</code></td></tr>
-<tr><td><code>REAL</code></td><td>64-bit floating point</td><td><code>REAL</code>, <code>FLOA…</code>, <code>DOUB…</code>, <code>NUMERIC</code>, <code>DEC…</code></td></tr>
+<tr><td><code>REAL</code></td><td>64-bit floating point</td><td><code>REAL</code>, <code>FLOA…</code>, <code>DOUB…</code></td></tr>
+<tr><td><code>NUMERIC</code></td><td>Exact decimal (arbitrary precision)</td><td><code>NUMERIC</code>, <code>NUMERIC(p)</code>, <code>NUMERIC(p,s)</code>, <code>DECIMAL…</code>, <code>DEC…</code> — see <a href="#exact-numeric">Exact numerics</a></td></tr>
 <tr><td><code>TEXT</code></td><td>UTF-8 string</td><td><code>CHAR…</code>, <code>TEXT</code>, <code>CLOB</code>, <code>STRING</code>; also the default for an unknown or omitted type</td></tr>
 <tr><td><code>BLOB</code></td><td>Raw bytes</td><td><code>BLOB</code>, <code>BYTEA</code></td></tr>
 <tr><td><code>VECTOR</code></td><td>Fixed-length <code>f32</code> array</td><td><code>VECTOR(N)</code> — dimension <code>N</code> required and validated on insert</td></tr>
@@ -366,8 +367,36 @@ SELECT author_id, id FROM ranked WHERE rn = 1;</code></pre>
 </div>
 <ul class="reqs">
 <li><span class="req-tag may">MAY</span> rely on light affinity: an <code>INTEGER</code> inserted into a <code>REAL</code> column becomes a real; a whole-number <code>REAL</code> in an <code>INTEGER</code> column becomes an integer.</li>
-<li><span class="req-tag must">MUST</span> read all values back as text across the C ABI — a <code>BLOB</code> renders as standard padded base64, and a SQL <code>NULL</code> comes back as a null pointer.</li>
+<li><span class="req-tag must">MUST</span> read all values back as text across the C ABI — a <code>BLOB</code> renders as standard padded base64, a <code>NUMERIC</code> as its exact decimal text (scale preserved), and a SQL <code>NULL</code> comes back as a null pointer.</li>
 </ul>
+</section>
+
+<section id="exact-numeric">
+<h2>Exact numerics (NUMERIC / DECIMAL)</h2>
+<p><code>NUMERIC</code> and <code>DECIMAL</code> store <strong>exact</strong> decimals with PostgreSQL semantics — use them for money, rates, and anything written as <code>NUMERIC</code> in portable Postgres DDL. Values keep their scale (<code>1.50</code> stays <code>1.50</code>) and compare numerically (<code>1.5 = 1.50</code>).</p>
+<pre><code class="language-sql">CREATE TABLE invoice (id INTEGER PRIMARY KEY, total NUMERIC(12,2), tax_rate NUMERIC(5,4));
+INSERT INTO invoice VALUES (1, 19.995, 0.0825);   -- total is stored as 20.00
+SELECT total * (1 + tax_rate) FROM invoice;       -- 21.650000 (exact)
+SELECT 0.1 + 0.2 = 0.3;                           -- 1 (true)</code></pre>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Aspect</th><th>Behaviour</th></tr></thead>
+<tbody>
+<tr><td>Declaration</td><td><code>NUMERIC</code> is unconstrained; <code>NUMERIC(p,s)</code> takes precision 1–1000 and scale 0–<code>p</code>; <code>NUMERIC(p)</code> means scale 0.</td></tr>
+<tr><td>Storing / casting to <code>(p,s)</code></td><td>Rounds to <code>s</code> digits <strong>half away from zero</strong>, then fails with <code>numeric field overflow</code> (SQLSTATE <code>22003</code>) if more than <code>p − s</code> integer digits remain. Unparseable text is <code>invalid input syntax for type numeric</code> (<code>22P02</code>).</td></tr>
+<tr><td>Literals</td><td>A literal with a decimal point or exponent (<code>1.5</code>, <code>2.50</code>, <code>1e3</code>) and an integer beyond 64 bits are exact <code>NUMERIC</code>, as in Postgres. Inserted into a <code>REAL</code>/<code>INTEGER</code> column they still become floats/integers.</td></tr>
+<tr><td>Arithmetic</td><td><code>+ − * / %</code> and unary <code>−</code> are exact. <code>+</code>/<code>−</code> keep the larger scale, <code>*</code> adds scales, <code>/</code> uses Postgres' result-scale rule (at least 16 significant digits: <code>1/3.0</code> = <code>0.33333333333333333333</code>). Division by zero is an error (<code>22012</code>).</td></tr>
+<tr><td>Mixed types</td><td><code>integer ⊕ numeric</code> is <code>NUMERIC</code>; <code>numeric ⊕ real</code> is <code>REAL</code> (cast to <code>::numeric</code> to stay exact).</td></tr>
+<tr><td>Functions &amp; aggregates</td><td><code>round(x[, n])</code>, <code>trunc(x[, n])</code>, <code>ceil</code>/<code>floor</code>, <code>abs</code>, <code>sign</code>, <code>mod</code> stay exact; <code>sum</code>/<code>avg</code>/<code>min</code>/<code>max</code> over a <code>NUMERIC</code> are exact (<code>avg</code> follows the division rule).</td></tr>
+<tr><td>Casts</td><td><code>x::numeric</code>, <code>x::numeric(p,s)</code>, <code>CAST(x AS DECIMAL(p,s))</code>; <code>::int</code> rounds half away from zero; <code>::real</code> and <code>::text</code> convert. A float converts through its shortest round-trip text (<code>0.1::real::numeric</code> = <code>0.1</code>).</td></tr>
+<tr><td>Clients</td><td>Embedded clients (Bun, Node, PHP) receive the exact text — a string, never a lossy float. Bind exact values as strings. Over pgwire the column is <code>numeric</code> (OID 1700), so Bun.sql and node-postgres return strings; the binary format is Postgres' <code>numeric</code> layout.</td></tr>
+</tbody>
+</table>
+</div>
+<div class="callout note">
+<p class="callout-title">Tables created before exact numerics</p>
+<p>A database written by an older engine recorded <code>NUMERIC</code>/<code>DECIMAL</code> columns with <code>REAL</code> affinity. Those columns keep <code>REAL</code> behaviour after upgrade (their existing float values are left as-is); to make one exact, add a new <code>NUMERIC(p,s)</code> column, copy with <code>UPDATE t SET new_col = old_col</code>, and drop the old one.</p>
+</div>
 </section>
 
 <section id="vector-search">

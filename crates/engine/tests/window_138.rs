@@ -388,3 +388,38 @@ fn ilike_and_not_ilike_on_both_paths() {
     assert_eq!(col(&rs, 0), vec!["1", "3"]);
     let _ = fs::remove_file(&p);
 }
+
+/// #135 × #138: a running balance over an exact `NUMERIC` money column stays
+/// exact (no float drift, scale preserved), on both the incremental
+/// (`UNBOUNDED PRECEDING`) and the sliding `ROWS` frame paths.
+#[test]
+fn running_balance_over_numeric_is_exact() {
+    let (mut db, p) = open("numeric");
+    db.exec("CREATE TABLE tx (id INTEGER PRIMARY KEY, account TEXT, amount NUMERIC(12,2))")
+        .unwrap();
+    db.exec(
+        "INSERT INTO tx VALUES (1,'a',0.10),(2,'a',0.20),(3,'a',-0.05),(4,'b',19.99),(5,'b',0.01)",
+    )
+    .unwrap();
+    let rs = db
+        .query(
+            "SELECT id, sum(amount) OVER (PARTITION BY account ORDER BY id) AS bal, \
+                    avg(amount) OVER (PARTITION BY account) AS mean, \
+                    sum(amount) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS pair \
+             FROM tx ORDER BY id",
+        )
+        .unwrap();
+    assert_eq!(col(&rs, 1), vec!["0.10", "0.30", "0.25", "19.99", "20.00"]);
+    assert_eq!(
+        col(&rs, 2),
+        vec![
+            "0.08333333333333333333",
+            "0.08333333333333333333",
+            "0.08333333333333333333",
+            "10.0000000000000000",
+            "10.0000000000000000"
+        ]
+    );
+    assert_eq!(col(&rs, 3), vec!["0.10", "0.30", "0.15", "19.94", "20.00"]);
+    let _ = fs::remove_file(&p);
+}
