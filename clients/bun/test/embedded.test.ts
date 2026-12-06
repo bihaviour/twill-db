@@ -168,3 +168,20 @@ test("use-after-close is misuse, not a crash", () => {
   db.close(); // idempotent
   expect(() => db.exec("SELECT 1")).toThrow(/closed/);
 });
+
+test("NUMERIC is exact and surfaces as a string (never a lossy float)", () => {
+  using db = open(url);
+  db.exec("CREATE TABLE pay (id INTEGER PRIMARY KEY, amt NUMERIC(24,2))");
+  // A JS number binds through its shortest text; a string keeps every digit.
+  db.query("INSERT INTO pay VALUES (?, ?)", [1, 19.99]);
+  db.query("INSERT INTO pay VALUES (?, ?)", [2, "1234567890123456789.125"]);
+  const rows = db.query<{ amt: string }>("SELECT amt FROM pay ORDER BY id");
+  expect(rows).toEqual([{ amt: "19.99" }, { amt: "1234567890123456789.13" }]);
+  expect(typeof rows[0]!.amt).toBe("string");
+  expect(db.query<{ s: string }>("SELECT 0.1 + 0.2 AS s")).toEqual([{ s: "0.3" }]);
+  expect(db.query<{ t: string }>("SELECT sum(amt) AS t FROM pay")).toEqual([
+    { t: "1234567890123456809.12" },
+  ]);
+  // Overflow is a typed SQL error with the Postgres message.
+  expect(() => db.exec("INSERT INTO pay VALUES (3, 1e30)")).toThrow(/numeric field overflow/);
+});

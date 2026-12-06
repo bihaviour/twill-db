@@ -209,6 +209,14 @@ fn parse_column_type(s: &str) -> ColumnType {
             .parse::<u32>()
             .map(ColumnType::Vector)
             .unwrap_or(ColumnType::Text),
+        "numeric" => ColumnType::Numeric(None),
+        s if s.starts_with("numeric(") && s.ends_with(')') => {
+            let inner = &s[8..s.len() - 1];
+            match inner.split_once(',').map(|(p, sc)| (p.parse(), sc.parse())) {
+                Some((Ok(p), Ok(sc))) => ColumnType::Numeric(Some((p, sc))),
+                _ => ColumnType::Numeric(None),
+            }
+        }
         _ => ColumnType::Text,
     }
 }
@@ -221,6 +229,7 @@ fn pg_type_name(ty: ColumnType) -> &'static str {
         ColumnType::Integer => "integer",
         ColumnType::Real => "real",
         ColumnType::Blob => "bytea",
+        ColumnType::Numeric(_) => "numeric",
         // `vector(N)` flattens to text on the pgwire reflection path, matching the
         // engine's own `catalog()`.
         ColumnType::Text | ColumnType::Vector(_) => "text",

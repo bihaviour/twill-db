@@ -24,6 +24,7 @@
 mod catalog;
 mod datetime;
 mod db;
+mod decimal;
 mod error;
 mod exec;
 mod group_commit;
@@ -43,6 +44,7 @@ pub use conn::{
     CatalogColumn, CatalogForeignKey, CatalogPolicy, CatalogTable, Connection, Statement,
 };
 pub use db::{Database, EngineStats};
+pub use decimal::Decimal;
 pub use error::{EngineError, EngineStatus, Result};
 pub use exec::ResultSet;
 pub use value::{ColumnType, Value};

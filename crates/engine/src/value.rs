@@ -2,6 +2,8 @@
 
 use std::cmp::Ordering;
 
+use crate::decimal::Decimal;
+
 /// A single SQL value (NULL or one of the storage classes). `Vector` is the
 /// Phase-5 fixed-length `f32` array (spec 12 — vector search in-core).
 #[derive(Clone, Debug)]
@@ -12,6 +14,8 @@ pub enum Value {
     Text(String),
     Blob(Vec<u8>),
     Vector(Vec<f32>),
+    /// Exact decimal (`NUMERIC`/`DECIMAL`, #135) — see [`crate::decimal`].
+    Numeric(Decimal),
 }
 
 impl Value {
@@ -27,6 +31,7 @@ impl Value {
             Value::Text(_) => "TEXT",
             Value::Blob(_) => "BLOB",
             Value::Vector(_) => "VECTOR",
+            Value::Numeric(_) => "NUMERIC",
         }
     }
 
@@ -41,6 +46,7 @@ impl Value {
             Value::Text(s) => Some(s.clone()),
             Value::Blob(b) => Some(base64_encode(b)),
             Value::Vector(v) => Some(format_vector(v)),
+            Value::Numeric(d) => Some(d.to_string()),
         }
     }
 
@@ -53,6 +59,7 @@ impl Value {
             Value::Text(s) => Some(!s.is_empty() && s != "0"),
             Value::Blob(b) => Some(!b.is_empty()),
             Value::Vector(v) => Some(!v.is_empty()),
+            Value::Numeric(d) => Some(!d.is_zero()),
         }
     }
 
@@ -68,6 +75,16 @@ impl Value {
         match self {
             Value::Int(i) => Some(*i as f64),
             Value::Real(r) => Some(*r),
+            Value::Numeric(d) => Some(d.to_f64()),
+            _ => None,
+        }
+    }
+
+    /// The exact decimal view of an integer/numeric value (`None` otherwise).
+    pub fn as_decimal(&self) -> Option<Decimal> {
+        match self {
+            Value::Int(i) => Some(Decimal::from_i64(*i)),
+            Value::Numeric(d) => Some(d.clone()),
             _ => None,
         }
     }
@@ -77,6 +94,9 @@ impl Value {
     pub fn sql_cmp(&self, other: &Value) -> Option<Ordering> {
         if self.is_null() || other.is_null() {
             return None;
+        }
+        if let Some(o) = crate::decimal::numeric_cmp(self, other) {
+            return Some(o);
         }
         if let (Some(a), Some(b)) = (self.numeric(), other.numeric()) {
             return a.partial_cmp(&b);
@@ -111,6 +131,9 @@ impl PartialEq for Value {
             (Value::Text(a), Value::Text(b)) => a == b,
             (Value::Blob(a), Value::Blob(b)) => a == b,
             (Value::Vector(a), Value::Vector(b)) => a == b,
+            (Value::Numeric(_), _) | (_, Value::Numeric(_)) => {
+                crate::decimal::numeric_cmp(self, other) == Some(Ordering::Equal)
+            }
             _ => false,
         }
     }
@@ -126,6 +149,10 @@ pub enum ColumnType {
     Text,
     Blob,
     Vector(u32),
+    /// Exact decimal: `NUMERIC(p,s)` carries `Some((p, s))`; a bare `NUMERIC`
+    /// is unconstrained (`None`). Tables created before #135 recorded NUMERIC
+    /// columns as `Real` and keep that affinity on replay.
+    Numeric(Option<(u16, u16)>),
 }
 
 impl ColumnType {
@@ -143,13 +170,11 @@ impl ColumnType {
             // Dimension is captured by the parser from the `(n)` suffix; a bare
             // `vector` with no size defaults to 0 (rejected at column build).
             ColumnType::Vector(0)
-        } else if n.contains("REAL")
-            || n.contains("FLOA")
-            || n.contains("DOUB")
-            || n.contains("NUMERIC")
-            || n.contains("DEC")
-        {
+        } else if n.contains("REAL") || n.contains("FLOA") || n.contains("DOUB") {
             ColumnType::Real
+        } else if n.contains("NUMERIC") || n.contains("DEC") {
+            // Precision/scale are captured by the parser from the suffix.
+            ColumnType::Numeric(None)
         } else if n.contains("BLOB") || n.contains("BYTEA") {
             ColumnType::Blob
         } else {
@@ -170,6 +195,7 @@ impl ColumnType {
             ColumnType::Text => 2,
             ColumnType::Blob => 3,
             ColumnType::Vector(_) => 4,
+            ColumnType::Numeric(_) => 5,
         }
     }
 
@@ -181,7 +207,19 @@ impl ColumnType {
             // Vector dimension is encoded alongside the tag by the WAL codec;
             // this fallback is only hit for a malformed tag.
             4 => ColumnType::Vector(0),
+            5 => ColumnType::Numeric(None),
             _ => ColumnType::Text,
+        }
+    }
+
+    /// [`ColumnType::coerce`] plus the fallible NUMERIC coercion (#135): a value
+    /// bound to a `NUMERIC(p,s)` column is converted exactly, rounded half away
+    /// from zero to `s` digits, and rejected with `numeric field overflow` if it
+    /// does not fit; non-numeric text is `invalid input syntax`.
+    pub fn coerce_checked(self, v: Value) -> crate::error::Result<Value> {
+        match self {
+            ColumnType::Numeric(typmod) => crate::decimal::to_numeric(v, typmod),
+            _ => Ok(self.coerce(v)),
         }
     }
 
@@ -192,6 +230,13 @@ impl ColumnType {
         match (self, v) {
             (ColumnType::Real, Value::Int(i)) => Value::Real(i as f64),
             (ColumnType::Integer, Value::Real(r)) if r.fract() == 0.0 => Value::Int(r as i64),
+            // A decimal literal into a REAL/INTEGER column keeps the pre-#135
+            // float behaviour (exactness is opt-in via a NUMERIC column).
+            (ColumnType::Real, Value::Numeric(d)) => Value::Real(d.to_f64()),
+            (ColumnType::Integer, Value::Numeric(d)) => match d.is_integral() {
+                true => d.to_i64().map_or(Value::Real(d.to_f64()), Value::Int),
+                false => Value::Real(d.to_f64()),
+            },
             (ColumnType::Vector(_), Value::Text(s)) => match parse_vector(&s) {
                 Some(v) => Value::Vector(v),
                 None => Value::Text(s),

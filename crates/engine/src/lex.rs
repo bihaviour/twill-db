@@ -8,7 +8,9 @@ use crate::error::{EngineError, Result};
 pub(crate) enum Tok {
     Word(String),
     Int(i64),
-    Real(f64),
+    /// A decimal-point / exponent / out-of-`i64` literal, kept as its source
+    /// text so it can become an exact NUMERIC (Postgres types `1.5` numeric).
+    Real(String),
     Str(String),
     Param,              // `?` positional placeholder
     NumParam(usize),    // `$1` numbered placeholder (Postgres)
@@ -280,13 +282,17 @@ fn lex_number(b: &[u8], mut i: usize) -> Result<(Tok, usize)> {
         }
     }
     let text = std::str::from_utf8(&b[start..i]).unwrap();
-    let parse_real = || text.parse().map_err(|_| EngineError::sql("bad number"));
+    let parse_real = || {
+        text.parse::<f64>()
+            .map(|_| Tok::Real(text.to_string()))
+            .map_err(|_| EngineError::sql("bad number"))
+    };
     let tok = if is_real {
-        Tok::Real(parse_real()?)
+        parse_real()?
     } else {
         match text.parse::<i64>() {
             Ok(n) => Tok::Int(n),
-            Err(_) => Tok::Real(parse_real()?), // out of i64 range -> real
+            Err(_) => parse_real()?, // out of i64 range -> numeric
         }
     };
     Ok((tok, i))
