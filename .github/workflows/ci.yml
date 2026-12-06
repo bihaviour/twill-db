@@ -61,12 +61,17 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - name: bun audit (informational)
-        working-directory: clients/bun
-        continue-on-error: true
+      # Gating: Dependabot was removed (#127), so this is the only automatic JS
+      # advisory check. Fails on high/critical; low/moderate are still printed by
+      # the informational pass.
+      - name: bun audit (fails on high/critical)
         run: |
-          bun install --frozen-lockfile
-          bun audit
+          for dir in clients/bun clients/node; do
+            echo "::group::bun audit $dir"
+            (cd "$dir" && bun install --frozen-lockfile && bun audit) || true
+            (cd "$dir" && bun audit --audit-level=high)
+            echo "::endgroup::"
+          done
 
   complexity:
     name: Cyclomatic complexity (lizard)
