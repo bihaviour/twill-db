@@ -74,7 +74,7 @@ test("two processes: the new instance waits for the old one's SIGTERM drain", as
       "-e",
       `
       import { open } from ${JSON.stringify(src)};
-      const db = open(${JSON.stringify(url)}, { leaseTtlMs: 2000 });
+      const db = open(${JSON.stringify(url)}, { leaseTtlMs: 600_000 });
       db.exec("CREATE TABLE ledger (id INTEGER PRIMARY KEY, amount INTEGER)");
       for (let i = 1; i <= 3; i++) db.exec("INSERT INTO ledger VALUES (" + i + ", 10)");
       db.keepLeaseAlive(200);
@@ -108,8 +108,11 @@ test("two processes: the new instance waits for the old one's SIGTERM drain", as
   child.kill("SIGTERM");
   const db = await pending;
   const handoffMs = Date.now() - signalled;
+  // The child's lease (10 min TTL) cannot expire and the wait bound is 20 s,
+  // so getting in at all — before the timeout — proves the drain's release
+  // handed it over; both bounds are far from any scheduling stall.
   expect(Date.now() - started).toBeGreaterThanOrEqual(300); // it really waited
-  expect(handoffMs).toBeLessThan(1500); // released on drain, not TTL expiry
+  expect(handoffMs).toBeLessThan(15_000); // released on drain, not expiry/timeout
   expect(db.query("SELECT count(*) AS n FROM ledger")[0].n).toBe("3");
   db.exec("INSERT INTO ledger VALUES (4, 10)");
   expect(db.writerState).toBe("writer");

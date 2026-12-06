@@ -65,20 +65,38 @@ fn lease_status_tracks_acquire_renew_release_and_expiry() {
         let observer = make();
         assert_eq!(block_on(observer.fence_status()).unwrap(), None, "{name}");
 
+        // Stamps are asserted against the wall clock read around each call,
+        // never "live at some later instant" (which a stall could break).
+        let ttl = TTL.as_millis() as u64;
+        let before = now_ms();
         let t = block_on(a.acquire_fence(WriterId(0xA))).unwrap();
+        let after = now_ms();
         let l = block_on(observer.fence_status()).unwrap().expect(name);
         assert_eq!((l.epoch, l.owner), (t.epoch, WriterId(0xA)), "{name}");
-        assert!(l.is_live(now_ms()), "{name}: fresh lease is live");
+        assert!(
+            (before + ttl..=after + ttl).contains(&l.expires_at_ms),
+            "{name}: acquire stamps now + TTL"
+        );
 
-        // Without renewal the lease lapses within the TTL (crash expiry bound).
+        // Without renewal the lease lapses exactly at its stamp (the crash
+        // expiry bound: at most one TTL after the last stamp).
         std::thread::sleep(TTL + Duration::from_millis(50));
-        let l = block_on(observer.fence_status()).unwrap().unwrap();
-        assert!(!l.is_live(now_ms()), "{name}: unrenewed lease expires");
+        let l2 = block_on(observer.fence_status()).unwrap().unwrap();
+        assert_eq!(
+            l2.expires_at_ms, l.expires_at_ms,
+            "{name}: nothing re-stamped it"
+        );
+        assert!(!l2.is_live(now_ms()), "{name}: unrenewed lease expires");
 
         // Renewal re-stamps it under the same epoch.
+        let before = now_ms();
         block_on(a.renew_fence(&t)).unwrap();
+        let after = now_ms();
         let l = block_on(observer.fence_status()).unwrap().unwrap();
-        assert!(l.is_live(now_ms()) && l.epoch == t.epoch, "{name}: renewed");
+        assert!(
+            l.epoch == t.epoch && (before + ttl..=after + ttl).contains(&l.expires_at_ms),
+            "{name}: renewed"
+        );
 
         // Release frees it immediately but keeps the epoch.
         block_on(a.release_fence(t.clone())).unwrap();

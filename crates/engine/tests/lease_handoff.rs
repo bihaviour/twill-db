@@ -29,10 +29,15 @@ use twill_storage::{
 };
 
 const TTL: Duration = Duration::from_millis(400);
+/// A TTL no test run can outlast: tests that must *not* see an expiry use it,
+/// so a stall under parallel load can never turn a live lease into a lapsed one
+/// (the assertions then check the mechanism — release vs. expiry vs. timeout —
+/// not a wall-clock window).
+const LONG_TTL: Duration = Duration::from_secs(60);
 
 type Factory = Arc<dyn Fn() -> Box<dyn Storage> + Send + Sync>;
 
-fn file_factory(tag: &str) -> Factory {
+fn file_factory(tag: &str, ttl: Duration) -> Factory {
     static N: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "twill-handoff-{tag}-{}-{}",
@@ -42,23 +47,41 @@ fn file_factory(tag: &str) -> Factory {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let url = format!("file://{}", dir.join("ledger.db").display());
-    Arc::new(move || Box::new(LocalFileStorage::open(&url).unwrap().with_lease_ttl(TTL)))
+    Arc::new(move || Box::new(LocalFileStorage::open(&url).unwrap().with_lease_ttl(ttl)))
 }
 
-fn mem_factory() -> Factory {
+fn mem_factory(ttl: Duration) -> Factory {
     let store: Arc<MemObjectStore> = Arc::new(MemObjectStore::new());
     Arc::new(move || {
         Box::new(
             ObjectStorage::with_store(store.clone(), "db/ledger/", ObjectConfig::default())
                 .unwrap()
-                .with_lease_ttl(TTL),
+                .with_lease_ttl(ttl),
         )
     })
 }
 
 fn both(tag: &str) -> Vec<(&'static str, Factory)> {
-    vec![("file", file_factory(tag)), ("object", mem_factory())]
+    both_ttl(tag, TTL)
 }
+
+fn both_ttl(tag: &str, ttl: Duration) -> Vec<(&'static str, Factory)> {
+    vec![
+        ("file", file_factory(tag, ttl)),
+        ("object", mem_factory(ttl)),
+    ]
+}
+
+/// The durable lease's wall-clock expiry as another handle sees it.
+fn expires_at(s: &dyn Storage) -> u64 {
+    block_on(s.fence_status())
+        .unwrap()
+        .map_or(0, |l| l.expires_at_ms)
+}
+
+/// Clock slack between the lease stamp (wall clock) and the renewal deadline
+/// (monotonic clock) taken microseconds apart.
+const SLACK_MS: u64 = 5;
 
 fn opts(mode: LeaseMode, wait_ms: u64) -> LeaseOptions {
     LeaseOptions {
@@ -162,7 +185,7 @@ fn takeover_under_a_commit_storm_loses_no_acked_write_and_fences_the_old_side() 
 
 #[test]
 fn drain_hands_off_to_a_waiting_instance_immediately() {
-    for (name, make) in both("drain") {
+    for (name, make) in both_ttl("drain", LONG_TTL) {
         let mut old = instance(&make, opts(LeaseMode::TakeOver, 0));
         setup(&mut old);
         old.exec("INSERT INTO ledger VALUES (1, 100)").unwrap();
@@ -175,18 +198,22 @@ fn drain_hands_off_to_a_waiting_instance_immediately() {
             (c, t.elapsed())
         });
 
-        // Keep the old lease alive by writing (lazy renewal), with an open
-        // transaction in flight when SIGTERM arrives.
+        // The old instance keeps writing; its lease (LONG_TTL) cannot lapse,
+        // so the waiter can only get in through the drain's release. An open
+        // transaction is in flight when SIGTERM arrives.
         for i in 2..6 {
             old.exec(&format!("INSERT INTO ledger VALUES ({i}, 100)"))
                 .unwrap();
-            std::thread::sleep(TTL / 4);
+            std::thread::sleep(Duration::from_millis(50));
         }
+        assert!(
+            !waiter.is_finished(),
+            "{name}: the waiter waits for a live holder"
+        );
         let mut tx = old.share();
         tx.exec("BEGIN").unwrap();
         tx.exec("INSERT INTO ledger VALUES (99, 1)").unwrap();
 
-        let drained_at = Instant::now();
         old.drain().unwrap();
         assert_eq!(old.writer_state(), WriterState::Draining, "{name}");
 
@@ -200,14 +227,11 @@ fn drain_hands_off_to_a_waiting_instance_immediately() {
         assert_eq!(ids(&mut old).len(), 5, "{name}");
 
         let (mut new, waited) = waiter.join().unwrap();
-        let handoff = drained_at.elapsed();
+        // Neither expiry (LONG_TTL) nor the wait bound (30 s) can have let it
+        // in this early: the release did.
         assert!(
-            waited >= TTL / 2,
-            "{name}: the waiter really waited for the live holder ({waited:?})"
-        );
-        assert!(
-            handoff < TTL,
-            "{name}: release hands off well inside the TTL ({handoff:?})"
+            waited < Duration::from_secs(25),
+            "{name}: handed off by the release, not by expiry/timeout ({waited:?})"
         );
         assert_eq!(ids(&mut new), (1..6).collect(), "{name}: all acked rows");
         new.exec("INSERT INTO ledger VALUES (6, 100)").unwrap();
@@ -226,9 +250,13 @@ fn crashed_holder_blocks_a_waiter_for_at_most_the_ttl() {
         let t = Instant::now();
         let mut new = instance(&make, opts(LeaseMode::Wait, 30_000));
         let waited = t.elapsed();
+        // The holder never released, and the wait bound is 30 s: getting in
+        // well before that proves the lease *expired* (after one TTL). The
+        // exact TTL bound itself is checked deterministically at the storage
+        // level (the stamped expiry); here only the mechanism is asserted.
         assert!(
-            waited <= TTL + Duration::from_millis(250),
-            "{name}: crash expiry bounded by the TTL, waited {waited:?}"
+            waited < Duration::from_secs(25),
+            "{name}: acquired by expiry, not by the wait timeout ({waited:?})"
         );
         assert_eq!(ids(&mut new), BTreeSet::from([1]), "{name}");
         new.exec("INSERT INTO ledger VALUES (2, 5)").unwrap();
@@ -237,31 +265,17 @@ fn crashed_holder_blocks_a_waiter_for_at_most_the_ttl() {
 
 #[test]
 fn bounded_wait_takes_over_a_live_holder_that_never_releases() {
-    for (name, make) in both("timeout") {
+    for (name, make) in both_ttl("timeout", LONG_TTL) {
+        // A stuck-but-alive old instance: its lease (LONG_TTL) stays live for
+        // the whole test, so only the wait bound can let the new one in.
         let mut old = instance(&make, opts(LeaseMode::TakeOver, 0));
         setup(&mut old);
-        // Keep renewing from a side thread (a stuck-but-alive old instance).
-        let stop = Arc::new(AtomicBool::new(false));
-        let hb = {
-            let c = old.share();
-            let stop = stop.clone();
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    if c.renew_lease().is_err() {
-                        break;
-                    }
-                    std::thread::sleep(TTL / 4);
-                }
-            })
-        };
         let t = Instant::now();
         let mut new = instance(&make, opts(LeaseMode::Wait, 250));
         let waited = t.elapsed();
-        stop.store(true, Ordering::Relaxed);
-        hb.join().unwrap();
         assert!(
-            waited >= Duration::from_millis(250) && waited < Duration::from_millis(250) + TTL,
-            "{name}: waited the configured bound, then took over ({waited:?})"
+            waited >= Duration::from_millis(250),
+            "{name}: waited the configured bound before taking over ({waited:?})"
         );
         new.exec("INSERT INTO ledger VALUES (1, 1)").unwrap();
         let e = old.exec("INSERT INTO ledger VALUES (2, 1)").unwrap_err();
@@ -272,7 +286,7 @@ fn bounded_wait_takes_over_a_live_holder_that_never_releases() {
 
 #[test]
 fn fail_policy_reports_a_live_holder_as_retryable() {
-    for (name, make) in both("fail") {
+    for (name, make) in both_ttl("fail", LONG_TTL) {
         let mut old = instance(&make, opts(LeaseMode::TakeOver, 0));
         setup(&mut old);
         let err = Connection::open_with_storage(make(), &opts(LeaseMode::Fail, 0))
@@ -295,32 +309,46 @@ fn fail_policy_reports_a_live_holder_as_retryable() {
 
 #[test]
 fn lazy_renewal_keeps_a_busy_writer_live_without_a_thread() {
+    // The contract, checked per write rather than at arbitrary instants (a
+    // stall under load can legitimately let a lease lapse *between* writes):
+    // a write that starts with less than half the TTL left re-stamps the
+    // lease first, so after every write the durable expiry is at least
+    // `write start + TTL/2`; after a lapse, at least `write start + TTL`.
+    let half = TTL.as_millis() as u64 / 2;
     for (name, make) in both("renew") {
         let mut w = instance(&make, opts(LeaseMode::TakeOver, 0));
         setup(&mut w);
         let observer = make();
-        let live = |s: &dyn Storage| {
-            block_on(s.fence_status())
-                .unwrap()
-                .map(|l| l.is_live(now_ms()))
-                .unwrap_or(false)
-        };
-        // Write steadily for 3×TTL: the lease never lapses.
         let start = Instant::now();
         let mut id = 0;
         while start.elapsed() < TTL * 3 {
             id += 1;
+            let began = now_ms();
             w.exec(&format!("INSERT INTO ledger VALUES ({id}, 1)"))
                 .unwrap();
-            assert!(live(observer.as_ref()), "{name}: busy writer stays live");
+            let exp = expires_at(observer.as_ref());
+            assert!(
+                exp + SLACK_MS >= began + half,
+                "{name}: write {id} left the lease with < TTL/2 ({exp} vs start {began})"
+            );
             std::thread::sleep(TTL / 8);
         }
-        // Idle past the TTL: the lease lapses (a waiter could now take over)...
+        // Idle past the TTL with no write: nothing re-stamps the lease, so it
+        // lapses (a waiter could now take over)...
+        let idle_from = now_ms();
         std::thread::sleep(TTL + Duration::from_millis(50));
-        assert!(!live(observer.as_ref()), "{name}: idle lease lapses");
-        // ...but with no contender the next write re-stamps it, unfenced.
+        assert!(expires_at(observer.as_ref()) <= idle_from + TTL.as_millis() as u64);
+        assert!(
+            expires_at(observer.as_ref()) < now_ms(),
+            "{name}: idle lease lapses"
+        );
+        // ...and with no contender the next write re-stamps it, unfenced.
+        let began = now_ms();
         w.exec("INSERT INTO ledger VALUES (-1, 1)").unwrap();
-        assert!(live(observer.as_ref()), "{name}: write re-stamps the lease");
+        assert!(
+            expires_at(observer.as_ref()) + SLACK_MS >= began + TTL.as_millis() as u64,
+            "{name}: write re-stamps a lapsed lease for a full TTL"
+        );
         assert_eq!(w.writer_state(), WriterState::Writer, "{name}");
     }
 }
