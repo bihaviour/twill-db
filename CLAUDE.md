@@ -59,6 +59,18 @@ because the storage seam never moves. See the per-phase implementation maps unde
 SQL gap map in `pages/specs/16-sql-compatibility.html`, and the RLS design in
 `pages/specs/17-row-level-security.html` for the deliberate scope decisions.
 
+**Production readiness (epic #132)** followed, as independently-merged sub-issues
+over the same seam: read-only snapshot opens (`?mode=ro`, #142), exact `NUMERIC`
+(`decimal.rs`, #135), transactional DDL (`ddl.rs`, #136), window functions
+(`window.rs`, #138), enforced foreign keys (`fk.rs`, #133), secondary B-tree
+indexes (`btree.rs`, #134), native date/time types (`temporal.rs`, #137),
+physical erasure + history retention (`purge_history`, #139 —
+`STORAGE_TRAIT_VERSION` 4), logical dump/restore portable to stock PostgreSQL
+(`twilldb dump`/`restore`/`db checksum`, #140), and the Cloud Run lease-handoff
+profile (drain / renew / `fence_status` / `ENGINE_ERR_FENCED`, #141 —
+`STORAGE_TRAIT_VERSION` 5, `ENGINE_ABI_VERSION` 4). Status and the `gs://` go-live
+caveat (no native GCS client yet) are tracked in `pages/specs/13-roadmap.html#production-readiness`.
+
 ## Layout
 
 ```
@@ -126,6 +138,9 @@ cargo run -p twilldb-cli --features manage -- branch create file://./app.db x  #
 cargo run -p twilldb-cli --features manage -- schema dump file://./app.db      # reconstructed CREATE TABLE DDL from catalog()
 cargo run -p twilldb-cli --features manage -- db reset file://./app.db --force # drop -> re-migrate -> seed (safe-by-default)
 cargo run -p twilldb-cli --features manage -- serve file://./app.db            # run the engine behind pgwire (wraps engine-server)
+cargo run -p twilldb-cli --features manage -- dump gs://b/app --out gs://backups/app.sql --verify  # logical backup (#140): schema+data from a read-only snapshot, no lease
+cargo run -p twilldb-cli --features manage -- restore file://./new.db app.sql  # one-txn restore into a fresh db + checksum verify
+cargo run -p twilldb-cli --features manage -- db checksum file://./app.db     # per-table rows + type-aware digest (also stock Postgres over postgres://)
 cargo run -p twilldb-cli --features manage -- sql postgres://u@host:5432/app "SELECT 1"  # same commands over the wire (Milestone 3)
 cargo test -p twilldb-cli --features manage   # management tests (cargo build -p twilldb-cli stays lean — the gate)
 
@@ -183,7 +198,10 @@ state machine + commit durability). Supporting modules: `store.rs` (MVCC row
 versions + visibility, plus the vector-index registry), `wal.rs` (engine-owned WAL
 op encoding), `db.rs` (shared `Database` + cross-handle registry + WAL replay),
 `group_commit.rs` (coalesces concurrent commits into one durable append — the W1
-lever), `catalog.rs`, `value.rs`, `vector.rs` (Phase 5: the HNSW access method).
+lever), `catalog.rs`, `value.rs`, `vector.rs` (Phase 5: the HNSW access method),
+`btree.rs` (#134: secondary B-tree indexes — composite/expression/partial/unique,
+PK/UNIQUE backing, the single-table index planner; derived from the rows like
+HNSW, never a visibility authority — see `pages/specs/02-engine-core.html#btree-indexes`).
 
 - **MVCC / snapshot isolation.** Every row version is stamped `create_lsn` /
   `delete_lsn`; readers capture a snapshot LSN and filter by visibility
@@ -268,8 +286,12 @@ These are deliberate, not omissions — don't "fix" them without checking the ro
   `json_agg`/`json_build_object` (single-table). The engine also tracks
   **foreign-key metadata** (parsed from inline `REFERENCES` / table-level
   `FOREIGN KEY`, persisted in the `CreateTable` WAL op, exposed via
-  `Connection::catalog`); it is metadata only — the engine does not enforce
-  referential integrity in this phase. The PostgREST-specific glue (version
+  `Connection::catalog`). Since #133 the engine **enforces** them
+  (`crates/engine/src/fk.rs`, a post-statement phase hooked from `conn.rs`):
+  MATCH SIMPLE, composite keys, `ON DELETE`/`ON UPDATE` `NO ACTION`/`RESTRICT`/
+  `CASCADE`/`SET NULL`/`SET DEFAULT`; cascaded effects are ordinary logged row
+  ops (replay never re-runs actions); actions persist in an additive trailing
+  `CreateTable` section + `AddForeignKey`/`DropConstraint` WAL ops. The PostgREST-specific glue (version
   probe, binary catalog reflection — tables *and* FK relationships — and
   data-path rewriting of PostgREST's fixed `pgrst_source` query templates —
   GET/POST/PATCH/DELETE *and* FK-embedding reads — into engine-runnable SQL)
@@ -292,7 +314,10 @@ These are deliberate, not omissions — don't "fix" them without checking the ro
   under `pages/docs/`.
 - Storage-trait changes must keep all C1–C8 conformance tests green (and the
   Phase-4 branching battery, `crates/storage/tests/branching.rs`) and bump
-  `STORAGE_TRAIT_VERSION` per the trait's versioning policy (currently `3`).
+  `STORAGE_TRAIT_VERSION` per the trait's versioning policy (currently `5` — v4 is
+  #139 physical erasure: `purge_history` / `scan_for_bytes` / retention marks, gated
+  by conformance C9 and the purge crash sweep in `crates/storage/tests/crash_safety.rs`;
+  v5 is #141's `fence_status` lease liveness surface).
 - Engine-behaviour or ABI changes: update `engine.h`, the Rust FFI tests
   (`crates/engine/tests/ffi.rs`), and re-run `bun test` against a fresh release build.
 

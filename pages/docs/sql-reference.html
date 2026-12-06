@@ -34,8 +34,9 @@
 <tr><td><code>CREATE TABLE</code></td><td>Define a table</td><td>Transactional — rolls back with the transaction (<a href="#transactional-ddl">details</a>)</td></tr>
 <tr><td><code>ALTER TABLE</code></td><td>Add/drop/rename a column, rename a table</td><td>Transactional — rolls back with the transaction (<a href="#transactional-ddl">details</a>)</td></tr>
 <tr><td><code>DROP TABLE</code></td><td>Remove a table</td><td>Transactional — rolls back with the transaction (<a href="#transactional-ddl">details</a>)</td></tr>
+<tr><td><code>CREATE [UNIQUE] INDEX</code></td><td>Build a B-tree index (composite, expression, partial)</td><td>Transactional — see <a href="#create-index">CREATE INDEX</a></td></tr>
 <tr><td><code>CREATE INDEX … USING hnsw</code></td><td>Build a vector index</td><td>Transactional — see <a href="#vector-search">Vector search</a></td></tr>
-<tr><td><code>DROP INDEX</code></td><td>Remove a vector index</td><td>Transactional</td></tr>
+<tr><td><code>DROP INDEX</code></td><td>Remove a B-tree or vector index</td><td>Transactional</td></tr>
 <tr><td><code>INSERT</code></td><td>Add rows</td><td>Fully transactional</td></tr>
 <tr><td><code>UPDATE</code></td><td>Modify rows</td><td>Fully transactional</td></tr>
 <tr><td><code>DELETE</code></td><td>Remove rows</td><td>Fully transactional</td></tr>
@@ -90,10 +91,42 @@ CREATE TABLE membership (
 <tr><td><code>DEFAULT expr</code></td><td>Fills an omitted column or a <code>DEFAULT</code> value cell</td></tr>
 <tr><td><code>CHECK (expr)</code> (column or table)</td><td>Row rejected when the predicate is false (NULL passes)</td></tr>
 <tr><td><code>AUTOINCREMENT</code> / <code>SERIAL</code></td><td>Fills an omitted integer column from a monotonic per-table counter</td></tr>
-<tr><td><code>REFERENCES</code> / <code>FOREIGN KEY</code></td><td>Tracked as metadata (reflected to clients); not enforced this phase</td></tr>
+<tr><td><code>REFERENCES</code> / <code>FOREIGN KEY</code></td><td>Enforced (single or composite, MATCH SIMPLE) with <code>ON DELETE</code> / <code>ON UPDATE</code> actions — see <a href="#foreign-keys">Foreign keys</a></td></tr>
 </tbody>
 </table>
 </div>
+
+<h3 id="foreign-keys">Foreign keys</h3>
+<p>A foreign key makes every non-NULL value of the referencing column(s) match a row of the referenced table. Declare it inline or table-level; the referenced columns default to the referenced table's primary key and must be its primary key or a <code>UNIQUE</code> set.</p>
+<pre data-lang="sql"><code>CREATE TABLE invoice (id INTEGER PRIMARY KEY, total INTEGER);
+CREATE TABLE payment (
+  id INTEGER PRIMARY KEY,
+  invoice_id INTEGER NOT NULL REFERENCES invoice (id) ON DELETE CASCADE
+);
+CREATE TABLE entry (
+  id INTEGER PRIMARY KEY, org INTEGER, num INTEGER,
+  CONSTRAINT entry_account_fk FOREIGN KEY (org, num)
+    REFERENCES account (org, num) ON UPDATE CASCADE ON DELETE RESTRICT
+);</code></pre>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Action (<code>ON DELETE</code> / <code>ON UPDATE</code>)</th><th>What happens to referencing rows when the referenced key is deleted / changed</th></tr></thead>
+<tbody>
+<tr><td><code>NO ACTION</code> (default)</td><td>The statement fails if a referencing row still points at a key that no longer exists at the end of the statement</td></tr>
+<tr><td><code>RESTRICT</code></td><td>Same as <code>NO ACTION</code> (constraints are never deferred, so the two coincide)</td></tr>
+<tr><td><code>CASCADE</code></td><td>Deleted with the parent / re-keyed to the parent's new key — recursively (<code>a → b → c</code>, self-references)</td></tr>
+<tr><td><code>SET NULL</code></td><td>All referencing columns set to NULL (fails if one is <code>NOT NULL</code>)</td></tr>
+<tr><td><code>SET DEFAULT</code></td><td>Referencing columns set to their <code>DEFAULT</code>, which must itself reference an existing row</td></tr>
+</tbody>
+</table>
+</div>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> expect a violating <code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code> to fail with <code>ENGINE_ERR_CONSTRAINT</code> — SQLSTATE <code>23503</code> over pgwire, with Postgres' message (<code>insert or update on table "payment" violates foreign key constraint "payment_invoice_id_fkey": Key (invoice_id)=(9) is not present in table "invoice".</code>). The whole statement is undone, including any cascaded effects; inside a transaction, earlier statements are kept.</li>
+<li><span class="req-tag must">MUST</span> know that checks run at the end of each statement: a multi-row insert may list a child before its parent, and a statement may delete a whole self-referencing chain.</li>
+<li><span class="req-tag should">SHOULD</span> retry on <code>ENGINE_ERR_CONFLICT</code> (40001): under snapshot isolation, inserting a child of a parent another transaction is deleting (or deleting a parent another transaction just referenced) is a serialization conflict, so the two can never both commit.</li>
+<li><span class="req-tag may">MAY</span> write <code>MATCH SIMPLE</code> and <code>NOT DEFERRABLE</code> / <code>INITIALLY IMMEDIATE</code>; <code>MATCH FULL</code>/<code>PARTIAL</code> and <code>DEFERRABLE</code> are rejected as not supported. Any NULL in the referencing columns means the row is not checked (MATCH SIMPLE).</li>
+<li><span class="req-tag may">MAY</span> rely on enforcement being in effect for databases created before it existed: their foreign keys default to <code>NO ACTION</code> and are enforced for new writes. Existing orphans are not retro-validated (and an update that leaves a row's key unchanged does not re-check it); <code>ALTER TABLE … ADD FOREIGN KEY</code> does validate every existing row.</li>
+</ul>
 <ul class="reqs">
 <li><span class="req-tag may">MAY</span> omit a column's type name — an untyped column defaults to <code>TEXT</code> affinity.</li>
 <li><span class="req-tag may">MAY</span> write a parenthesised size such as <code>VARCHAR(64)</code> — parsed and ignored; only the storage class matters.</li>
@@ -104,18 +137,38 @@ CREATE TABLE membership (
 <pre data-lang="sql"><code>ALTER TABLE notes ADD COLUMN pinned INTEGER DEFAULT 0;
 ALTER TABLE notes DROP COLUMN data;
 ALTER TABLE notes RENAME COLUMN title TO heading;
-ALTER TABLE notes RENAME TO memos;</code></pre>
+ALTER TABLE notes RENAME TO memos;
+ALTER TABLE payment ADD CONSTRAINT payment_invoice_fk
+  FOREIGN KEY (invoice_id) REFERENCES invoice (id) ON DELETE CASCADE;
+ALTER TABLE payment DROP CONSTRAINT payment_invoice_fk;</code></pre>
+<p><code>ADD [CONSTRAINT name] FOREIGN KEY</code> validates every existing row before it is accepted (and <code>ADD COLUMN … REFERENCES t</code> adds the constraint too); <code>DROP CONSTRAINT [IF EXISTS] name</code> drops a foreign key (other constraints cannot be added or dropped after <code>CREATE TABLE</code>). Renaming a table or column keeps the foreign keys that involve it pointing at the right place; <code>RENAME TO</code> an existing table or view fails (<code>42P07</code>). Dropping a column another table references fails (<code>2BP01</code>); dropping a column of the table's own foreign key drops that constraint with it.</p>
 
 <h3>DROP TABLE</h3>
-<p>Remove a table. <code>IF EXISTS</code> suppresses the error when the table is absent.</p>
+<p>Remove a table. <code>IF EXISTS</code> suppresses the error when the table is absent. A table that other tables reference by foreign key cannot be dropped (<code>2BP01</code>) unless <code>CASCADE</code> is given, which drops those foreign-key constraints (the referencing tables and their rows stay).</p>
 <pre data-lang="sql"><code>DROP TABLE notes;
-DROP TABLE IF EXISTS notes;</code></pre>
+DROP TABLE IF EXISTS notes;
+DROP TABLE invoice CASCADE;</code></pre>
+
+<h3 id="create-index">CREATE INDEX (B-tree)</h3>
+<p>Secondary B-tree indexes keep <code>WHERE project_id = ?</code>, range filters, <code>ORDER BY … LIMIT</code> and case-insensitive uniqueness fast as tables grow. <code>USING btree</code> is the default; keys are columns or parenthesized expressions, each optionally <code>ASC</code>/<code>DESC</code> and <code>NULLS FIRST</code>/<code>LAST</code>; a trailing <code>WHERE</code> makes a partial index. The name may be omitted (<code>&lt;table&gt;_&lt;cols&gt;_idx</code> is generated).</p>
+<pre data-lang="sql"><code>CREATE INDEX tasks_project ON tasks (project_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS tags_org_name ON tags (org_id, (lower(name)));
+CREATE INDEX ON tasks (due_at) WHERE done = 0;          -- partial, auto-named tasks_due_at_idx
+DROP INDEX tasks_project;
+DROP INDEX IF EXISTS tasks_project;</code></pre>
+<ul class="reqs">
+<li><span class="req-tag must">MUST</span> use only immutable expressions in keys and predicates (no <code>now()</code>, <code>random()</code>, <code>auth.*()</code>, parameters, aggregates or subqueries) — the index is rebuilt from the rows on replay and must come out identical.</li>
+<li><span class="req-tag may">MAY</span> rely on <code>UNIQUE</code> indexes for enforcement: a duplicate key fails with <code>ENGINE_ERR_CONSTRAINT</code> (<code>UNIQUE constraint failed: …</code>, SQLSTATE <code>23505</code> over pgwire). NULL-containing keys never collide, and a partial unique index only constrains rows matching its predicate. Building a unique index over existing duplicates fails the same way. Upserts are checked against every unique key too (see <a href="#insert">INSERT</a>). A key another transaction is inserting concurrently fails with the retryable <code>ENGINE_ERR_CONFLICT</code>; retry the transaction.</li>
+<li><span class="req-tag may">MAY</span> expect the planner to use an index for <code>=</code>, <code>IN (…)</code>, <code>&lt;</code>/<code>&lt;=</code>/<code>&gt;</code>/<code>&gt;=</code>, <code>BETWEEN</code> and <code>IS NULL</code> on a key or a leading prefix of a composite key (equality on the leading parts, then one range), and for <code>ORDER BY &lt;key&gt; [DESC] LIMIT n</code> (scanned forwards or backwards, stopping after <code>n</code> rows). The same lookup finds the target rows of a single-table <code>UPDATE</code>/<code>DELETE</code>. An expression key matches when the query repeats the expression (<code>WHERE lower(name) = 'ada'</code>); a partial index is used only when the query repeats its predicate. <code>EXPLAIN</code> shows <code>Index Scan using &lt;index&gt; on &lt;table&gt; (…)</code> or <code>Seq Scan on &lt;table&gt;</code>.</li>
+<li><span class="req-tag may">MAY</span> assume every <code>PRIMARY KEY</code> and <code>UNIQUE</code> constraint is already index-backed (<code>&lt;table&gt;_pkey</code>, <code>&lt;table&gt;_&lt;cols&gt;_key</code>): those indexes appear in the index list, serve lookups, and cannot be dropped with <code>DROP INDEX</code>.</li>
+</ul>
+<p>Indexes are never a source of truth: an index lookup yields candidate rows that pass the same MVCC visibility, row-level-security and <code>WHERE</code> checks as a full scan, so results are identical — only faster. Index definitions are WAL-logged and the entries are rebuilt from the rows on open, so indexes roll back with their transaction, branch copy-on-write and survive scale-to-zero. Renaming a column or table carries the index along; dropping a column drops the indexes that use it. NULLs sort first in an <code>ASC</code> key by default (the engine's <code>ORDER BY</code> default), so a plain <code>ORDER BY col</code> can use the index. On a 100&nbsp;000-row table an indexed lookup is 2–4 orders of magnitude faster than a scan — see <a href="../specs/02-engine-core.html#btree-indexes">spec 02</a> for the benchmark.</p>
 </section>
 
 <section>
 <h2>Data manipulation (DML)</h2>
-<h3>INSERT</h3>
-<p>Insert one or more rows. The column list is optional; when given, values bind to those columns by position. Multiple parenthesised tuples insert several rows in one statement, and the row source may be a query (<code>INSERT … SELECT</code>). A clashing primary key is resolved by an explicit <code>ON CONFLICT</code> action or by SQLite's <code>OR IGNORE</code> / <code>OR REPLACE</code>. <code>RETURNING</code> projects the inserted rows back as a result set.</p>
+<h3 id="insert">INSERT</h3>
+<p>Insert one or more rows. The column list is optional; when given, values bind to those columns by position. Multiple parenthesised tuples insert several rows in one statement, and the row source may be a query (<code>INSERT … SELECT</code>). A clash on a unique key — the primary key, a <code>UNIQUE</code> constraint or a unique index — is resolved by an explicit <code>ON CONFLICT</code> action or by SQLite's <code>OR IGNORE</code> / <code>OR REPLACE</code>, with Postgres / SQLite semantics: <code>ON CONFLICT (cols)</code> or <code>ON CONFLICT ON CONSTRAINT name</code> arbitrates only that unique key (a clash on another unique key is still <code>23505</code>; a target matching no unique key is an error); <code>ON CONFLICT DO NOTHING</code> without a target, like <code>INSERT OR IGNORE</code>, skips a row that clashes on any unique key; <code>DO UPDATE</code> without a target keys on the primary key, and fails if the updated row would duplicate another unique key; <code>INSERT OR REPLACE</code> deletes every row the new one clashes with, then inserts it. <code>RETURNING</code> projects the inserted rows back as a result set.</p>
 <pre data-lang="sql"><code>INSERT INTO notes (id, title, body) VALUES (1, 'first', 'hello');
 
 INSERT INTO notes (id, title) VALUES (2, 'two'), (3, 'three');
@@ -210,6 +263,26 @@ SELECT name FROM authors WHERE id IN (SELECT author_id FROM books);
 
 SELECT n FROM a UNION SELECT n FROM b ORDER BY n;</code></pre>
 
+<h3>Window functions</h3>
+<p><code>f(…) OVER ([PARTITION BY …] [ORDER BY …] [frame])</code> computes a value per row from the other rows of its partition, without collapsing them. Supported: ranking <code>row_number()</code>, <code>rank()</code>, <code>dense_rank()</code>, <code>percent_rank()</code>, <code>cume_dist()</code>, <code>ntile(n)</code>; offset <code>lag(x[, n[, default]])</code>, <code>lead(…)</code>, <code>first_value(x)</code>, <code>last_value(x)</code>; and the aggregates <code>count</code>/<code>sum</code>/<code>avg</code>/<code>min</code>/<code>max</code> used as windows.</p>
+<ul class="reqs">
+<li><span class="req-tag may">MAY</span> rely on PostgreSQL's default frame: with an <code>ORDER BY</code> it is <code>RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW</code> (rows tied on the order keys are <em>peers</em> and share a value); without one it is the whole partition.</li>
+<li><span class="req-tag may">MAY</span> give an explicit <code>ROWS BETWEEN {UNBOUNDED PRECEDING | n PRECEDING | CURRENT ROW} AND {CURRENT ROW | n FOLLOWING | UNBOUNDED FOLLOWING}</code> frame, and name windows with <code>WINDOW w AS (…)</code> (use <code>OVER w</code>, or extend with <code>OVER (w ORDER BY …)</code>).</li>
+<li><span class="req-tag must">MUST</span> place window calls only in the select list or <code>ORDER BY</code>; in <code>WHERE</code>/<code>GROUP BY</code>/<code>HAVING</code> they fail with SQLSTATE <code>42P20</code>. To filter on one, wrap the query in a CTE or derived table.</li>
+<li><span class="req-tag may">MAY</span> window over grouped output — windows run after <code>GROUP BY</code>, so <code>rank() OVER (ORDER BY sum(x) DESC)</code> and <code>sum(sum(x)) OVER ()</code> work. <code>DISTINCT</code>, the outer <code>ORDER BY</code> and <code>LIMIT</code>/<code>OFFSET</code> apply after the windows.</li>
+<li><span class="req-tag must-not">MUST NOT</span> use <code>RANGE</code> frames with value offsets, <code>GROUPS</code> frames, <code>EXCLUDE</code>, or <code>DISTINCT</code> inside a window aggregate (<code>0A000</code>).</li>
+</ul>
+<pre data-lang="sql"><code>-- running balance per account
+SELECT account, ts, amount,
+       sum(amount) OVER (PARTITION BY account ORDER BY ts, id) AS balance
+FROM ledger ORDER BY account, ts, id;
+
+-- top post per author
+WITH ranked AS (
+  SELECT author_id, id, row_number() OVER (PARTITION BY author_id ORDER BY score DESC) AS rn
+  FROM posts)
+SELECT author_id, id FROM ranked WHERE rn = 1;</code></pre>
+
 <h3>ORDER BY, LIMIT and OFFSET</h3>
 <ul class="reqs">
 <li><span class="req-tag may">MAY</span> sort by one or more expressions, each independently <code>ASC</code> (default) or <code>DESC</code>, with optional <code>NULLS FIRST</code> / <code>NULLS LAST</code>; an <code>ORDER BY</code> key may name a select-list alias.</li>
@@ -249,15 +322,15 @@ SELECT n FROM a UNION SELECT n FROM b ORDER BY n;</code></pre>
 <tr><td>Null / conditional</td><td><code>coalesce(...)</code>, <code>nullif(a, b)</code>, <code>ifnull(a, b)</code>, <code>iif(c, a, b)</code>, <code>greatest(...)</code>, <code>least(...)</code></td></tr>
 <tr><td>String</td><td><code>lower</code>, <code>upper</code>, <code>trim</code>/<code>btrim</code>/<code>ltrim</code>/<code>rtrim</code>, <code>length</code>/<code>char_length</code>, <code>concat</code>, <code>substr</code>/<code>substring</code>, <code>replace</code>, <code>instr</code>/<code>strpos</code>, <code>repeat</code>, <code>reverse</code>, <code>left</code>/<code>right</code>, <code>lpad</code>/<code>rpad</code></td></tr>
 <tr><td>Numeric</td><td><code>abs</code>, <code>round(x[, n])</code>, <code>ceil</code>/<code>floor</code>, <code>sqrt</code>, <code>power</code>/<code>pow</code>, <code>mod</code>, <code>sign</code>, <code>trunc</code>, <code>exp</code>, <code>ln</code>, <code>log</code>, <code>pi</code></td></tr>
-<tr><td>Date / time</td><td><code>now</code>/<code>current_timestamp</code>, <code>current_date</code>, <code>current_time</code>, <code>date</code>, <code>time</code>, <code>datetime</code>, <code>date_trunc(unit, ts)</code>, <code>extract(field FROM ts)</code>, <code>strftime(fmt, ts)</code>, <code>unixepoch</code></td></tr>
+<tr><td>Date / time</td><td><code>now</code>/<code>current_timestamp</code>, <code>current_date</code>, <code>current_time</code>, <code>localtimestamp</code>, <code>clock_timestamp</code>, <code>date_trunc(unit, ts[, zone])</code>, <code>extract(field FROM ts)</code>, <code>date_part</code>, <code>ts AT TIME ZONE zone</code>, <code>make_interval</code>/<code>make_date</code>/<code>make_time</code>/<code>make_timestamp[tz]</code>, <code>to_timestamp(epoch)</code>, <code>age</code>, <code>justify_days/hours/interval</code>, <code>isfinite</code> — see <a href="#date-time">Dates &amp; times</a>. The text/epoch helpers <code>date</code>, <code>time</code>, <code>datetime</code>, <code>strftime(fmt, ts)</code>, <code>unixepoch</code> remain.</td></tr>
 <tr><td>UUID / misc</td><td><code>gen_random_uuid</code>, <code>random</code>, <code>typeof</code>, <code>hex</code></td></tr>
 <tr><td>JSON</td><td><code>-&gt;</code>, <code>-&gt;&gt;</code>, <code>json_extract(json, '$.path')</code>, <code>json_array</code>, <code>to_json</code>, <code>json_build_object(k, v, ...)</code>, and the <code>json_agg</code> aggregate</td></tr>
 </tbody>
 </table>
 </div>
 <div class="callout note">
-<p class="callout-title">JSON and time are text</p>
-<p>The engine has no native <code>json</code> or temporal type. JSON functions parse and produce JSON-encoded <em>text</em> (the <code>-&gt;</code>/<code>-&gt;&gt;</code> accessors navigate it); timestamps are ISO-8601 <code>Text</code> or epoch <code>Integer</code>, all UTC. Non-deterministic functions (<code>now()</code>, <code>random()</code>, <code>gen_random_uuid()</code>) are evaluated once at execution, so the concrete value stored is exactly what replay reproduces.</p>
+<p class="callout-title">JSON is text; time is native</p>
+<p>The engine has no native <code>json</code> type: JSON functions parse and produce JSON-encoded <em>text</em> (the <code>-&gt;</code>/<code>-&gt;&gt;</code> accessors navigate it). Dates and times have native types (<a href="#date-time">below</a>); the older text/epoch helpers (<code>date()</code>, <code>datetime()</code>, <code>strftime()</code>, <code>unixepoch()</code>, and <code>date_trunc</code>/<code>extract</code> on a text or integer argument) keep their UTC text/epoch behaviour. Non-deterministic functions (<code>now()</code>, <code>random()</code>, <code>gen_random_uuid()</code>) are evaluated once at execution, so the concrete value stored is exactly what replay reproduces.</p>
 </div>
 
 <h3>Operators</h3>
@@ -272,7 +345,7 @@ SELECT n FROM a UNION SELECT n FROM b ORDER BY n;</code></pre>
 <tr><td>Comparison</td><td><code>=</code>, <code>&lt;&gt;</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code></td><td><code>&lt;&gt;</code> and <code>!=</code> are both inequality</td></tr>
 <tr><td>Null test</td><td><code>IS NULL</code>, <code>IS NOT NULL</code></td><td></td></tr>
 <tr><td>Membership / range</td><td><code>IN (…)</code>, <code>NOT IN (…)</code>, <code>BETWEEN … AND …</code>, <code>NOT BETWEEN …</code></td><td>Three-valued logic over a value list / range</td></tr>
-<tr><td>Pattern</td><td><code>LIKE</code>, <code>NOT LIKE</code>, <code>ILIKE</code>, <code>… ESCAPE c</code></td><td><code>LIKE</code> is case-sensitive, <code>ILIKE</code> folds ASCII case; <code>ESCAPE</code> sets the escape char</td></tr>
+<tr><td>Pattern</td><td><code>LIKE</code>, <code>NOT LIKE</code>, <code>ILIKE</code>, <code>NOT ILIKE</code>, <code>… ESCAPE c</code></td><td><code>LIKE</code> is case-sensitive, <code>ILIKE</code> folds ASCII case; <code>ESCAPE</code> sets the escape char</td></tr>
 <tr><td>Vector distance</td><td><code>&lt;-&gt;</code>, <code>&lt;=&gt;</code>, <code>&lt;#&gt;</code></td><td>L2 / cosine / inner-product distance — see <a href="#vector-search">Vector search</a></td></tr>
 <tr><td>Concatenation</td><td><code>||</code></td><td>String concat (NULL-propagating); binds looser than <code>+</code></td></tr>
 <tr><td>Additive</td><td><code>+</code>, <code>-</code></td><td></td></tr>
@@ -293,24 +366,111 @@ SELECT n FROM a UNION SELECT n FROM b ORDER BY n;</code></pre>
 
 <section>
 <h2>Types and storage classes</h2>
-<p>Every value belongs to one of six storage classes. A declared column type maps to a storage class by affinity (the same keyword rules SQLite uses), and values are lightly coerced toward the column's class where lossless.</p>
+<p>Every value belongs to one of seven storage classes or one of five native date/time types. A declared column type maps to a storage class by affinity (the same keyword rules SQLite uses), and values are lightly coerced toward the column's class where lossless.</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Storage class</th><th>Holds</th><th>Declared types that map to it</th></tr></thead>
 <tbody>
 <tr><td><code>NULL</code></td><td>The absence of a value</td><td>—</td></tr>
 <tr><td><code>INTEGER</code></td><td>64-bit signed integer</td><td>Any type name containing <code>INT</code></td></tr>
-<tr><td><code>REAL</code></td><td>64-bit floating point</td><td><code>REAL</code>, <code>FLOA…</code>, <code>DOUB…</code>, <code>NUMERIC</code>, <code>DEC…</code></td></tr>
+<tr><td><code>REAL</code></td><td>64-bit floating point</td><td><code>REAL</code>, <code>FLOA…</code>, <code>DOUB…</code></td></tr>
+<tr><td><code>NUMERIC</code></td><td>Exact decimal (arbitrary precision)</td><td><code>NUMERIC</code>, <code>NUMERIC(p)</code>, <code>NUMERIC(p,s)</code>, <code>DECIMAL…</code>, <code>DEC…</code> — see <a href="#exact-numeric">Exact numerics</a></td></tr>
 <tr><td><code>TEXT</code></td><td>UTF-8 string</td><td><code>CHAR…</code>, <code>TEXT</code>, <code>CLOB</code>, <code>STRING</code>; also the default for an unknown or omitted type</td></tr>
 <tr><td><code>BLOB</code></td><td>Raw bytes</td><td><code>BLOB</code>, <code>BYTEA</code></td></tr>
 <tr><td><code>VECTOR</code></td><td>Fixed-length <code>f32</code> array</td><td><code>VECTOR(N)</code> — dimension <code>N</code> required and validated on insert</td></tr>
+<tr><td><code>DATE</code></td><td>Calendar date</td><td><code>DATE</code> — see <a href="#date-time">Dates &amp; times</a></td></tr>
+<tr><td><code>TIME</code></td><td>Time of day (µs)</td><td><code>TIME</code>, <code>TIME WITHOUT TIME ZONE</code></td></tr>
+<tr><td><code>TIMESTAMP</code></td><td>Wall-clock date + time (µs), no zone</td><td><code>TIMESTAMP</code>, <code>TIMESTAMP WITHOUT TIME ZONE</code></td></tr>
+<tr><td><code>TIMESTAMPTZ</code></td><td>An absolute instant (µs, stored UTC)</td><td><code>TIMESTAMPTZ</code>, <code>TIMESTAMP WITH TIME ZONE</code></td></tr>
+<tr><td><code>INTERVAL</code></td><td>Months + days + µs</td><td><code>INTERVAL</code></td></tr>
 </tbody>
 </table>
 </div>
 <ul class="reqs">
 <li><span class="req-tag may">MAY</span> rely on light affinity: an <code>INTEGER</code> inserted into a <code>REAL</code> column becomes a real; a whole-number <code>REAL</code> in an <code>INTEGER</code> column becomes an integer.</li>
-<li><span class="req-tag must">MUST</span> read all values back as text across the C ABI — a <code>BLOB</code> renders as standard padded base64, and a SQL <code>NULL</code> comes back as a null pointer.</li>
+<li><span class="req-tag must">MUST</span> read all values back as text across the C ABI — a <code>BLOB</code> renders as standard padded base64, a <code>NUMERIC</code> as its exact decimal text (scale preserved), a date/time value in PostgreSQL's text form (<code>2024-01-31 03:00:00+00</code>), and a SQL <code>NULL</code> comes back as a null pointer.</li>
+<li><span class="req-tag must">MUST</span> spell date/time types exactly (<code>DATE</code>, <code>TIME</code>, <code>TIMESTAMP</code>, <code>TIMESTAMPTZ</code>, <code>INTERVAL</code>, with optional <code>WITH[OUT] TIME ZONE</code>): SQLite's <code>DATETIME</code> keeps <code>TEXT</code> affinity, exactly as before.</li>
 </ul>
+</section>
+
+<section id="exact-numeric">
+<h2>Exact numerics (NUMERIC / DECIMAL)</h2>
+<p><code>NUMERIC</code> and <code>DECIMAL</code> store <strong>exact</strong> decimals with PostgreSQL semantics — use them for money, rates, and anything written as <code>NUMERIC</code> in portable Postgres DDL. Values keep their scale (<code>1.50</code> stays <code>1.50</code>) and compare numerically (<code>1.5 = 1.50</code>).</p>
+<pre><code class="language-sql">CREATE TABLE invoice (id INTEGER PRIMARY KEY, total NUMERIC(12,2), tax_rate NUMERIC(5,4));
+INSERT INTO invoice VALUES (1, 19.995, 0.0825);   -- total is stored as 20.00
+SELECT total * (1 + tax_rate) FROM invoice;       -- 21.650000 (exact)
+SELECT 0.1 + 0.2 = 0.3;                           -- 1 (true)</code></pre>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Aspect</th><th>Behaviour</th></tr></thead>
+<tbody>
+<tr><td>Declaration</td><td><code>NUMERIC</code> is unconstrained; <code>NUMERIC(p,s)</code> takes precision 1–1000 and scale 0–<code>p</code>; <code>NUMERIC(p)</code> means scale 0.</td></tr>
+<tr><td>Storing / casting to <code>(p,s)</code></td><td>Rounds to <code>s</code> digits <strong>half away from zero</strong>, then fails with <code>numeric field overflow</code> (SQLSTATE <code>22003</code>) if more than <code>p − s</code> integer digits remain. Unparseable text is <code>invalid input syntax for type numeric</code> (<code>22P02</code>).</td></tr>
+<tr><td>Literals</td><td>A literal with a decimal point or exponent (<code>1.5</code>, <code>2.50</code>, <code>1e3</code>) and an integer beyond 64 bits are exact <code>NUMERIC</code>, as in Postgres. Inserted into a <code>REAL</code>/<code>INTEGER</code> column they still become floats/integers.</td></tr>
+<tr><td>Arithmetic</td><td><code>+ − * / %</code> and unary <code>−</code> are exact. <code>+</code>/<code>−</code> keep the larger scale, <code>*</code> adds scales, <code>/</code> uses Postgres' result-scale rule (at least 16 significant digits: <code>1/3.0</code> = <code>0.33333333333333333333</code>). Division by zero is an error (<code>22012</code>).</td></tr>
+<tr><td>Mixed types</td><td><code>integer ⊕ numeric</code> is <code>NUMERIC</code>; <code>numeric ⊕ real</code> is <code>REAL</code> (cast to <code>::numeric</code> to stay exact).</td></tr>
+<tr><td>Special values</td><td><code>'NaN'</code>, <code>'Infinity'</code>, <code>'-Infinity'</code> (case-insensitive; <code>inf</code> too) are <code>NUMERIC</code> values, as in Postgres 14+, and a non-finite <code>REAL</code> casts to them. <code>NaN = NaN</code> is true and <code>NaN</code> sorts above every other value; <code>Infinity − Infinity</code> and <code>0 * Infinity</code> are <code>NaN</code>; a finite value <code>/ Infinity</code> is <code>0</code>; <code>x / 0</code> is still <code>division by zero</code>. A <code>NUMERIC(p,s)</code> column accepts <code>NaN</code> but rejects an infinity (<code>numeric field overflow</code>, <code>22003</code>). Casting <code>NaN</code>/<code>Infinity</code> to an integer is an error.</td></tr>
+<tr><td>Functions &amp; aggregates</td><td><code>round(x[, n])</code>, <code>trunc(x[, n])</code>, <code>ceil</code>/<code>floor</code>, <code>abs</code>, <code>sign</code>, <code>mod</code> stay exact (and keep a special value); <code>sum</code>/<code>avg</code>/<code>min</code>/<code>max</code> over a <code>NUMERIC</code> are exact (<code>avg</code> follows the division rule). <code>sum</code> and <code>avg</code> over <strong>integers</strong> are exact <code>NUMERIC</code> too, as Postgres' <code>sum(bigint)</code>/<code>avg(integer)</code>: <code>sum</code> never overflows 64 bits and <code>avg(1, 2)</code> is <code>1.5000000000000000</code>. Over <code>REAL</code> they stay <code>REAL</code>.</td></tr>
+<tr><td>Casts</td><td><code>x::numeric</code>, <code>x::numeric(p,s)</code>, <code>CAST(x AS DECIMAL(p,s))</code>; <code>::int</code> rounds half away from zero; <code>::real</code> and <code>::text</code> convert. A float converts through its shortest round-trip text (<code>0.1::real::numeric</code> = <code>0.1</code>).</td></tr>
+<tr><td>Clients</td><td>Embedded clients (Bun, Node, PHP) receive the exact text — a string, never a lossy float. Bind exact values as strings. Over pgwire the column is <code>numeric</code> (OID 1700), so Bun.sql and node-postgres return strings; the binary format is Postgres' <code>numeric</code> layout, with the special sign words for <code>NaN</code>/<code>±Infinity</code>.</td></tr>
+</tbody>
+</table>
+</div>
+<div class="callout note">
+<p class="callout-title">Changed: <code>sum</code>/<code>avg</code> over integers</p>
+<p>Earlier releases returned <code>INTEGER</code> from <code>sum</code> over integers (wrapping past 64 bits) and <code>REAL</code> from <code>avg</code>. Both now return exact <code>NUMERIC</code>, matching Postgres for Twill's 64-bit <code>INTEGER</code>. A <code>sum</code> still renders the same digits (<code>60</code>); an <code>avg</code> renders at the division scale (<code>20.0000000000000000</code> instead of <code>20.0</code>), and over pgwire both columns are now <code>numeric</code> (OID 1700) rather than <code>int8</code>/<code>float8</code>. Integer arithmetic on the result follows: <code>sum(x) / 2</code> is a numeric division. Cast back where an integer or float is wanted: <code>sum(x)::integer</code>, <code>avg(x)::real</code>.</p>
+</div>
+<div class="callout note">
+<p class="callout-title">Tables created before exact numerics</p>
+<p>A database written by an older engine recorded <code>NUMERIC</code>/<code>DECIMAL</code> columns with <code>REAL</code> affinity. Those columns keep <code>REAL</code> behaviour after upgrade (their existing float values are left as-is); to make one exact, add a new <code>NUMERIC(p,s)</code> column, copy with <code>UPDATE t SET new_col = old_col</code>, and drop the old one.</p>
+</div>
+</section>
+
+<section id="date-time">
+<h2>Dates, times &amp; time zones</h2>
+<p><code>DATE</code>, <code>TIME</code>, <code>TIMESTAMP</code>, <code>TIMESTAMPTZ</code> and <code>INTERVAL</code> are native types with PostgreSQL's representation and semantics: a <code>timestamptz</code> is an absolute instant (stored as UTC microseconds), a <code>timestamp</code> a zone-less wall-clock value, and an <code>interval</code> keeps months, days and microseconds apart — so a month is a calendar month and a day is a calendar day even across a daylight-saving change.</p>
+<pre><code class="language-sql">CREATE TABLE task (id INTEGER PRIMARY KEY, due DATE, remind_at TIMESTAMPTZ, every INTERVAL);
+INSERT INTO task VALUES (1, '2024-01-31', '2024-01-31 09:00 Asia/Jakarta', '1 month');
+
+SELECT due + every FROM task;                         -- 2024-02-29 00:00:00 (month clamps)
+SELECT remind_at - INTERVAL '6 hours' FROM task;      -- 2024-01-30 20:00:00+00
+SELECT id FROM task WHERE due - 30 &lt; current_date;    -- "30 days before the due date"
+SET TIME ZONE 'Asia/Jakarta';
+SELECT remind_at FROM task;                           -- 2024-01-31 09:00:00+07
+SELECT remind_at AT TIME ZONE 'Europe/Amsterdam' FROM task;  -- 2024-01-31 03:00:00 (wall clock)
+SELECT date_trunc('day', remind_at, 'America/New_York') FROM task;</code></pre>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Aspect</th><th>Behaviour</th></tr></thead>
+<tbody>
+<tr><td>Input</td><td>ISO-8601 text: <code>'2024-01-31'</code>, <code>'2024-01-31 10:00'</code>, <code>'2024-01-31T10:00:00.5Z'</code>, offsets <code>+07</code>/<code>+0700</code>/<code>+07:00</code>, a trailing zone name (<code>'… America/New_York'</code>), and <code>infinity</code>, <code>-infinity</code>, <code>now</code>, <code>today</code>, <code>tomorrow</code>, <code>yesterday</code>, <code>epoch</code>. A <code>timestamptz</code> without an offset is read in the session zone; a <code>timestamp</code> ignores any offset (as in Postgres). Typed literals <code>DATE '…'</code>, <code>TIMESTAMPTZ '…'</code>, <code>INTERVAL '…'</code>, casts <code>'…'::date</code> / <code>CAST(… AS TIMESTAMP WITH TIME ZONE)</code>, and a plain string compared to / assigned into a date/time column all parse the same way. Bad text is <code>invalid input syntax for type …</code> (SQLSTATE <code>22007</code>); an impossible date is <code>date/time field value out of range</code> (<code>22008</code>).</td></tr>
+<tr><td>Intervals</td><td><code>'30 days'</code>, <code>'6 hours'</code>, <code>'1 mon 2 days 03:04:05'</code>, <code>'1.5 hours'</code>, <code>'2 weeks ago'</code>, <code>'1-2'</code> (year-month), ISO <code>'P1Y2M3DT4H'</code>, <code>INTERVAL '30' DAY</code>, and <code>make_interval(days =&gt; 30)</code>. Fractions cascade as in Postgres (<code>'1.5 months'</code> = <code>1 mon 15 days</code>).</td></tr>
+<tr><td>Output</td><td>PostgreSQL <code>DateStyle = ISO</code> / <code>IntervalStyle = postgres</code>: <code>2024-01-31</code>, <code>10:00:00</code>, <code>2024-01-31 10:00:00.5</code>, <code>2024-01-31 03:00:00+00</code> (rendered in the session zone), <code>1 year 2 mons 3 days 04:05:06</code> — so a logical dump loads into stock PostgreSQL.</td></tr>
+<tr><td>Arithmetic</td><td><code>date ± integer</code> → date; <code>date − date</code> → integer days; <code>date ± interval</code> and <code>date + time</code> → timestamp; <code>timestamp[tz] ± interval</code> → same type; <code>timestamp[tz] − timestamp[tz]</code> → interval (whole 24 h folded into days); <code>time ± interval</code> wraps; <code>interval ± interval</code>, <code>interval * n</code>, <code>interval / n</code>, unary <code>−</code>. Month arithmetic clamps the day (<code>'2024-01-31' + '1 month'</code> = <code>2024-02-29</code>). On a <code>timestamptz</code>, months and days apply on the session zone's calendar (so <code>+ '1 day'</code> across a DST change keeps the wall time) while hours are absolute. A string next to a timestamp is read as an interval.</td></tr>
+<tr><td>Comparison &amp; ordering</td><td><code>= &lt; &gt; BETWEEN IN</code>, <code>ORDER BY</code>, <code>GROUP BY</code>, <code>DISTINCT</code>, <code>min</code>/<code>max</code> and window functions (<code>lag</code>/<code>lead</code>, framed <code>min</code>/<code>max</code>) work natively. <code>date</code>/<code>timestamp</code>/<code>timestamptz</code> inter-compare (the zone-less side is read in the session zone); intervals compare by span (<code>'1 mon' = '30 days'</code>, as in Postgres).</td></tr>
+<tr><td>Session time zone</td><td><code>SET TIME ZONE 'Asia/Jakarta'</code>, <code>SET timezone = 'Europe/Amsterdam'</code> / <code>TO …</code>, <code>SET TIME ZONE 7</code> or <code>INTERVAL '+07:00'</code> (ISO offsets), <code>SET TIME ZONE LOCAL|DEFAULT</code> and <code>RESET timezone</code> (→ <code>UTC</code>, the default); <code>SHOW timezone</code>. Per connection; it governs <code>timestamptz</code> input without an offset, output, calendar arithmetic on <code>timestamptz</code>, <code>date_trunc</code>, <code>extract</code>, <code>current_date</code>. An unknown zone is rejected (<code>22023</code>).</td></tr>
+<tr><td><code>AT TIME ZONE</code></td><td><code>timestamptz AT TIME ZONE z</code> → the wall-clock <code>timestamp</code> in <code>z</code>; <code>timestamp AT TIME ZONE z</code> → the <code>timestamptz</code> that wall time denotes in <code>z</code> (a DST gap uses the pre-transition offset, an overlap the post-transition one — Postgres' rule). <code>z</code> is a zone name, an abbreviation (<code>EST</code>, <code>WIB</code>, …), a POSIX TZ string, or an <code>INTERVAL</code> offset.</td></tr>
+<tr><td>Functions</td><td><code>now()</code>/<code>current_timestamp</code> (timestamptz, fixed for the statement), <code>clock_timestamp()</code>, <code>current_date</code>, <code>current_time</code>, <code>localtimestamp</code>; <code>date_trunc(field, v[, zone])</code> (<code>microseconds</code> … <code>millennium</code>, incl. <code>week</code>/<code>quarter</code>; intervals too); <code>extract(field FROM v)</code> returns <code>NUMERIC</code> (PG 14+: <code>second</code> is <code>12.345678</code>, <code>epoch</code> has six decimals) and <code>date_part</code> a <code>REAL</code> — fields <code>year month day hour minute second milliseconds microseconds quarter week isoyear dow isodow doy decade century millennium julian epoch timezone[_hour|_minute]</code>; <code>make_date</code>, <code>make_time</code>, <code>make_timestamp</code>, <code>make_timestamptz(…, zone)</code>, <code>make_interval</code> (positional or <code>name =&gt; value</code>); <code>to_timestamp(epoch_seconds)</code>; <code>age(a[, b])</code>; <code>justify_days</code>/<code>justify_hours</code>/<code>justify_interval</code>; <code>isfinite</code>.</td></tr>
+<tr><td>Clients</td><td>Over pgwire the columns carry PostgreSQL's OIDs — <code>date</code> 1082, <code>time</code> 1083, <code>timestamp</code> 1114, <code>timestamptz</code> 1184, <code>interval</code> 1186 — in text and binary formats, so Bun.sql and node-postgres return <code>Date</code> objects; a parameter declared with one of those OIDs is decoded as that type. Embedded clients (Bun, Node, PHP) receive the PostgreSQL text form as a string (the C ABI is string-only; <code>new Date(value)</code> parses a <code>timestamptz</code>), and the Bun/Node wrappers bind a JS <code>Date</code> as ISO-8601 text. <code>twilldb gen types</code> maps them to <code>string</code>; <code>schema dump</code> prints <code>date</code>/<code>time</code>/<code>timestamp</code>/<code>timestamptz</code>/<code>interval</code>.</td></tr>
+</tbody>
+</table>
+</div>
+<div class="callout note">
+<p class="callout-title">Time zones are built in</p>
+<p>Zone rules are compiled into the engine (no <code>/usr/share/zoneinfo</code> needed, identical on every host, no file access outside the storage seam): about 120 common IANA names — e.g. <code>UTC</code>, <code>Asia/Jakarta</code>, <code>Asia/Singapore</code>, <code>Asia/Tokyo</code>, <code>Asia/Kolkata</code>, <code>Europe/Amsterdam</code>, <code>Europe/London</code>, <code>Europe/Berlin</code>, <code>America/New_York</code>, <code>America/Chicago</code>, <code>America/Los_Angeles</code>, <code>America/Sao_Paulo</code>, <code>Australia/Sydney</code>, <code>Pacific/Auckland</code> — with their current DST rules (US/Canada zones also carry the pre-2007 rule). Earlier historical offset changes are not modelled. Any POSIX TZ string (<code>'EST5EDT,M3.2.0,M11.1.0'</code>, <code>'&lt;+07&gt;-7'</code>) is accepted too. <strong>As in PostgreSQL, a bare <code>'+07'</code> zone string is POSIX-style, i.e. seven hours <em>west</em> of UTC</strong> — use a zone name, <code>INTERVAL '+07:00'</code>, or <code>SET TIME ZONE 7</code> for an ISO offset. A typmod such as <code>timestamptz(3)</code> is accepted but microsecond precision is always kept, and <code>timetz</code> is treated as <code>time</code>.</p>
+</div>
+<div class="callout note">
+<p class="callout-title">Upgrading text / epoch timestamp columns</p>
+<p>Existing columns are untouched: tables created before native date/time recorded <code>DATE</code>/<code>TIME</code>/<code>TIMESTAMP</code> columns with <code>TEXT</code> affinity (and <code>INTERVAL</code> with <code>INTEGER</code>), and they keep that after upgrade, together with the text/epoch helpers. There is no <code>ALTER COLUMN … TYPE</code>; convert a column with add → backfill → drop → rename, in one transaction (DDL is transactional):</p>
+<pre><code class="language-sql">BEGIN;
+ALTER TABLE event ADD COLUMN created_at_tz TIMESTAMPTZ;
+UPDATE event SET created_at_tz = created_at::timestamptz;         -- ISO-8601 text column
+-- UPDATE event SET created_at_tz = to_timestamp(created_epoch);  -- epoch-seconds column
+ALTER TABLE event DROP COLUMN created_at;
+ALTER TABLE event RENAME COLUMN created_at_tz TO created_at;
+COMMIT;</code></pre>
+<p>Text without an offset is read in the session zone (UTC unless you <code>SET TIME ZONE</code> first). Note also that <code>now()</code> now returns a <code>timestamptz</code>: stored into a <code>TEXT</code> column it is written in PostgreSQL text form (<code>2024-01-31 03:00:00.123456+00</code>); wrap it in <code>datetime(now())</code> for the old <code>YYYY-MM-DD HH:MM:SS</code> text.</p>
+</div>
 </section>
 
 <section id="vector-search">
@@ -380,6 +540,7 @@ SELECT * FROM notes WHERE author = :who;</code></pre>
 <p class="callout-title">The wrapper does the tagging for you</p>
 <p>The <code>@twilldb/bun</code> client encodes these typed literals from native JS/TS values, so you bind ordinary numbers, strings, and <code>Uint8Array</code>. The raw tags matter only when calling <a href="c-abi.html">the C ABI</a> directly. See <a href="connect-bun.html">Connect from Bun</a>.</p>
 </div>
+<p><strong>Over the wire (server mode),</strong> a parameter the client sends untyped (OID 0, as <code>pg</code> and <code>Bun.sql</code> strings do) is typed from the statement the way Postgres types it: the target column of an <code>INSERT</code>/<code>UPDATE</code>, the other side of a comparison, <code>IN</code> or <code>BETWEEN</code>, a <code>$1::type</code> cast, or <code>LIMIT</code>/<code>OFFSET</code>. A string <code>'007'</code> bound to a <code>TEXT</code> column stays text; a value an inferred <code>INTEGER</code> cannot hold is rejected with <code>22P02</code>. See <a href="connect-server-node.html">Node / Bun over pgwire</a>.</p>
 </section>
 
 <section>
@@ -412,7 +573,9 @@ COMMIT;   -- returns only once the records are durable on the backend</code></pr
 <ul class="reqs">
 <li><span class="req-tag may">MAY</span> quote identifiers with double quotes <code>"x"</code> or backticks <code>`x`</code>. (Square brackets denote vector literals here, so <code>[x]</code> is not an identifier quote.)</li>
 <li><span class="req-tag may">MAY</span> issue <code>SET</code>, <code>SET TRANSACTION ISOLATION LEVEL …</code>, <code>PRAGMA</code>, <code>VACUUM</code>, <code>ANALYZE</code>, <code>RESET</code>, <code>DISCARD</code> — accepted as no-ops (the engine runs one snapshot-isolation mode).</li>
-<li><span class="req-tag may">MAY</span> issue <code>SHOW name</code> (returns a one-row result) and <code>EXPLAIN [ANALYZE] …</code> (returns a one-line plan; the engine has one strategy per shape).</li>
+<li><span class="req-tag may">MAY</span> issue <code>SET TIME ZONE …</code> / <code>SET timezone = …</code> / <code>RESET timezone</code> and <code>SHOW timezone</code> — these set and read the session time zone (see <a href="#date-time">Dates &amp; times</a>), and over pgwire they reach the engine.</li>
+<li><span class="req-tag may">MAY</span> issue <code>SHOW name</code> (returns a one-row result) and <code>EXPLAIN [ANALYZE] …</code> (returns a one-line plan naming the access path — <code>Index Scan using …</code> or <code>Seq Scan on …</code> for single-table statements).</li>
+<li><span class="req-tag may">MAY</span> issue <code>SHOW transaction_read_only</code> — <code>on</code> for a connection opened read-only (<code>?mode=ro</code>), <code>off</code> otherwise. On a read-only connection every DML/DDL statement fails with <code>ENGINE_ERR_TXN</code> (<code>cannot execute INSERT in a read-only connection …</code>); see <a href="read-only.html">Read-only snapshots</a>.</li>
 </ul>
 </section>
 
@@ -421,8 +584,8 @@ COMMIT;   -- returns only once the records are durable on the backend</code></pr
 <p>These are deliberate boundaries, not bugs. Each parses to a clear <code>ENGINE_ERR_SQL</code> rather than a wrong result.</p>
 <ul class="reqs">
 <li><span class="req-tag must-not">MUST NOT</span> use <strong>correlated</strong> subqueries (an expression subquery referencing the outer query's columns); only non-correlated scalar/<code>IN</code>/<code>EXISTS</code> subqueries are supported.</li>
-<li><span class="req-tag must-not">MUST NOT</span> use OLAP-shaped features — window functions (<code>OVER</code>), <code>GROUPING SETS</code>/<code>ROLLUP</code>/<code>CUBE</code>, <code>LATERAL</code>, or recursive CTEs (compose DuckDB).</li>
-<li><span class="req-tag must-not">MUST NOT</span> use views or stored secondary/B-tree indexes. The only <code>CREATE INDEX</code> supported is the HNSW vector index (<code>USING hnsw</code>); a scalar <code>UNIQUE</code> is enforced by full scan, not a stored index.</li>
+<li><span class="req-tag must-not">MUST NOT</span> use OLAP-shaped features — <code>GROUPING SETS</code>/<code>ROLLUP</code>/<code>CUBE</code>, <code>LATERAL</code>, or recursive CTEs (compose DuckDB).</li>
+<li><span class="req-tag must-not">MUST NOT</span> use other index methods or options — <code>USING hash</code>/<code>gin</code>/<code>gist</code>/<code>brin</code>, <code>INCLUDE (…)</code>, <code>NULLS NOT DISTINCT</code>, per-key <code>COLLATE</code>. Supported: B-tree (<a href="#create-index">CREATE INDEX</a>) and HNSW (<a href="#vector-search">Vector search</a>).</li>
 <li><span class="req-tag must-not">MUST NOT</span> rely on procedural/extensibility surface — <code>CREATE FUNCTION</code>/<code>TRIGGER</code>/<code>EXTENSION</code>, roles/<code>GRANT</code>, <code>LISTEN</code>/<code>NOTIFY</code>.</li>
 </ul>
 <div class="callout note">

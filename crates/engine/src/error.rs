@@ -15,6 +15,11 @@ pub enum EngineStatus {
     ErrTxn = 5,        // illegal state-machine transition
     ErrMisuse = 6,     // null handle, use-after-free, bad arg
     ErrInternal = 7,   // bug; engine remains defined, never UB
+    /// #141: this instance is not (or no longer) the writer — a newer writer
+    /// fenced it, it is draining, or (at open) another instance holds a live
+    /// lease. Nothing was committed. RETRYABLE: close and retry against the
+    /// current writer (in server mode SQLSTATE `57T01`).
+    ErrFenced = 8,
 }
 
 #[derive(Clone, Debug)]
@@ -58,7 +63,8 @@ impl std::error::Error for EngineError {}
 impl From<StorageError> for EngineError {
     fn from(e: StorageError) -> EngineError {
         let status = match &e {
-            StorageError::Fenced { .. } | StorageError::Contended => EngineStatus::ErrConflict,
+            StorageError::Fenced { .. } => return crate::db::commit_error(e),
+            StorageError::Contended => EngineStatus::ErrConflict,
             StorageError::Invalid(_) => EngineStatus::ErrMisuse,
             _ => EngineStatus::ErrStorage,
         };

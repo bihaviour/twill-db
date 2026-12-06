@@ -273,3 +273,35 @@ fn stats_track_compute_active_idle_and_lease_renews() {
     );
     assert_eq!(s.warm_instances, 0, "no resident instance after teardown");
 }
+
+#[test]
+fn scheduled_purge_runs_inside_the_live_instance_without_fencing_it() {
+    let ctl = Controller::new(fast_cfg()).unwrap();
+    let url = unique_url("purge");
+    let lease = ctl.start(&url).unwrap();
+    {
+        let mut c = Connection::open(&url).unwrap();
+        c.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT)")
+            .unwrap();
+        c.exec("INSERT INTO t VALUES (1, 'ctl-secret@example.com'), (2, 'kept')")
+            .unwrap();
+        c.exec("DELETE FROM t WHERE id = 1").unwrap();
+    }
+    let report = ctl
+        .purge_history(&url, engine::PurgeOptions::new(engine::PurgeHorizon::Head))
+        .unwrap();
+    assert!(report.purged, "{report:?}");
+    // Same instance, same fence: the live writer is not fenced and keeps going.
+    assert!(!lease.database().is_fenced());
+    let mut c = Connection::open(&url).unwrap();
+    c.exec("INSERT INTO t VALUES (3, 'after')").unwrap();
+    let scan = c.verify_erased(b"ctl-secret@example.com").unwrap();
+    assert!(scan.matches.is_empty(), "{scan:?}");
+    assert_eq!(
+        c.query("SELECT count(*) FROM t").unwrap().rows[0][0]
+            .render()
+            .unwrap(),
+        "2"
+    );
+    drop(lease);
+}

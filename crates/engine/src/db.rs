@@ -128,13 +128,22 @@ pub struct Database {
     url: String,
     /// `Some(id)` if this handle is a copy-on-write branch view, else the root.
     branch: Option<BranchId>,
-    /// Set once a lease renewal observes that a newer writer fenced us; commits
-    /// then fail fast (the storage append would reject them anyway).
-    fenced: AtomicBool,
+    /// Writer-lease state (#141): drain flag, fenced mark, lazy renewal. The
+    /// storage above is wrapped in the matching [`crate::lease::LeaseGate`].
+    pub(crate) lease: Arc<crate::lease::LeaseControl>,
+    /// Set once this process purged history (#139): the in-memory store may
+    /// still hold row versions the purge erased from durable storage, so vector
+    /// page checkpoints — which would copy them back out — are suppressed until
+    /// the next open rebuilds the store from the purged log.
+    pub(crate) purged: AtomicBool,
     /// VH-1 observability: vector indexes warmed from a page checkpoint (rather
     /// than rebuilt from the rows) on this database's cold open. Purely a counter
     /// for tests / stats; the warm result is identical either way.
     index_pages_loaded: AtomicU64,
+    /// `true` for a read-only snapshot open (#142): no fence is held (`token`
+    /// is an inert placeholder), the storage rejects every mutation, and the
+    /// database is never registered for sharing.
+    read_only: bool,
 }
 
 fn registry() -> &'static Mutex<HashMap<String, Weak<Database>>> {
@@ -241,7 +250,9 @@ impl Database {
         let key = registry_key(url);
         shared_or_build(&key, || {
             let storage = open_storage(url)?;
-            let token = block_on(storage.acquire_fence(next_writer_id()))?;
+            let opts = crate::lease::LeaseOptions::from_url(url)?;
+            let (storage, token, lease) =
+                crate::lease::acquire_gated(storage, next_writer_id(), &opts)?;
 
             let mut store = Store::default();
             replay(storage.as_ref(), &mut store)?;
@@ -258,8 +269,10 @@ impl Database {
                 key: key.clone(),
                 url: url.to_string(),
                 branch: None,
-                fenced: AtomicBool::new(false),
+                lease,
+                purged: AtomicBool::new(false),
                 index_pages_loaded: AtomicU64::new(loaded),
+                read_only: false,
             })
         })
     }
@@ -272,7 +285,9 @@ impl Database {
         let key = format!("{}#branch={}", registry_key(url), branch.0);
         shared_or_build(&key, || {
             let storage = storage_open_branch(url, branch)?;
-            let token = block_on(storage.acquire_fence(next_writer_id()))?;
+            let opts = crate::lease::LeaseOptions::from_url(url)?;
+            let (storage, token, lease) =
+                crate::lease::acquire_gated(storage, next_writer_id(), &opts)?;
 
             let mut store = Store::default();
             replay(storage.as_ref(), &mut store)?;
@@ -289,10 +304,93 @@ impl Database {
                 key: key.clone(),
                 url: url.to_string(),
                 branch: Some(branch),
-                fenced: AtomicBool::new(false),
+                lease,
+                purged: AtomicBool::new(false),
                 index_pages_loaded: AtomicU64::new(loaded),
+                read_only: false,
             })
         })
+    }
+
+    /// Open a **private** (unregistered) writable database over an explicit
+    /// `storage` backend, acquiring the fence under `opts` (#141). Unlike
+    /// [`Database::open`] the result is never shared through the cross-handle
+    /// registry, so two of these over the same durable data behave like two
+    /// separate processes — the shape of an old/new instance overlap during a
+    /// rollout. Used by the overlap tests and the cold-start bench (which wraps
+    /// the object client in a latency model); embedders should prefer
+    /// [`Database::open`].
+    pub fn open_with_storage(
+        storage: Box<dyn Storage>,
+        opts: &crate::lease::LeaseOptions,
+    ) -> Result<Arc<Database>> {
+        static ISOLATED: AtomicU64 = AtomicU64::new(1);
+        let (storage, token, lease) = crate::lease::acquire_gated(storage, next_writer_id(), opts)?;
+        let mut store = Store::default();
+        replay(storage.as_ref(), &mut store)?;
+        let committed = block_on(storage.get_commit_lsn())?;
+        store.committed_lsn = store.committed_lsn.max(committed.0);
+        let loaded = warm_vector_indexes(storage.as_ref(), &mut store);
+        let key = format!("#isolated-{}", ISOLATED.fetch_add(1, Ordering::Relaxed));
+        Ok(Arc::new(Database {
+            storage,
+            token,
+            store: RwLock::new(store),
+            lane: WriteLane::new(),
+            group_commit: GroupCommit::new(),
+            url: key.clone(),
+            key,
+            branch: None,
+            lease,
+            purged: AtomicBool::new(false),
+            index_pages_loaded: AtomicU64::new(loaded),
+            read_only: false,
+        }))
+    }
+
+    /// Open the database at `url` as a **read-only snapshot** (#142): replay the
+    /// durable WAL through [`twill_storage::open_storage_read_only`] without
+    /// acquiring the writer fence or making any mutating storage call, so a live
+    /// writer — in this process or another — is neither fenced nor blocked.
+    ///
+    /// The result is private: it is never entered in the cross-handle registry,
+    /// so it neither aliases a writer's shared `Database` (it cannot write
+    /// through one) nor is aliased by a later writable open. Its state is the
+    /// latest durable commit at open time and never advances; reopen to refresh.
+    pub fn open_read_only(url: &str) -> Result<Arc<Database>> {
+        let storage = twill_storage::open_storage_read_only(url)?;
+        let mut store = Store::default();
+        replay(storage.as_ref(), &mut store)?;
+        // The snapshot is exactly what replay reconstructed: `scan_wal` may read
+        // further than the backend's open-time commit mark (a writer appended in
+        // between), and every replayed commit is complete and durable, so the
+        // replayed head is the consistent read point.
+        let loaded = warm_vector_indexes(storage.as_ref(), &mut store);
+        Ok(Arc::new(Database {
+            storage,
+            // Inert placeholder: epoch 0 is never a live fence, and the
+            // read-only storage rejects every call that would take a token.
+            token: FenceToken {
+                epoch: 0,
+                owner: WriterId(0),
+                lease_until: std::time::Instant::now(),
+            },
+            store: RwLock::new(store),
+            lane: WriteLane::new(),
+            group_commit: GroupCommit::new(),
+            key: format!("{}#readonly", registry_key(url)),
+            url: url.to_string(),
+            branch: None,
+            lease: Arc::new(crate::lease::LeaseControl::read_only()),
+            index_pages_loaded: AtomicU64::new(loaded),
+            read_only: true,
+            purged: AtomicBool::new(false),
+        }))
+    }
+
+    /// Whether this is a read-only snapshot open (see [`Database::open_read_only`]).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn committed_lsn(&self) -> u64 {
@@ -305,6 +403,9 @@ impl Database {
     /// Best-effort: any failure (an unpageable graph, a storage error) leaves the
     /// WAL-derived rebuild path as the source of truth.
     pub(crate) fn checkpoint_vector_index(&self, name: &str, reflected_lsn: u64) {
+        if self.purged.load(Ordering::SeqCst) {
+            return; // see `Database::purged` (#139)
+        }
         let frames = self
             .store
             .read()
@@ -387,25 +488,67 @@ impl Database {
     /// the database fenced so subsequent commits fail fast, and surface the
     /// error so the controller can step the instance down.
     pub fn renew_lease(&self) -> Result<()> {
-        match block_on(self.storage.renew_fence(&self.token)) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                if matches!(e, twill_storage::StorageError::Fenced { .. }) {
-                    self.fenced.store(true, Ordering::SeqCst);
-                }
-                Err(commit_error(e))
-            }
+        if self.read_only {
+            return Err(EngineError::misuse(
+                "a read-only database holds no writer lease to renew",
+            ));
         }
+        // The lease gate records a `Fenced` result (and the new expiry on
+        // success), so later commits fail fast.
+        block_on(self.storage.renew_fence(&self.token))
+            .map(|_| ())
+            .map_err(commit_error)
     }
 
-    /// True once a lease renewal observed this writer was fenced by a newer one.
+    /// True once this writer observed (on a renewal or a write) that a newer
+    /// writer fenced it.
     pub fn is_fenced(&self) -> bool {
-        self.fenced.load(Ordering::SeqCst)
+        self.lease.is_fenced()
+    }
+
+    /// The writer's lease role as this process sees it (#141).
+    pub fn writer_state(&self) -> crate::lease::WriterState {
+        self.lease.state()
+    }
+
+    /// Graceful step-down for a rollout / SIGTERM (#141). Stops accepting
+    /// writes on this database (every handle sharing it): any later commit,
+    /// DDL or checkpoint fails fast with the retryable
+    /// [`EngineStatus::ErrFenced`] and nothing of it is published. Waits for
+    /// every durable append already in flight to finish (those commits are
+    /// acked normally), then releases the writer lease so a waiting instance
+    /// acquires at once instead of after the TTL. Reads keep working on the
+    /// in-memory state. Idempotent; a no-op on a read-only snapshot.
+    pub fn drain(&self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        self.lease.drain();
+        self.group_commit.quiesce();
+        if !self.lease.is_fenced() {
+            block_on(self.storage.release_fence(self.token.clone())).map_err(commit_error)?;
+        }
+        Ok(())
+    }
+
+    /// Whether branch `id` of this database is open in this process (#139: an
+    /// expired branch must not be deleted under a live handle).
+    pub(crate) fn branch_is_open(&self, id: BranchId) -> bool {
+        let key = format!("{}#branch={}", self.key, id.0);
+        registry()
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|w| w.strong_count() > 0)
     }
 }
 
 impl Drop for Database {
     fn drop(&mut self) {
+        if self.read_only {
+            // Never registered and never fenced: nothing to release.
+            return;
+        }
         // Best-effort: drop the registry entry and release the fence.
         if let Ok(mut reg) = registry().lock() {
             if let Some(w) = reg.get(&self.key) {
@@ -444,6 +587,7 @@ fn replay(storage: &dyn Storage, store: &mut Store) -> Result<()> {
     // checkpoint can be matched against the exact replayed head — see
     // [`warm_vector_indexes`].
     store.rebuild_autoinc();
+    store.sort_rows_by_vid();
     Ok(())
 }
 
@@ -508,7 +652,7 @@ fn load_index_pages(
     crate::vector::VectorIndex::from_page_frames(def.clone(), &frames)
 }
 
-fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
+pub(crate) fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
     match op {
         WalOp::CreateTable { schema } => store.replay_create(schema),
         WalOp::DropTable { name } => store.replay_drop(&name),
@@ -522,6 +666,11 @@ fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
         WalOp::DropIndex { name } => {
             store.drop_index(&name);
         }
+        // B-tree index (#134): re-parse the definition and build from the rows
+        // replayed so far; later rows are maintained as they replay.
+        WalOp::CreateBtreeIndex { name, table, sql } => {
+            crate::btree::replay_create(store, &name, &table, &sql)
+        }
         // Schema-evolution ops reshape the catalog and rows (stage 6D).
         op @ (WalOp::AlterAddColumn { .. }
         | WalOp::AlterDropColumn { .. }
@@ -532,6 +681,7 @@ fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
         // than aborting recovery).
         WalOp::CreateView { name, sql } => {
             if let Ok((crate::sql::Stmt::CreateView { query, .. }, _)) = crate::sql::parse(&sql) {
+                store.set_view_sql(&name, &sql);
                 store.replay_create_view(name, *query);
             }
         }
@@ -543,6 +693,11 @@ fn apply_replay(store: &mut Store, op: WalOp, commit_lsn: u64) {
             store.drop_policy(&table, &name);
         }
         WalOp::SetRls { table, enabled } => store.set_rls(&table, enabled),
+        // Foreign-key catalog facts (#133). Replay never re-runs referential
+        // actions: cascaded row effects were logged as ordinary row ops.
+        op @ (WalOp::AddForeignKey { .. } | WalOp::DropConstraint { .. }) => {
+            apply_alter(store, &op)
+        }
         WalOp::Commit => {}
     }
 }
@@ -561,19 +716,43 @@ pub(crate) fn apply_alter(store: &mut Store, op: &WalOp) {
             store.add_column(table, column.clone(), fill);
         }
         WalOp::AlterDropColumn { table, column } => store.drop_column(table, column),
-        WalOp::AlterRenameColumn { table, from, to } => store.rename_column(table, from, to),
-        WalOp::AlterRenameTable { table, to } => store.rename_table(table, to),
+        WalOp::AlterRenameColumn { table, from, to } => {
+            store.rename_column(table, from, to);
+            crate::fk::rename_column_refs(store, table, from, to);
+        }
+        WalOp::AlterRenameTable { table, to } => {
+            store.rename_table(table, to);
+            crate::fk::rename_table_refs(store, table, to);
+        }
         WalOp::SetRls { table, enabled } => store.set_rls(table, *enabled),
+        WalOp::AddForeignKey { table, fk } => crate::fk::add_constraint(store, table, fk.clone()),
+        WalOp::DropConstraint { table, name } => {
+            crate::fk::drop_constraint(store, table, name);
+        }
         _ => {}
     }
 }
 
 /// Map a storage error during commit to the engine's conflict/storage codes.
+///
+/// `Fenced` maps to the retryable [`EngineStatus::ErrFenced`] (#141). The lease
+/// gate encodes a voluntary step-down (`drain`) as `held == current`.
 pub fn commit_error(e: twill_storage::StorageError) -> EngineError {
     use twill_storage::StorageError::*;
-    let status = match &e {
-        Fenced { .. } | Contended => EngineStatus::ErrConflict,
-        _ => EngineStatus::ErrStorage,
-    };
-    EngineError::new(status, e.to_string())
+    match &e {
+        Fenced { held, current } if held == current => EngineError::new(
+            EngineStatus::ErrFenced,
+            "writer draining: this instance stopped accepting writes and released its lease; \
+             nothing was committed (retryable: close and retry against the current writer)",
+        ),
+        Fenced { current, .. } => EngineError::new(
+            EngineStatus::ErrFenced,
+            format!(
+                "writer fenced: a newer writer (epoch {current}) took over the lease; nothing \
+                 was committed (retryable: close and retry against the current writer)"
+            ),
+        ),
+        Contended => EngineError::new(EngineStatus::ErrConflict, e.to_string()),
+        _ => EngineError::new(EngineStatus::ErrStorage, e.to_string()),
+    }
 }

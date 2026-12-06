@@ -187,5 +187,63 @@ check('lastLsn advances after a commit', static function () {
     });
 });
 
+check('read-only snapshot beside a live writer (#142)', static function () {
+    $dir = \sys_get_temp_dir() . '/twilldb-php-ro-' . \bin2hex(\random_bytes(6));
+    \mkdir($dir, 0700, true);
+    $url = 'file://' . $dir . '/t.db';
+    $writer = Database::open($url);
+    try {
+        $writer->exec('CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)');
+        $writer->exec("INSERT INTO notes (id, body) VALUES (1, 'one')");
+        $ro = Database::open($url, true);
+        try {
+            assertTrue($ro->isReadOnly(), 'read-only handle');
+            assertTrue(!$writer->isReadOnly(), 'writer handle');
+            assertSame('one', $ro->query('SELECT body FROM notes')[0]['body']);
+            $threw = false;
+            try {
+                $ro->exec("INSERT INTO notes (id, body) VALUES (2, 'two')");
+            } catch (EngineError $e) {
+                $threw = $e->getCode() === EngineError::ERR_TXN && \str_contains($e->getMessage(), 'read-only');
+            }
+            assertTrue($threw, 'write rejected with ERR_TXN');
+            $writer->exec("INSERT INTO notes (id, body) VALUES (2, 'two')");
+            assertSame('1', $ro->query('SELECT COUNT(*) AS n FROM notes')[0]['n']);
+        } finally {
+            $ro->close();
+        }
+    } finally {
+        $writer->close();
+        @\array_map('unlink', \glob($dir . '/*') ?: []);
+        @\rmdir($dir);
+    }
+});
+
+check('drain stops writes with retryable ERR_FENCED (#141)', function () {
+    $dir = \sys_get_temp_dir() . '/twill-php-drain-' . \getmypid() . '-' . \bin2hex(\random_bytes(4));
+    @\mkdir($dir);
+    $db = Database::open('file://' . $dir . '/ledger.db');
+    try {
+        $db->exec('CREATE TABLE ledger (id INTEGER PRIMARY KEY, amount INTEGER)');
+        $db->exec('INSERT INTO ledger (id, amount) VALUES (1, 10)');
+        assertSame('writer', $db->writerState());
+        $db->renewLease();
+        $db->drain();
+        assertSame('draining', $db->writerState());
+        $fenced = false;
+        try {
+            $db->exec('INSERT INTO ledger (id, amount) VALUES (2, 10)');
+        } catch (EngineError $e) {
+            $fenced = $e->getCode() === EngineError::ERR_FENCED && $e->retryable;
+        }
+        assertTrue($fenced, 'write after drain is a retryable ERR_FENCED');
+        assertSame('1', $db->query('SELECT COUNT(*) AS n FROM ledger')[0]['n']);
+    } finally {
+        $db->close();
+        @\array_map('unlink', \glob($dir . '/*') ?: []);
+        @\rmdir($dir);
+    }
+});
+
 echo "\n{$count} checks, {$failures} failed\n";
 exit($failures === 0 ? 0 : 1);

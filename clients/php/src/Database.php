@@ -29,18 +29,53 @@ final class Database
         $this->handle = $handle;
     }
 
-    /** Open a database. The storage backend is selected by the URL scheme. */
-    public static function open(string $url): self
+    /**
+     * Open a database. The storage backend is selected by the URL scheme.
+     *
+     * With `$readonly` (or `?mode=ro` on the URL) the database opens as a
+     * read-only snapshot at its latest durable commit, without taking the
+     * single-writer lease — safe beside a live app or server (#142). Writes then
+     * throw an EngineError with status ERR_TXN; reopen to refresh the snapshot.
+     */
+    public static function open(string $url, bool $readonly = false): self
     {
+        $target = $readonly ? self::readOnlyUrl($url) : $url;
         $ffi = Engine::ffi();
-        $handle = $ffi->engine_open($url);
+        $handle = $ffi->engine_open($target);
         if (FFI::isNull($handle)) {
+            $status = (int) $ffi->engine_open_status();
+            $why = self::readCString($ffi->engine_open_error()) ?? '';
             throw new EngineError(
-                EngineError::ERR_STORAGE,
-                "engine_open failed for \"{$url}\" (unknown scheme or storage init error)"
+                $status === EngineError::OK ? EngineError::ERR_STORAGE : $status,
+                "engine_open failed for \"{$target}\"" . ($why !== '' ? ": {$why}" : '')
             );
         }
-        return new self($handle);
+        $db = new self($handle);
+        if (($readonly || \preg_match('/[?&]mode=ro(&|#|$)/i', $target) === 1) && !$db->isReadOnly()) {
+            // An engine predating #142 ignores mode=ro and opened read-WRITE.
+            $db->close();
+            throw new EngineError(
+                EngineError::ERR_MISUSE,
+                'this libengine does not support read-only opens (mode=ro); rebuild it'
+            );
+        }
+        return $db;
+    }
+
+    /** Append the read-only open mode (`mode=ro`) to a connection string. */
+    public static function readOnlyUrl(string $url): string
+    {
+        $hash = \strpos($url, '#');
+        $base = $hash === false ? $url : \substr($url, 0, $hash);
+        $frag = $hash === false ? '' : \substr($url, $hash);
+        return $base . (\str_contains($base, '?') ? '&' : '?') . 'mode=ro' . $frag;
+    }
+
+    /** Whether this handle is a read-only snapshot (opened with mode=ro). */
+    public function isReadOnly(): bool
+    {
+        $rows = $this->query('SHOW transaction_read_only');
+        return ($rows[0]['transaction_read_only'] ?? null) === 'on';
     }
 
     private function h(): CData
@@ -137,6 +172,31 @@ final class Database
     }
 
     /** Commit LSN of the last commit on this connection. */
+    /** Graceful step-down for SIGTERM / a rollout (#141): reject new writes, finish in-flight commits, release the lease. */
+    public function drain(): void
+    {
+        $st = $this->ffi->engine_drain($this->h());
+        if ($st !== EngineError::OK) {
+            throw $this->errorFrom($st);
+        }
+    }
+
+    /** Durably re-stamp the writer lease now (#141). */
+    public function renewLease(): void
+    {
+        $st = $this->ffi->engine_renew_lease($this->h());
+        if ($st !== EngineError::OK) {
+            throw $this->errorFrom($st);
+        }
+    }
+
+    /** The lease role (#141): 'writer', 'draining', 'fenced' or 'readonly'. */
+    public function writerState(): string
+    {
+        $s = (int) $this->ffi->engine_writer_state($this->h());
+        return ['writer', 'draining', 'fenced', 'readonly'][$s] ?? 'fenced';
+    }
+
     public function lastLsn(): int
     {
         return (int) $this->ffi->engine_last_lsn($this->h());

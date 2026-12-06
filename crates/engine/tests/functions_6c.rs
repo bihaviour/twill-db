@@ -85,8 +85,14 @@ fn string_functions() {
 #[test]
 fn math_functions() {
     let (mut db, p) = open("math");
-    assert_eq!(scalar(&mut db, "SELECT ceil(2.1)").as_deref(), Some("3.0"));
-    assert_eq!(scalar(&mut db, "SELECT floor(2.9)").as_deref(), Some("2.0"));
+    // `2.1` is a NUMERIC literal (#135), so ceil/floor stay exact, as in Postgres;
+    // a REAL argument still gets the float form.
+    assert_eq!(scalar(&mut db, "SELECT ceil(2.1)").as_deref(), Some("3"));
+    assert_eq!(scalar(&mut db, "SELECT floor(2.9)").as_deref(), Some("2"));
+    assert_eq!(
+        scalar(&mut db, "SELECT ceil(2.1::real)").as_deref(),
+        Some("3.0")
+    );
     assert_eq!(scalar(&mut db, "SELECT sqrt(9)").as_deref(), Some("3.0"));
     assert_eq!(
         scalar(&mut db, "SELECT power(2, 10)").as_deref(),
@@ -132,8 +138,11 @@ fn datetime_functions() {
         scalar(&mut db, &format!("SELECT strftime('%Y/%m/%d', {ts})")).as_deref(),
         Some("2021/07/04")
     );
-    // now() returns a parseable ISO timestamp.
+    // now() is a native timestamptz since #137 (Postgres text form, `+00`);
+    // datetime(now()) still yields the 6C `YYYY-MM-DD HH:MM:SS` text.
     let now = scalar(&mut db, "SELECT now()").unwrap();
+    assert!(now.ends_with("+00") && now.contains(':'), "got {now}");
+    let now = scalar(&mut db, "SELECT datetime(now())").unwrap();
     assert!(
         now.len() == 19 && now.contains('-') && now.contains(':'),
         "got {now}"
@@ -161,6 +170,10 @@ fn uuid_typeof_hex_random() {
     );
     assert_eq!(
         scalar(&mut db, "SELECT typeof(1.5)").as_deref(),
+        Some("numeric")
+    );
+    assert_eq!(
+        scalar(&mut db, "SELECT typeof(1.5::float8)").as_deref(),
         Some("real")
     );
     assert_eq!(

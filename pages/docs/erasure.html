@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Erasure &amp; data retention · Twill DB docs</title>
+<meta name="description" content="How to make a DELETE physically unrecoverable within a bounded window: history retention, purge, the verify scan, and what happens to branches and point-in-time restore.">
+<link rel="stylesheet" href="../assets/app.css">
+<script>try{var t=localStorage.getItem('bd-theme')||((window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<button class="nav-toggle" aria-label="Toggle navigation">☰</button>
+<div class="layout">
+<aside class="sidebar" id="sidebar"></aside>
+<main class="content" id="main">
+<article>
+<header class="page-header">
+<div class="spec-meta">
+<span class="badge badge-status status-review">Guide</span>
+<span class="spec-date">Guide · #139</span>
+</div>
+<h1>Erasure &amp; data retention</h1>
+<p class="lede">Twill DB keeps durable history so branches and point-in-time reads work — which means a <code>DELETE</code> on its own removes <em>nothing</em> from storage. For personal data you run a <strong>purge</strong> on a schedule: after it passes a deleted or overwritten value, that value is stored nowhere — not in the commit log, not in object-store layers, not in <code>file://</code> files — and a <strong>verify scan</strong> proves it.</p>
+</header>
+
+<section>
+<h2>The guarantee</h2>
+<p>With a purge running every interval <kbd>I</kbd> and a retention period <kbd>R</kbd> (<code>--retention R</code>), a value that a <code>DELETE</code>, an <code>UPDATE</code>, a <code>DROP COLUMN</code> or a <code>DROP TABLE</code> removed at time <kbd>t</kbd> is no longer stored in any durable artifact of the database by</p>
+<pre data-lang="text"><code>t + R + 2·I      (e.g. R = 30 days, daily purge → at most 32 days)</code></pre>
+<p>The <code>2·I</code> comes from the retention clock: each purge records "the head was LSN&nbsp;X at time&nbsp;T"; the horizon of a later run is the newest such mark at least <kbd>R</kbd> old. The deletion is covered by the first mark after it (≤ <kbd>I</kbd> later), and that mark is used by the first run after it ages past <kbd>R</kbd> (≤ another <kbd>I</kbd>). With <code>--all-history</code> the bound is "when the purge returns".</p>
+<div class="callout note">
+<p class="callout-title">What "stored" covers</p>
+<p>Every durable artifact the engine writes for the database: the commit log / <code>.db</code> file, erasure checkpoints, delta and image layers, vector-index page checkpoints, branch overlays, retention marks, and temp files a crashed purge left behind. It does <em>not</em> cover things outside the engine: your backups or bucket versioning / object-lock (disable versioning, or set a noncurrent-version expiry shorter than your bound), filesystem or disk block remanence after a file is replaced (the purge zero-fills the old file before releasing it, but on copy-on-write filesystems and SSDs only full-disk encryption is a real guarantee), and the memory of a process that already had the database open (released on its next restart or scale-to-zero). DDL text — table, column and policy definitions — is schema, not row data, and is kept.</p>
+</div>
+</section>
+
+<section>
+<h2>Run it</h2>
+<p>From the management CLI against a <strong>stopped</strong> database (a purge rewrites durable state, so it must run in the process holding the single-writer fence):</p>
+<pre data-lang="bash"><code># keep 30 days of history; run this daily (cron / Cloud Scheduler)
+twilldb db purge file://./app.db --retention 30d
+
+# an erase request that must take effect now: drop all history
+twilldb db purge s3://bucket/app --all-history
+
+# prove it: exits non-zero if the value is still stored anywhere
+twilldb db verify-erased file://./app.db --text 'alice@example.com'
+twilldb db verify-erased file://./app.db --hex 0a0b0c   # binary values</code></pre>
+<p>Against a <em>live</em> deployment, run the purge inside the serving process instead — the lifecycle controller exposes it, so a scheduler call never fences the running writer:</p>
+<pre data-lang="rust"><code>let report = controller.purge_history(
+    "s3://bucket/app",
+    PurgeOptions { horizon: PurgeHorizon::Retention { keep_ms: 30 * 86_400_000 },
+                   expired_branches: ExpiredBranches::Drop, now_unix_ms: None },
+)?;</code></pre>
+<p>Embedders call <code>Connection::purge_history</code> / <code>Connection::verify_erased</code> directly. The engine never schedules anything itself — the embedded core stays thread-free.</p>
+<p>The first <code>--retention</code> run only starts the clock (<em>nothing purged: no history is older than the retention period yet</em>). Purges run alongside readers and writers; commits above the horizon are untouched.</p>
+</section>
+
+<section>
+<h2>Branches and point-in-time restore</h2>
+<ul>
+<li><strong>A branch forked before the horizon expires.</strong> It reads its parent's history at its fork point, which the purge erases, so it cannot survive. By default the purge <em>refuses</em> while one exists (and names it); with <code>--drop-expired-branches</code> (or <code>ExpiredBranches::Drop</code>) it deletes the branch and its private data as part of the purge. A branch open in the purging process is never deleted from under its handle.</li>
+<li><strong>A branch forked at or after the horizon keeps working</strong>; everything it holds is newer than the horizon, and its private writes are covered by the base's verify scan.</li>
+<li><strong>Purge runs on the base database</strong>; running it against a <code>#branch=</code> address is refused.</li>
+<li><strong>Point-in-time targets older than the horizon are refused.</strong> The purge moves the history floor (PITR floor) to the horizon: creating a branch or reading a page at an LSN below it fails with a <em>below PITR floor</em> error. <code>Connection::history_floor()</code> reports it.</li>
+</ul>
+</section>
+
+<section>
+<h2>Crash safety</h2>
+<p>A crash at any point of a purge leaves the database either exactly as before or exactly purged — never half — and never loses an acknowledged commit. On <code>file://</code> the purge writes a complete new file, checks it, and atomically renames it over the old one. On object storage a single checkpoint object is the commit point; deleting and rewriting the superseded objects afterwards is idempotent, and if a crash interrupts it, recovery already ignores those objects and the next purge finishes the job (until then <code>verify-erased</code> reports them). This is gated by a fault-injection sweep over every object-store operation a purge issues.</p>
+<p>Purged databases use an upgraded on-disk format: builds older than this feature refuse to open them rather than misreading them.</p>
+</section>
+
+<section>
+<h2>Related</h2>
+<div class="xref-grid">
+<a class="xref" href="branching.html"><span class="xref-title">Branching</span><span class="xref-desc">How branches share history — and why old ones expire.</span></a>
+<a class="xref" href="manage.html"><span class="xref-title">Manage a database (CLI)</span><span class="xref-desc">The <code>db purge</code> / <code>db verify-erased</code> commands alongside the rest.</span></a>
+<a class="xref" href="../specs/04-object-storage-backend.html#erasure"><span class="xref-title">Object storage backend — Erasure (spec)</span><span class="xref-desc">The checkpoint format, ordering, and recovery rules.</span></a>
+</div>
+</section>
+
+<nav class="page-nav" id="page-nav"></nav>
+</article>
+<footer class="doc-footer">Twill DB documentation · Licensed under BUSL-1.1. · <a href="../author/index.html">Author</a></footer>
+</main>
+<aside class="toc"><div class="toc-inner"><p class="toc-title">On this page</p><nav id="toc"></nav></div></aside>
+</div>
+<script src="../assets/docs-section.js"></script>
+<script src="../assets/app.js"></script>
+</body>
+</html>

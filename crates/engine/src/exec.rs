@@ -8,6 +8,7 @@
 
 use crate::catalog::{Policy, PolicyCommand, TableSchema};
 use crate::datetime;
+use crate::decimal::{numeric_arith, to_numeric, ArithOp, Decimal};
 use crate::error::{EngineError, Result};
 use crate::session::SessionContext;
 use crate::sql::{
@@ -20,7 +21,7 @@ use crate::vector::{distance, Metric};
 use crate::wal::WalOp;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 // ---- session principal (Phase 7 RLS) --------------------------------------
 
@@ -36,6 +37,8 @@ thread_local! {
 /// (Phase 7 RLS). Called by [`crate::conn::Connection::run`] before execution.
 pub fn install_session(s: &SessionContext) {
     SESSION.with(|c| *c.borrow_mut() = s.clone());
+    // The session `TimeZone` + statement clock for the date/time types (#137).
+    crate::temporal::install(s.zone());
 }
 
 /// Read the installed principal.
@@ -328,7 +331,7 @@ fn eval(e: &Expr, ctx: &EvalCtx) -> Result<Value> {
     match e {
         Expr::Null => Ok(Value::Null),
         Expr::Int(i) => Ok(Value::Int(*i)),
-        Expr::Real(r) => Ok(Value::Real(*r)),
+        Expr::Numeric(d) => Ok(Value::Numeric(d.clone())),
         Expr::Str(s) => Ok(Value::Text(s.clone())),
         Expr::Vector(v) => Ok(Value::Vector(v.clone())),
         Expr::Lit(v) => Ok(v.clone()),
@@ -341,6 +344,9 @@ fn eval(e: &Expr, ctx: &EvalCtx) -> Result<Value> {
         // A qualified `table.col`. In the relational path the qualifier selects
         // the source; the single-table path ignores it (resolves by name).
         Expr::Qualified(table, name) => resolve_value(ctx, Some(table), name),
+        // A window call left after planning sits outside the select list /
+        // ORDER BY (e.g. an UPDATE SET or a JOIN condition).
+        Expr::Window(_) => Err(crate::window::misplaced("this context")),
         Expr::Unary { op, e } => eval_unary(op, e, ctx),
         Expr::IsNull { e, negated } => {
             let v = eval(e, ctx)?;
@@ -441,6 +447,8 @@ fn eval_unary(op: &UnOp, e: &Expr, ctx: &EvalCtx) -> Result<Value> {
             Value::Null => Ok(Value::Null),
             Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
             Value::Real(r) => Ok(Value::Real(-r)),
+            Value::Numeric(d) => Ok(Value::Numeric(d.neg())),
+            Value::Temporal(t) => crate::temporal::negate(t),
             other => Err(EngineError::sql(format!(
                 "cannot negate {}",
                 other.type_name()
@@ -508,12 +516,24 @@ fn cast_value(v: Value, target: CastTarget) -> Result<Value> {
         CastTarget::Int => match v {
             Value::Int(i) => Ok(Value::Int(i)),
             Value::Real(r) => Ok(Value::Int(r.round() as i64)),
+            // numeric → int rounds half away from zero, as in Postgres.
+            Value::Numeric(d) if d.is_nan() => {
+                Err(EngineError::sql("cannot convert NaN to bigint"))
+            }
+            Value::Numeric(d) if d.is_infinite() => {
+                Err(EngineError::sql("cannot convert infinity to bigint"))
+            }
+            Value::Numeric(d) => d
+                .to_i64()
+                .map(Value::Int)
+                .ok_or_else(|| EngineError::sql("bigint out of range")),
             Value::Text(s) => parse_int_text(&s),
             other => Err(cast_err(&other, "integer")),
         },
         CastTarget::Real => match v {
             Value::Int(i) => Ok(Value::Real(i as f64)),
             Value::Real(r) => Ok(Value::Real(r)),
+            Value::Numeric(d) => Ok(Value::Real(d.to_f64())),
             Value::Text(s) => s.trim().parse::<f64>().map(Value::Real).map_err(|_| {
                 EngineError::sql(format!("invalid input syntax for type real: {s:?}"))
             }),
@@ -527,6 +547,14 @@ fn cast_value(v: Value, target: CastTarget) -> Result<Value> {
             Some(b) => Ok(Value::Int(b as i64)),
             None => Ok(Value::Null),
         },
+        CastTarget::Numeric(typmod) => to_numeric(v, typmod),
+        CastTarget::Bytea => Ok(match v {
+            Value::Text(s) => crate::value::decode_bytea_hex(&s)
+                .map(Value::Blob)
+                .unwrap_or(Value::Text(s)),
+            other => other,
+        }),
+        CastTarget::Temporal(kind) => crate::temporal::coerce(kind, v),
         CastTarget::Passthrough => Ok(v),
     }
 }
@@ -713,6 +741,21 @@ fn arith(op: BinOp, l: Value, r: Value) -> Result<Value> {
     if l.is_null() || r.is_null() {
         return Ok(Value::Null);
     }
+    // Date/time arithmetic (#137): timestamp ± interval, date ± days, …
+    if let Some(res) = crate::temporal::arith(op, &l, &r) {
+        return res;
+    }
+    // A NUMERIC operand (with an int/numeric/text partner) stays exact (#135).
+    let aop = match op {
+        BinOp::Add => ArithOp::Add,
+        BinOp::Sub => ArithOp::Sub,
+        BinOp::Mul => ArithOp::Mul,
+        BinOp::Div => ArithOp::Div,
+        _ => ArithOp::Mod,
+    };
+    if let Some(res) = numeric_arith(aop, &l, &r) {
+        return res;
+    }
     let both_int = matches!(l, Value::Int(_)) && matches!(r, Value::Int(_));
     let ln = num(&l)?;
     let rn = num(&r)?;
@@ -771,6 +814,7 @@ fn num(v: &Value) -> Result<f64> {
     match v {
         Value::Int(i) => Ok(*i as f64),
         Value::Real(r) => Ok(*r),
+        Value::Numeric(d) => Ok(d.to_f64()),
         Value::Text(s) => s
             .trim()
             .parse::<f64>()
@@ -909,6 +953,7 @@ fn needs_relational(sel: &SelectStmt) -> bool {
             Some(FromClause::Join { .. }) | Some(FromClause::Derived { .. })
         )
         || select_has_subquery(sel)
+        || crate::window::has_window(sel, true)
 }
 
 /// Whether any clause of `sel` contains a subquery expression.
@@ -953,6 +998,13 @@ fn single_table_select(
         }
     }
 
+    // B-tree access path (#134): an index range/equality scan and/or an
+    // index-ordered scan for `ORDER BY … LIMIT`. Every candidate still passes
+    // the same visibility + RLS + WHERE checks below.
+    if let Some(rs) = index_select(store, sel, table, &rls, snapshot, writer, params)? {
+        return Ok(rs);
+    }
+
     // Visible rows passing RLS and WHERE.
     let mut matched: Vec<&Vec<Value>> = Vec::new();
     for v in &table.rows {
@@ -977,6 +1029,118 @@ fn single_table_select(
     let offset = eval_count(&sel.offset, params)?;
     apply_offset_limit(&mut matched, limit, offset);
     project(sel, schema, &matched, params)
+}
+
+/// The single-table select over a B-tree access path, or `None` when the planner
+/// finds no useful index (#134). Candidates are filtered exactly like the scan
+/// path, so the result equals a full scan's; an index-ordered scan skips the
+/// sort and stops as soon as `OFFSET + LIMIT` rows qualified.
+fn index_select<'t>(
+    store: &Store,
+    sel: &SelectStmt,
+    table: &'t crate::store::Table,
+    rls: &RlsRead,
+    snapshot: u64,
+    writer: Option<u64>,
+    params: &[Value],
+) -> Result<Option<ResultSet>> {
+    let schema = &table.schema;
+    let aggregated = is_aggregated(sel);
+    let order = if aggregated {
+        Vec::new()
+    } else {
+        resolved_order_keys(sel)
+    };
+    let limit = eval_count(&sel.limit, params)?;
+    let offset = eval_count(&sel.offset, params)?;
+    let Some(scan) = crate::btree::plan(
+        store,
+        &schema.name,
+        sel.filter.as_ref(),
+        &order,
+        limit.is_some(),
+        params,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(ix) = store.btree(&scan.index) else {
+        return Ok(None);
+    };
+    let mut matched: Vec<&'t Vec<Value>> = Vec::new();
+    let accept = |vid: u64, matched: &mut Vec<&'t Vec<Value>>| -> Result<()> {
+        let Some(v) = table.version(vid) else {
+            return Ok(());
+        };
+        if !row_visible(v, snapshot, writer) {
+            return Ok(());
+        }
+        let ctx = EvalCtx::row(&v.values, schema, params);
+        if rls.passes(&ctx)? && predicate(&sel.filter, &ctx)? {
+            matched.push(&v.values);
+        }
+        Ok(())
+    };
+    if scan.is_ordered() && !aggregated {
+        let want = limit.map(|l| l.max(0) as usize + offset.unwrap_or(0).max(0) as usize);
+        crate::btree::for_each_ordered(ix, &scan, |vid| {
+            accept(vid, &mut matched)?;
+            Ok(want.map_or(true, |w| matched.len() < w))
+        })?;
+    } else {
+        for vid in crate::btree::scan_vids(ix, &scan) {
+            accept(vid, &mut matched)?;
+        }
+        if aggregated {
+            return grouped_select(sel, schema, &matched, params).map(Some);
+        }
+        order_matched(sel, schema, &mut matched, params)?;
+    }
+    apply_offset_limit(&mut matched, limit, offset);
+    project(sel, schema, &matched, params).map(Some)
+}
+
+/// What `EXPLAIN` needs to name a single-table SELECT's access path, computed
+/// exactly as [`single_table_select`] plans it: `(table, filter, ORDER BY keys,
+/// has LIMIT)`; `None` when the query takes the relational path (no index use).
+pub(crate) fn select_access_inputs<'s>(
+    store: &Store,
+    sel: &'s SelectStmt,
+) -> Option<(&'s str, Option<&'s Expr>, Vec<OrderKey>, bool)> {
+    let Some(FromClause::Table { name, .. }) = &sel.from else {
+        return None;
+    };
+    if needs_relational(sel) || store.table(name).is_none() {
+        return None;
+    }
+    let order = if is_aggregated(sel) {
+        Vec::new()
+    } else {
+        resolved_order_keys(sel)
+    };
+    Some((
+        name.as_str(),
+        sel.filter.as_ref(),
+        order,
+        sel.limit.is_some(),
+    ))
+}
+
+/// The rows a single-table UPDATE/DELETE examines: the B-tree candidates for its
+/// `WHERE` when an index applies (#134), else every version. Vid order either
+/// way, so the statement visits matching rows in the same order.
+fn dml_rows<'t>(
+    store: &'t Store,
+    table: &'t crate::store::Table,
+    filter: &Option<Expr>,
+    params: &[Value],
+) -> Result<Vec<&'t RowVersion>> {
+    Ok(
+        match crate::btree::candidate_rows(store, &table.schema.name, filter.as_ref(), params)? {
+            Some(rows) => rows,
+            None => table.rows.iter().collect(),
+        },
+    )
 }
 
 /// Whether an expression tree contains a subquery node anywhere.
@@ -1025,6 +1189,8 @@ fn lit_type(v: &Value) -> ColumnType {
         Value::Real(_) => ColumnType::Real,
         Value::Blob(_) => ColumnType::Blob,
         Value::Vector(x) => ColumnType::Vector(x.len() as u32),
+        Value::Numeric(_) => ColumnType::Numeric(None),
+        Value::Temporal(t) => ColumnType::Temporal(t.kind()),
         _ => ColumnType::Text,
     }
 }
@@ -1389,7 +1555,7 @@ fn knn_select(
 fn expr_type(expr: &Expr, schema: Option<&TableSchema>) -> ColumnType {
     match expr {
         Expr::Int(_) => ColumnType::Integer,
-        Expr::Real(_) => ColumnType::Real,
+        Expr::Numeric(_) => ColumnType::Numeric(None),
         Expr::Str(_) => ColumnType::Text,
         Expr::Vector(v) => ColumnType::Vector(v.len() as u32),
         Expr::Lit(v) => lit_type(v),
@@ -1407,7 +1573,14 @@ fn expr_type(expr: &Expr, schema: Option<&TableSchema>) -> ColumnType {
             Some(s) => agg_type(*func, arg, s),
             None => ColumnType::Text,
         },
-        Expr::Func { name, .. } => func_type(name),
+        Expr::Binary { op, l, r } => {
+            numeric_binary_type(*op, expr_type(l, schema), expr_type(r, schema))
+                .unwrap_or(ColumnType::Text)
+        }
+        Expr::Func { name, args } => {
+            numeric_func_type(name, args.first().map(|a| expr_type(a, schema)))
+                .unwrap_or_else(|| func_type(name))
+        }
         Expr::Qualified(_, name) => schema
             .and_then(|s| s.column_index(name).map(|i| s.columns[i].ty))
             .unwrap_or(ColumnType::Text),
@@ -1415,8 +1588,42 @@ fn expr_type(expr: &Expr, schema: Option<&TableSchema>) -> ColumnType {
     }
 }
 
+/// NUMERIC arithmetic stays NUMERIC unless a REAL operand makes it REAL
+/// (Postgres: int ⊕ numeric is numeric, numeric ⊕ float8 is float8). `None`
+/// when neither side is NUMERIC — the caller keeps its pre-#135 default.
+fn numeric_binary_type(op: BinOp, l: ColumnType, r: ColumnType) -> Option<ColumnType> {
+    let arith = matches!(
+        op,
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+    );
+    let num = |t: ColumnType| matches!(t, ColumnType::Numeric(_));
+    if !arith || !(num(l) || num(r)) {
+        return None;
+    }
+    Some(if l == ColumnType::Real || r == ColumnType::Real {
+        ColumnType::Real
+    } else {
+        ColumnType::Numeric(None)
+    })
+}
+
+/// The exact-math functions return NUMERIC for a NUMERIC argument.
+fn numeric_func_type(name: &str, first: Option<ColumnType>) -> Option<ColumnType> {
+    let exact = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "round" | "trunc" | "ceil" | "ceiling" | "floor" | "abs" | "sign" | "mod"
+    );
+    match first {
+        Some(ColumnType::Numeric(_)) if exact => Some(ColumnType::Numeric(None)),
+        _ => None,
+    }
+}
+
 /// Best-effort result type of a scalar function (for column-OID reporting).
 fn func_type(name: &str) -> ColumnType {
+    if let Some(k) = crate::temporal::func_kind(&name.to_ascii_lowercase()) {
+        return ColumnType::Temporal(k);
+    }
     match name.to_ascii_lowercase().as_str() {
         "length" | "char_length" | "character_length" | "abs" | "instr" | "strpos" | "sign"
         | "extract" | "unixepoch" => ColumnType::Integer,
@@ -1431,26 +1638,37 @@ fn cast_column_type(t: CastTarget) -> ColumnType {
     match t {
         CastTarget::Int | CastTarget::Bool => ColumnType::Integer,
         CastTarget::Real => ColumnType::Real,
+        CastTarget::Numeric(typmod) => ColumnType::Numeric(typmod),
+        CastTarget::Bytea => ColumnType::Blob,
+        CastTarget::Temporal(kind) => ColumnType::Temporal(kind),
         CastTarget::Text | CastTarget::Passthrough => ColumnType::Text,
     }
 }
 
 /// Best-effort static type of an aggregate result.
 fn agg_type(func: AggFunc, arg: &AggArg, schema: &TableSchema) -> ColumnType {
+    let arg_type = match arg {
+        AggArg::Expr(e) => Some(expr_type(e, Some(schema))),
+        AggArg::Star => None,
+    };
     match func {
         AggFunc::Count => ColumnType::Integer,
-        AggFunc::Avg => ColumnType::Real,
+        AggFunc::Sum | AggFunc::Avg => sum_avg_type(arg_type),
         AggFunc::JsonAgg | AggFunc::GroupConcat => ColumnType::Text,
-        AggFunc::Sum => match arg {
-            AggArg::Expr(e) if matches!(expr_type(e, Some(schema)), ColumnType::Real) => {
-                ColumnType::Real
-            }
-            _ => ColumnType::Integer,
-        },
-        AggFunc::Min | AggFunc::Max => match arg {
-            AggArg::Expr(e) => expr_type(e, Some(schema)),
-            AggArg::Star => ColumnType::Text,
-        },
+        AggFunc::Min | AggFunc::Max => arg_type.unwrap_or(ColumnType::Text),
+    }
+}
+
+/// The static type of `sum`/`avg` (#156): Postgres returns `numeric` for both
+/// over integers (`sum(bigint)` cannot overflow, `avg(integer)` is exact) and
+/// over numeric, and `double precision` over floats. An argument of unknown
+/// static type is assumed integral — the common case (`sum(CASE …)`,
+/// `sum(coalesce(x, 0))`); pgwire converts a REAL that turns up at runtime to
+/// the advertised `numeric` exactly (#158).
+pub(crate) fn sum_avg_type(arg: Option<ColumnType>) -> ColumnType {
+    match arg {
+        Some(ColumnType::Real) => ColumnType::Real,
+        _ => ColumnType::Numeric(None),
     }
 }
 
@@ -1737,15 +1955,11 @@ fn compute_aggregate(
                 }
             })
             .unwrap_or(Value::Null),
-        AggFunc::Sum => {
-            if vals.is_empty() {
-                Value::Null
-            } else if vals.iter().all(|v| matches!(v, Value::Int(_))) {
-                Value::Int(vals.iter().map(li).sum())
-            } else {
-                Value::Real(vals.iter().map(|v| num(v).unwrap_or(0.0)).sum())
-            }
+        AggFunc::Sum | AggFunc::Avg if vals.is_empty() => Value::Null,
+        AggFunc::Sum | AggFunc::Avg if exact_numeric_fold(&vals) => {
+            return numeric_sum_avg(func, &vals);
         }
+        AggFunc::Sum => Value::Real(vals.iter().map(|v| num(v).unwrap_or(0.0)).sum()),
         AggFunc::Avg => {
             if vals.is_empty() {
                 Value::Null
@@ -1755,6 +1969,30 @@ fn compute_aggregate(
             }
         }
     })
+}
+
+/// `sum`/`avg` fold exactly when every value is an integer or NUMERIC — the
+/// group holds nothing REAL or non-numeric. Postgres: sum/avg over integers
+/// and numeric are `numeric` (#156), so `sum` never overflows `bigint` and
+/// `avg(1, 2)` is `1.5000000000000000`.
+fn exact_numeric_fold(vals: &[Value]) -> bool {
+    vals.iter()
+        .all(|v| matches!(v, Value::Numeric(_) | Value::Int(_)))
+}
+
+/// Exact `sum` (scale = the widest input scale) and `avg` (`sum / count` under
+/// Postgres' division-scale rule, e.g. `avg(1, 2)` = `1.5000000000000000`).
+fn numeric_sum_avg(func: AggFunc, vals: &[Value]) -> Result<Value> {
+    let mut sum = Decimal::zero();
+    for v in vals {
+        if let Some(d) = v.as_decimal() {
+            sum = sum.add(&d)?;
+        }
+    }
+    if matches!(func, AggFunc::Avg) {
+        sum = sum.div(&Decimal::from_i64(vals.len() as i64))?;
+    }
+    Ok(Value::Numeric(sum))
 }
 
 fn null_aware_cmp(a: &Value, b: &Value) -> Ordering {
@@ -1782,7 +2020,7 @@ fn agg_name(f: AggFunc) -> String {
 /// The default output column name Postgres would assign an unaliased item: the
 /// column for a bare column ref, the function name for a call/aggregate, else a
 /// positional `?columnN?`-style fallback.
-fn column_name(expr: &Expr, alias: &Option<String>, idx: usize) -> String {
+pub(crate) fn column_name(expr: &Expr, alias: &Option<String>, idx: usize) -> String {
     if let Some(a) = alias {
         return a.clone();
     }
@@ -1792,6 +2030,7 @@ fn column_name(expr: &Expr, alias: &Option<String>, idx: usize) -> String {
         Expr::Aggregate { func, .. } => agg_name(*func),
         Expr::Func { name, .. } => name.to_ascii_lowercase(),
         Expr::Cast { e, .. } => column_name(e, &None, idx),
+        Expr::Window(w) => w.func.name().to_string(),
         _ => format!("col{}", idx + 1),
     }
 }
@@ -1801,6 +2040,14 @@ fn column_name(expr: &Expr, alias: &Option<String>, idx: usize) -> String {
 /// helpers plus the JSON builders PostgREST-style projections lean on.
 fn call_func(name: &str, args: Vec<Value>) -> Result<Value> {
     let lname = name.to_ascii_lowercase();
+    if let Some(res) = numeric_func(&lname, &args) {
+        return res;
+    }
+    // Native date/time functions (#137); text/epoch arguments fall through to
+    // the stage-6C library below.
+    if let Some(res) = crate::temporal::call(&lname, &args) {
+        return res;
+    }
     match lname.as_str() {
         // NULL handling.
         "coalesce" => Ok(args
@@ -1965,12 +2212,44 @@ fn call_func(name: &str, args: Vec<Value>) -> Result<Value> {
     }
 }
 
+/// The exact-math functions over a NUMERIC first argument (#135): `round`,
+/// `trunc`, `ceil`/`ceiling`, `floor`, `abs`, `sign`, `mod` keep the value
+/// exact (Postgres semantics, half away from zero). `None` → not applicable;
+/// the float/int implementations in [`call_func`] handle every other case.
+fn numeric_func(name: &str, args: &[Value]) -> Option<Result<Value>> {
+    let Some(Value::Numeric(x)) = args.first() else {
+        return None;
+    };
+    // The optional digits argument (`round(x, 2)`); NULL → NULL.
+    let digits = match args.get(1) {
+        None => Some(0),
+        Some(Value::Null) => None,
+        Some(_) => Some(num_arg(args, 1).unwrap_or(0.0) as i64),
+    };
+    let n = |d: Decimal| Some(Ok(Value::Numeric(d)));
+    match name {
+        "round" => digits.map_or(Some(Ok(Value::Null)), |s| n(x.round(s))),
+        "trunc" => digits.map_or(Some(Ok(Value::Null)), |s| n(x.trunc(s))),
+        "ceil" | "ceiling" => n(x.ceil()),
+        "floor" => n(x.floor()),
+        "abs" => n(x.abs()),
+        "sign" if x.is_nan() => n(Decimal::nan()),
+        "sign" => n(Decimal::from_i64(x.signum())),
+        "mod" => match args.get(1) {
+            Some(Value::Null) | None => Some(Ok(Value::Null)),
+            Some(_) => numeric_arith(ArithOp::Mod, &args[0], &args[1]),
+        },
+        _ => None,
+    }
+}
+
 /// A numeric argument as `f64` (Int/Real, or numeric text); `None` for NULL,
 /// missing, or non-numeric.
 fn num_arg(args: &[Value], i: usize) -> Option<f64> {
     match args.get(i) {
         Some(Value::Int(n)) => Some(*n as f64),
         Some(Value::Real(r)) => Some(*r),
+        Some(Value::Numeric(d)) => Some(d.to_f64()),
         Some(Value::Text(s)) => s.trim().parse::<f64>().ok(),
         _ => None,
     }
@@ -1982,6 +2261,7 @@ fn unary_real(args: &[Value], name: &str, f: impl Fn(f64) -> f64) -> Result<Valu
         Some(Value::Null) | None => Ok(Value::Null),
         Some(Value::Int(n)) => Ok(Value::Real(f(*n as f64))),
         Some(Value::Real(r)) => Ok(Value::Real(f(*r))),
+        Some(Value::Numeric(d)) => Ok(Value::Real(f(d.to_f64()))),
         Some(other) => Err(EngineError::sql(format!(
             "{name}() of {}",
             other.type_name()
@@ -2110,6 +2390,19 @@ pub(crate) fn eval_const_sql(sql: &str) -> Result<Value> {
     eval(&expr, &EvalCtx::root(&[]))
 }
 
+/// Evaluate `e` against one row of `schema` with no parameters — B-tree key and
+/// partial-index predicate evaluation (#134, `btree.rs`).
+pub(crate) fn eval_row_expr(e: &Expr, row: &[Value], schema: &TableSchema) -> Result<Value> {
+    eval(e, &EvalCtx::row(row, schema, &[]))
+}
+
+/// Evaluate a row-independent expression (an index probe constant, #134).
+pub(crate) fn eval_const_expr(e: &Expr, params: &[Value]) -> Result<Value> {
+    eval(e, &EvalCtx::root(params))
+}
+
+mod upsert;
+
 /// A composite key string for a tuple of columns (NULL-distinct uniqueness
 /// keying), reusing the per-value [`value_key`] encoding.
 fn composite_key(vals: &[Value], cols: &[usize]) -> String {
@@ -2134,27 +2427,33 @@ fn check_secondary_uniques(
     owner: u64,
 ) -> Result<()> {
     let pk = schema.primary_key_indices();
+    let exclude: HashSet<u64> = exclude.iter().copied().collect();
     for set in schema.unique_sets() {
         if set == pk {
             continue; // the primary key is enforced on its own path
         }
-        let mut seen: HashSet<String> = HashSet::new();
-        if let Some(t) = store.table(table) {
-            for v in &t.rows {
-                if exclude.contains(&v.vid) || !v.visible_to_writer(store.committed_lsn, owner) {
-                    continue;
-                }
-                if set.iter().any(|&i| v.values[i].is_null()) {
-                    continue;
-                }
-                seen.insert(composite_key(&v.values, &set));
-            }
-        }
+        // Each new row is probed through the set's backing B-tree (#134)
+        // instead of re-keying the whole table.
+        let mut batch: HashSet<String> = HashSet::new();
         for row in new_rows {
             if set.iter().any(|&i| row[i].is_null()) {
                 continue;
             }
-            if !seen.insert(composite_key(row, &set)) {
+            let key = composite_key(row, &set);
+            let mut live = false;
+            for v in key_rows(store, table, &set, row) {
+                if exclude.contains(&v.vid) || composite_key(&v.values, &set) != key {
+                    continue;
+                }
+                if v.visible_to_writer(store.committed_lsn, owner) {
+                    live = true;
+                } else if v.create_lsn == PENDING && v.owner != owner && v.delete_lsn == 0 {
+                    // A concurrent in-flight writer is inserting this key (its
+                    // group-commit append may not be durable yet): retryable.
+                    return Err(crate::btree::unique_race(table, "UNIQUE"));
+                }
+            }
+            if live || !batch.insert(key) {
                 let names: Vec<&str> = set
                     .iter()
                     .map(|&i| schema.columns[i].name.as_str())
@@ -2167,12 +2466,62 @@ fn check_secondary_uniques(
             }
         }
     }
-    Ok(())
+    // User `CREATE UNIQUE INDEX` (incl. expression / partial) indexes.
+    crate::btree::check_unique_indexes(store, table, new_rows, &exclude, owner)
+}
+
+/// Versions of `table` that may share the key `vals[cols]`: the candidates of
+/// the B-tree backing that key (#134), else every version. A superset — callers
+/// compare keys and visibility themselves.
+fn key_rows<'t>(
+    store: &'t Store,
+    table: &str,
+    cols: &[usize],
+    vals: &[Value],
+) -> Vec<&'t RowVersion> {
+    let Some(t) = store.table(table) else {
+        return Vec::new();
+    };
+    match crate::btree::key_candidates(store, table, cols, vals) {
+        Some(vids) => vids.into_iter().filter_map(|v| t.version(v)).collect(),
+        None => t.rows.iter().collect(),
+    }
+}
+
+/// Probe the primary key `pk` for the key of `vals`: the vid of the version this
+/// writer sees live in the latest committed state (checked at `committed_lsn`,
+/// not the possibly-stale txn snapshot) or as its own pending insert — a clash —
+/// and whether a *concurrent* in-flight writer is inserting that key (a
+/// retryable conflict). Versions in `exclude` (rows an UPDATE rewrites) are
+/// skipped. Index-backed (#134): O(log n) per row, not a table re-key.
+fn pk_probe(
+    store: &Store,
+    table: &str,
+    pk: &[usize],
+    vals: &[Value],
+    me: u64,
+    exclude: &HashSet<u64>,
+) -> (Option<u64>, bool) {
+    let key = composite_key(vals, pk);
+    let mut clash = None;
+    let mut pending = false;
+    for v in key_rows(store, table, pk, vals) {
+        if exclude.contains(&v.vid) || composite_key(&v.values, pk) != key {
+            continue;
+        }
+        if v.visible_to_writer(store.committed_lsn, me) {
+            clash = Some(v.vid);
+        } else if v.create_lsn == PENDING && v.owner != me && v.delete_lsn == 0 {
+            pending = true;
+        }
+    }
+    (clash, pending)
 }
 
 /// A timestamp value (Int epoch, or ISO-8601 / `'now'` text) as epoch seconds.
 fn value_to_epoch(v: Option<&Value>) -> Option<i64> {
     match v {
+        Some(Value::Temporal(t)) => t.unix_secs(),
         Some(Value::Int(i)) => Some(*i),
         Some(Value::Real(r)) => Some(*r as i64),
         Some(Value::Text(s)) => {
@@ -2428,6 +2777,10 @@ fn value_to_json(v: &Value) -> String {
             let parts: Vec<String> = xs.iter().map(|x| format!("{x}")).collect();
             format!("[{}]", parts.join(","))
         }
+        // An exact decimal is already valid JSON number text.
+        Value::Numeric(d) => d.to_string(),
+        // Date/time as Postgres' JSON form (ISO-8601 `T`, `+HH:MM`).
+        Value::Temporal(t) => json_quote(&t.json_text()),
     }
 }
 
@@ -2588,36 +2941,15 @@ fn append_version(
         delete_lsn: 0,
         owner,
     });
+    // B-tree indexes (#134) are maintained eagerly — the PK/UNIQUE probes of
+    // later rows in the same statement must see this one.
+    store.btree_row_inserted(table, vid, vals);
     wal.push(WalOp::Insert {
         table: table.to_string(),
         vid,
         values: vals.to_vec(),
     });
     vid
-}
-
-/// For a table with primary-key columns `pk` (possibly composite): composite
-/// keys live in committed state mapped to their row vid (the rows an upsert may
-/// replace/update), plus the keys a concurrent in-flight writer is inserting (a
-/// clash there is retryable).
-fn pk_index(
-    store: &Store,
-    table: &str,
-    pk: &[usize],
-    me: u64,
-) -> (HashMap<String, u64>, HashSet<String>) {
-    let mut committed = HashMap::new();
-    let mut pending = HashSet::new();
-    if let Some(t) = store.table(table) {
-        for v in &t.rows {
-            if v.visible_to_writer(store.committed_lsn, me) {
-                committed.insert(composite_key(&v.values, pk), v.vid);
-            } else if v.create_lsn == PENDING && v.owner != me && v.delete_lsn == 0 {
-                pending.insert(composite_key(&v.values, pk));
-            }
-        }
-    }
-    (committed, pending)
 }
 
 /// Per-statement write context: the MVCC snapshot, the in-flight writer id, and
@@ -2777,7 +3109,7 @@ fn finalize_cell(
 ) -> Result<Value> {
     Ok(match slot {
         Some(v) => {
-            let v = c.ty.coerce(v.clone());
+            let v = c.ty.coerce_checked(v.clone())?;
             if c.autoincrement {
                 if let Value::Int(n) = &v {
                     *autoinc = (*autoinc).max(n + 1);
@@ -2791,7 +3123,7 @@ fn finalize_cell(
             Value::Int(a)
         }
         None => match &c.default_sql {
-            Some(d) => c.ty.coerce(eval_const_sql(d)?),
+            Some(d) => c.ty.coerce_checked(eval_const_sql(d)?)?,
             None => Value::Null,
         },
     })
@@ -2823,7 +3155,23 @@ fn apply_insert(
     let pk_cols = schema.primary_key_indices();
     let actx = ApplyCtx { schema, table, wc };
 
-    if pk_cols.is_empty() {
+    if !matches!(on_conflict, OnConflict::Error) {
+        // Upserts (#134): each row is resolved against every unique key.
+        for vals in staged {
+            let Some(produced) = upsert::upsert_row(store, &actx, vals, on_conflict, &mut wal)?
+            else {
+                continue; // skipped (DO NOTHING / OR IGNORE / DO UPDATE … WHERE)
+            };
+            let vid = store
+                .table(table)
+                .and_then(|t| t.rows.last())
+                .map_or(0, |r| r.vid);
+            if maintain {
+                new_index_rows.push((vid, produced.clone()));
+            }
+            affected.push(produced);
+        }
+    } else if pk_cols.is_empty() {
         // No primary key → no conflict is possible; straight inserts.
         for vals in staged {
             let vid = append_version(store, table, &vals, wc.owner, &mut wal);
@@ -2834,18 +3182,16 @@ fn apply_insert(
         }
     } else {
         let pk_name = pk_names(schema, &pk_cols);
-        let (mut live_vid, pending) = pk_index(store, table, &pk_cols, wc.owner);
+        let none = HashSet::new();
         for vals in staged {
-            let key = composite_key(&vals, &pk_cols);
-            if pending.contains(&key) {
+            let (clash, pending) = pk_probe(store, table, &pk_cols, &vals, wc.owner, &none);
+            if pending {
                 return Err(EngineError::new(
                     crate::error::EngineStatus::ErrConflict,
                     format!("write conflict: {table}.{pk_name} is being inserted by a concurrent transaction"),
                 ));
             }
-            let clash = live_vid.get(&key).copied();
-            let Some(produced) =
-                apply_insert_row(store, &actx, vals, clash, on_conflict, &pk_name, &mut wal)?
+            let Some(produced) = apply_insert_row(store, &actx, vals, clash, &pk_name, &mut wal)?
             else {
                 continue; // DO NOTHING skipped this row
             };
@@ -2854,7 +3200,6 @@ fn apply_insert(
                 .and_then(|t| t.rows.last())
                 .map(|r| &r.vid)
                 .unwrap();
-            live_vid.insert(key, vid);
             if maintain {
                 new_index_rows.push((vid, produced.clone()));
             }
@@ -2879,37 +3224,25 @@ fn apply_insert(
     })
 }
 
-/// Apply one staged row given its primary-key clash (if any) and the conflict
-/// action, appending the inserted/updated version. Returns the produced row, or
-/// `None` when the row was skipped (`DO NOTHING`).
+/// Apply one staged row of a plain `INSERT` given its primary-key clash (if
+/// any): a clash is a `UNIQUE` violation, otherwise the row is appended.
+/// Upserts resolve their conflicts in [`upsert::upsert_row`] instead (#134).
 fn apply_insert_row(
     store: &mut Store,
     actx: &ApplyCtx,
     vals: Vec<Value>,
     clash: Option<u64>,
-    on_conflict: &OnConflict,
     pk_name: &str,
     wal: &mut Vec<WalOp>,
 ) -> Result<Option<Vec<Value>>> {
     let table = actx.table;
-    let Some(old_vid) = clash else {
-        append_version(store, table, &vals, actx.wc.owner, wal);
-        return Ok(Some(vals));
-    };
-    match on_conflict {
-        OnConflict::Error => Err(EngineError::constraint(format!(
+    if clash.is_some() {
+        return Err(EngineError::constraint(format!(
             "UNIQUE constraint failed: {table}.{pk_name}"
-        ))),
-        OnConflict::Nothing => Ok(None),
-        OnConflict::Replace => {
-            supersede(store, table, old_vid, actx.wc.owner, wal);
-            append_version(store, table, &vals, actx.wc.owner, wal);
-            Ok(Some(vals))
-        }
-        OnConflict::Update { sets, filter } => {
-            upsert_update(store, actx, old_vid, &vals, sets, filter, wal)
-        }
+        )));
     }
+    append_version(store, table, &vals, actx.wc.owner, wal);
+    Ok(Some(vals))
 }
 
 /// The `ON CONFLICT DO UPDATE` branch: compute the new row from the existing one
@@ -2947,10 +3280,15 @@ fn upsert_update(
         let idx = schema
             .column_index(col)
             .ok_or_else(|| EngineError::sql(format!("no such column: {col}")))?;
-        nv[idx] = schema.columns[idx].ty.coerce(eval(expr, &ctx)?);
+        nv[idx] = schema.columns[idx].ty.coerce_checked(eval(expr, &ctx)?)?;
     }
     check_not_null(schema, &nv, table)?;
     check_vector_dims(schema, &nv, table)?;
+    // The rewritten row must not take another row's unique key (#134).
+    let others = upsert::unique_holders(store, actx, &nv, &HashSet::from([old_vid]))?;
+    if let Some(h) = others.first() {
+        return Err(h.violation());
+    }
     supersede(store, table, old_vid, actx.wc.owner, wal);
     append_version(store, table, &nv, actx.wc.owner, wal);
     Ok(Some(nv))
@@ -3053,7 +3391,7 @@ fn collect_delete_victims(
     let t = store.table(table).unwrap();
     let mut victims = Vec::new();
     let mut affected: Vec<Vec<Value>> = Vec::new();
-    for v in &t.rows {
+    for v in dml_rows(store, t, filter, wc.params)? {
         if !v.visible_to_writer(wc.snapshot, wc.owner) {
             continue;
         }
@@ -3213,7 +3551,7 @@ fn compute_updates_join(
             check_no_conflict(v, wc.snapshot, wc.owner)?;
             let mut nv = v.values.clone();
             for (idx, expr) in &targets {
-                nv[*idx] = schema.columns[*idx].ty.coerce(eval(expr, &ctx)?);
+                nv[*idx] = schema.columns[*idx].ty.coerce_checked(eval(expr, &ctx)?)?;
             }
             check_not_null(schema, &nv, table)?;
             check_vector_dims(schema, &nv, table)?;
@@ -3257,7 +3595,7 @@ fn compute_updates(
 
     let t = store.table(table).unwrap();
     let mut updates: Vec<(u64, Vec<Value>)> = Vec::new();
-    for v in &t.rows {
+    for v in dml_rows(store, t, filter, wc.params)? {
         if !v.visible_to_writer(wc.snapshot, wc.owner) {
             continue;
         }
@@ -3271,7 +3609,7 @@ fn compute_updates(
         check_no_conflict(v, wc.snapshot, wc.owner)?;
         let mut nv = v.values.clone();
         for (idx, expr) in &targets {
-            nv[*idx] = schema.columns[*idx].ty.coerce(eval(expr, &ctx)?);
+            nv[*idx] = schema.columns[*idx].ty.coerce_checked(eval(expr, &ctx)?)?;
         }
         check_not_null(schema, &nv, table)?;
         check_vector_dims(schema, &nv, table)?;
@@ -3294,11 +3632,12 @@ fn check_update_uniques(
     let updated_vids: Vec<u64> = updates.iter().map(|(vid, _)| *vid).collect();
     let pk_cols = schema.primary_key_indices();
     if !pk_cols.is_empty() {
-        let (mut committed, pending) = pk_keys(store, table, &pk_cols, owner, &updated_vids);
+        let exclude: HashSet<u64> = updated_vids.iter().copied().collect();
+        let mut seen: HashSet<String> = HashSet::new();
         let pk_name = pk_names(schema, &pk_cols);
         for (_, nv) in updates {
-            let key = composite_key(nv, &pk_cols);
-            if pending.contains(&key) {
+            let (clash, pending) = pk_probe(store, table, &pk_cols, nv, owner, &exclude);
+            if pending {
                 return Err(EngineError::new(
                     crate::error::EngineStatus::ErrConflict,
                     format!(
@@ -3306,7 +3645,7 @@ fn check_update_uniques(
                     ),
                 ));
             }
-            if !committed.insert(key) {
+            if clash.is_some() || !seen.insert(composite_key(nv, &pk_cols)) {
                 return Err(EngineError::constraint(format!(
                     "UNIQUE constraint failed: {table}.{pk_name}"
                 )));
@@ -3357,40 +3696,33 @@ fn apply_updates(
     })
 }
 
-/// PK keys that would clash with a new value, split into two buckets:
-///
-/// * `committed` — keys of rows live in the latest committed state (checked at
-///   `committed_lsn`, not the possibly-stale txn snapshot, so a value committed
-///   by another transaction after we began is still seen) plus our own pending
-///   inserts. A clash here is a hard `UNIQUE` violation.
-/// * `pending` — keys another *concurrent* in-flight writer is inserting. A
-///   clash here is a (retryable) conflict, since the key may be free on retry.
-///
-/// Rows whose vid is in `exclude` (e.g. the rows an UPDATE is rewriting) are
-/// skipped.
-fn pk_keys(
-    store: &Store,
+/// #133: apply the row rewrites of a foreign-key referential action (`ON …
+/// CASCADE` key updates, `SET NULL`, `SET DEFAULT`) to `table`, validated like
+/// an UPDATE (NOT NULL, CHECK, PRIMARY KEY / UNIQUE). Row-level security is not
+/// applied, as in Postgres, where referential actions run as the table owner.
+/// Returns the emitted `(Delete old, Insert new)` op pairs, in input order.
+pub(crate) fn apply_fk_updates(
+    store: &mut Store,
     table: &str,
-    pk: &[usize],
-    me: u64,
-    exclude: &[u64],
-) -> (HashSet<String>, HashSet<String>) {
-    let mut committed = HashSet::new();
-    let mut pending = HashSet::new();
-    if let Some(t) = store.table(table) {
-        for v in &t.rows {
-            if exclude.contains(&v.vid) {
-                continue;
-            }
-            if v.visible_to_writer(store.committed_lsn, me) {
-                committed.insert(composite_key(&v.values, pk));
-            } else if v.create_lsn == PENDING && v.owner != me && v.delete_lsn == 0 {
-                // A live pending insert owned by a concurrent in-flight writer.
-                pending.insert(composite_key(&v.values, pk));
-            }
-        }
+    updates: Vec<(u64, Vec<Value>)>,
+    wc: &WriteCtx,
+) -> Result<Vec<WalOp>> {
+    let schema = store
+        .table(table)
+        .ok_or_else(|| EngineError::sql(format!("no such table: {table}")))?
+        .schema
+        .clone();
+    let check_exprs: Vec<Expr> = schema
+        .checks
+        .iter()
+        .map(|s| crate::sql::parse_expr(s))
+        .collect::<Result<_>>()?;
+    for (_, nv) in &updates {
+        check_not_null(&schema, nv, table)?;
+        check_row_constraints(&check_exprs, &schema, nv)?;
     }
-    (committed, pending)
+    check_update_uniques(store, &schema, table, &updates, wc.owner)?;
+    Ok(apply_updates(store, &schema, table, updates, None, wc)?.wal)
 }
 
 /// First-committer-wins, extended for concurrent in-flight writers. A row this
@@ -3421,6 +3753,9 @@ fn value_key(v: &Value) -> String {
         Value::Text(s) => format!("t{s}"),
         Value::Blob(b) => format!("b{}", crate::value::base64_encode(b)),
         Value::Vector(_) => format!("v{}", crate::value::format_vector(v.as_vector().unwrap())),
+        // Normalized so `1.5` and `1.50` group / dedupe together.
+        Value::Numeric(d) => format!("n{}", d.normalized()),
+        Value::Temporal(t) => t.key(),
     }
 }
 
@@ -3516,6 +3851,9 @@ mod relational {
         ctes: &HashMap<String, Relation>,
         apply_tail: bool,
     ) -> Result<ResultSet> {
+        if crate::window::has_window(sel, apply_tail) {
+            return window_core(store, sel, snapshot, writer, params, ctes, apply_tail);
+        }
         let rel = build_from(store, sel.from.as_ref(), snapshot, writer, params, ctes)?;
         let cols = &rel.cols;
         let scan = Scan {
@@ -3563,6 +3901,28 @@ mod relational {
             types,
             rows,
         })
+    }
+
+    /// A core with window functions (#138): run its window-free inner core, add
+    /// the window columns, then project / order / limit over that relation.
+    fn window_core(
+        store: &Store,
+        sel: &SelectStmt,
+        snapshot: u64,
+        writer: Option<u64>,
+        params: &[Value],
+        ctes: &HashMap<String, Relation>,
+        apply_tail: bool,
+    ) -> Result<ResultSet> {
+        let plan = crate::window::plan(sel, apply_tail)?;
+        let inner = eval_core(store, &plan.inner, snapshot, writer, params, ctes, false)?;
+        let (ext, outer) = crate::window::finish(plan, inner)?;
+        let mut scope = HashMap::new();
+        scope.insert(
+            crate::window::REL.to_string(),
+            relation_from_result(crate::window::REL, ext),
+        );
+        eval_core(store, &outer, snapshot, writer, params, &scope, apply_tail)
     }
 
     /// The store + snapshot + params a relational scan reads against, bundled so
@@ -3884,10 +4244,131 @@ mod relational {
         }
     }
 
+    /// The equality conjuncts of a join condition (`USING` pairs and `ON … a = b
+    /// …` between one column of each side), as `(left, right)` positions in the
+    /// combined `[l | r]` row, where `lw` is the left width (#134).
+    fn equi_pairs(jc: &JoinCtx, lw: usize) -> Vec<(usize, usize)> {
+        fn col_pos(e: &Expr, cols: &[RelCol]) -> Option<usize> {
+            match e {
+                Expr::Column(n) => resolve_col(cols, None, n).ok(),
+                Expr::Qualified(t, n) => resolve_col(cols, Some(t), n).ok(),
+                _ => None,
+            }
+        }
+        fn conjuncts<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+            match e {
+                Expr::Binary {
+                    op: BinOp::And,
+                    l,
+                    r,
+                } => {
+                    conjuncts(l, out);
+                    conjuncts(r, out);
+                }
+                other => out.push(other),
+            }
+        }
+        let mut out: Vec<(usize, usize)> = jc.pairs.to_vec();
+        let mut conj = Vec::new();
+        if let Some(on) = jc.on {
+            conjuncts(on, &mut conj);
+        }
+        for c in conj {
+            if let Expr::Binary {
+                op: BinOp::Eq,
+                l,
+                r,
+            } = c
+            {
+                if let (Some(i), Some(j)) = (col_pos(l, jc.cols), col_pos(r, jc.cols)) {
+                    if i < lw && j >= lw {
+                        out.push((i, j));
+                    } else if j < lw && i >= lw {
+                        out.push((j, i));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Bucket `rel`'s rows by the equality key of columns `keys` (rows with a
+    /// NULL key can never satisfy `=`, so they are left out). Buckets keep row
+    /// order, so a probed join emits rows in the same order as the nested loop.
+    fn bucket(rel: &Relation, keys: &[usize]) -> HashMap<Vec<u8>, Vec<usize>> {
+        let mut m: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        for (i, row) in rel.rows.iter().enumerate() {
+            if let Some(k) = crate::btree::equality_key(keys.iter().map(|&c| &row[c])) {
+                m.entry(k).or_default().push(i);
+            }
+        }
+        m
+    }
+
+    /// An equi-join's inner rows bucketed by key, plus the outer key positions.
+    type EquiBuckets = (HashMap<Vec<u8>, Vec<usize>>, Vec<usize>);
+
+    /// The inner-side rows a join probe for `outer_row` must test: the bucket
+    /// matching its equality key (`buckets` present), else every inner row.
+    fn probe<'r>(
+        inner: &'r Relation,
+        buckets: &'r Option<EquiBuckets>,
+        outer_row: &[Value],
+    ) -> Box<dyn Iterator<Item = &'r Vec<Value>> + 'r> {
+        match buckets {
+            None => Box::new(inner.rows.iter()),
+            Some((b, outer_keys)) => {
+                match crate::btree::equality_key(outer_keys.iter().map(|&c| &outer_row[c]))
+                    .and_then(|k| b.get(&k))
+                {
+                    Some(js) => Box::new(js.iter().map(move |&j| &inner.rows[j])),
+                    None => Box::new(std::iter::empty()),
+                }
+            }
+        }
+    }
+
+    /// Hash-probe setup for an equi-join (#134): `(inner buckets, outer key
+    /// positions)`, or `None` when the condition has no usable equality — the
+    /// join then falls back to the full nested loop. Every candidate pair is
+    /// still checked by [`row_matches`], so results are identical, in order.
+    fn equi_buckets(outer: &Relation, inner: &Relation, jc: &JoinCtx) -> Option<EquiBuckets> {
+        let lw = if jc.swapped {
+            inner.cols.len()
+        } else {
+            outer.cols.len()
+        };
+        let eq = equi_pairs(jc, lw);
+        if eq.is_empty() {
+            return None;
+        }
+        let (ok, ik): (Vec<usize>, Vec<usize>) = eq
+            .iter()
+            .map(|&(i, j)| if jc.swapped { (j - lw, i) } else { (i, j - lw) })
+            .unzip();
+        // Byte-equal keys must find every SQL-equal pair; when the columns hold
+        // kinds where that fails (#135 NUMERIC vs TEXT, f64-compared numbers),
+        // fall back to the nested loop.
+        let kinds = |rel: &Relation, c: usize| {
+            rel.rows
+                .iter()
+                .fold(0u16, |m, r| m | crate::btree::value_bits(&r[c]))
+        };
+        if ok
+            .iter()
+            .zip(&ik)
+            .any(|(&o, &i)| !crate::btree::join_key_safe(kinds(outer, o), kinds(inner, i)))
+        {
+            return None;
+        }
+        Some((bucket(inner, &ik), ok))
+    }
+
     fn join_inner(l: &Relation, r: &Relation, jc: &JoinCtx) -> Result<Vec<Vec<Value>>> {
+        let buckets = equi_buckets(l, r, jc);
         let mut out = Vec::new();
         for lr in &l.rows {
-            for rr in &r.rows {
+            for rr in probe(r, &buckets, lr) {
                 let c = concat(lr, rr);
                 if row_matches(&c, jc.cols, jc.on, jc.pairs, jc.params)? {
                     out.push(c);
@@ -3905,10 +4386,11 @@ mod relational {
         jc: &JoinCtx,
         null_inner: &[Value],
     ) -> Result<Vec<Vec<Value>>> {
+        let buckets = equi_buckets(outer, inner, jc);
         let mut out = Vec::new();
         for orow in &outer.rows {
             let mut any = false;
-            for irow in &inner.rows {
+            for irow in probe(inner, &buckets, orow) {
                 let c = jc.combine(orow, irow);
                 if row_matches(&c, jc.cols, jc.on, jc.pairs, jc.params)? {
                     out.push(c);
@@ -4204,15 +4686,26 @@ mod relational {
                 CastTarget::Passthrough => expr_type_rel(e, cols),
                 other => cast_column_type(*other),
             },
-            Expr::Aggregate { func, arg, .. } => match func {
-                AggFunc::Count => ColumnType::Integer,
-                AggFunc::Avg => ColumnType::Real,
-                AggFunc::JsonAgg | AggFunc::GroupConcat => ColumnType::Text,
-                AggFunc::Sum | AggFunc::Min | AggFunc::Max => match arg {
-                    AggArg::Expr(e) => expr_type_rel(e, cols),
-                    AggArg::Star => ColumnType::Integer,
-                },
-            },
+            Expr::Binary { op, l, r } if op.vec_metric().is_none() => {
+                numeric_binary_type(*op, expr_type_rel(l, cols), expr_type_rel(r, cols))
+                    .unwrap_or(ColumnType::Text)
+            }
+            Expr::Func { name, args } if !args.is_empty() => {
+                numeric_func_type(name, Some(expr_type_rel(&args[0], cols)))
+                    .unwrap_or_else(|| expr_type(expr, None))
+            }
+            Expr::Aggregate { func, arg, .. } => {
+                let arg_type = match arg {
+                    AggArg::Expr(e) => Some(expr_type_rel(e, cols)),
+                    AggArg::Star => None,
+                };
+                match func {
+                    AggFunc::Count => ColumnType::Integer,
+                    AggFunc::Sum | AggFunc::Avg => sum_avg_type(arg_type),
+                    AggFunc::JsonAgg | AggFunc::GroupConcat => ColumnType::Text,
+                    AggFunc::Min | AggFunc::Max => arg_type.unwrap_or(ColumnType::Integer),
+                }
+            }
             other => expr_type(other, None),
         }
     }
@@ -5056,5 +5549,102 @@ mod relational {
             Some(e) => Ok(Some(Box::new(f(e)?))),
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod unique_race_tests {
+    //! #134: UNIQUE checks against another in-flight writer's pending insert.
+    //! Such a version only exists inside a group-commit window (the lane is
+    //! released before the durable append), so it is staged here directly.
+    use super::*;
+    use crate::error::EngineStatus;
+    use crate::sql::Stmt;
+
+    const ME: u64 = 9;
+    const OTHER: u64 = 7;
+
+    fn store_with(ddl: &[&str]) -> Store {
+        let mut ov = crate::ddl::DdlOverlay::new(&Store::default());
+        for d in ddl {
+            let (stmt, _) = crate::sql::parse(d).unwrap();
+            crate::ddl::execute(&mut ov, &stmt, 0).unwrap();
+        }
+        let mut s = ov.store;
+        s.committed_lsn = 1;
+        s
+    }
+
+    fn insert(s: &mut Store, sql: &str, owner: u64) -> Result<Mutation> {
+        let Ok((
+            Stmt::Insert {
+                table,
+                columns,
+                source,
+                on_conflict,
+                returning,
+            },
+            _,
+        )) = crate::sql::parse(sql)
+        else {
+            panic!("not an INSERT: {sql}");
+        };
+        let wc = WriteCtx {
+            snapshot: s.committed_lsn,
+            owner,
+            params: &[],
+        };
+        run_insert(
+            s,
+            &table,
+            &columns,
+            &source,
+            &on_conflict,
+            returning.as_deref(),
+            &wc,
+        )
+    }
+
+    /// A key another writer is inserting is a retryable conflict (not a silent
+    /// duplicate); once it commits it is a violation, once it rolls back it is free.
+    fn race(ddl: &[&str], first: &str, second: &str) {
+        let mut s = store_with(ddl);
+        assert!(insert(&mut s, first, OTHER).is_ok()); // stays PENDING, owned by OTHER
+        let e = insert(&mut s, second, ME)
+            .err()
+            .expect("pending clash must fail");
+        assert_eq!(e.status, EngineStatus::ErrConflict, "{second}");
+
+        let mut committed = s.clone();
+        committed.finalize_owner(OTHER, 2);
+        committed.committed_lsn = 2;
+        let e = insert(&mut committed, second, ME)
+            .err()
+            .expect("committed clash must fail");
+        assert_eq!(e.status, EngineStatus::ErrConstraint, "{second}");
+
+        s.rollback_owner(OTHER);
+        assert!(insert(&mut s, second, ME).is_ok());
+    }
+
+    #[test]
+    fn constraint_unique_sees_concurrent_pending_insert() {
+        race(
+            &["CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT UNIQUE)"],
+            "INSERT INTO u VALUES (1, 'a@x')",
+            "INSERT INTO u VALUES (2, 'a@x')",
+        );
+    }
+
+    #[test]
+    fn unique_index_sees_concurrent_pending_insert() {
+        race(
+            &[
+                "CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT)",
+                "CREATE UNIQUE INDEX u_lemail ON u ((lower(email)))",
+            ],
+            "INSERT INTO u VALUES (1, 'A@x')",
+            "INSERT INTO u VALUES (2, 'a@X')",
+        );
     }
 }
