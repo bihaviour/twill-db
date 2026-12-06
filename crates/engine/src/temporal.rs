@@ -1390,92 +1390,107 @@ fn op_err(op: BinOp, l: &Value, r: &Value) -> EngineError {
 
 fn arith_typed(op: BinOp, l: &Value, r: &Value) -> Result<Value> {
     use Temporal as T;
-    let lt = as_t(l);
-    let rt = as_t(r);
-    match (op, lt, rt) {
-        // date ± integer days
-        (BinOp::Add, Some(T::Date(d)), None) | (BinOp::Add, None, Some(T::Date(d))) => {
-            let n =
-                int_operand(if lt.is_some() { r } else { l }).ok_or_else(|| op_err(op, l, r))?;
-            date_plus_days(d, n)
-        }
-        (BinOp::Sub, Some(T::Date(d)), None) => {
-            let n = int_operand(r).ok_or_else(|| op_err(op, l, r))?;
-            date_plus_days(
-                d,
-                n.checked_neg()
-                    .ok_or_else(|| EngineError::sql("date out of range"))?,
-            )
-        }
-        (BinOp::Sub, Some(T::Date(a)), Some(T::Date(b))) => {
-            if !is_finite_date(a) || !is_finite_date(b) {
-                return Err(EngineError::sql("cannot subtract infinite dates"));
-            }
-            Ok(Value::Int(a as i64 - b as i64))
-        }
-        // date ± interval → timestamp; date + time → timestamp
-        (BinOp::Add, Some(T::Date(d)), Some(T::Interval(iv)))
-        | (BinOp::Add, Some(T::Interval(iv)), Some(T::Date(d))) => {
-            tval(T::Timestamp(ts_plus(date_to_ts(d), iv)?))
-        }
-        (BinOp::Sub, Some(T::Date(d)), Some(T::Interval(iv))) => {
-            tval(T::Timestamp(ts_plus(date_to_ts(d), iv.neg()?)?))
-        }
-        (BinOp::Add, Some(T::Date(d)), Some(T::Time(t)))
-        | (BinOp::Add, Some(T::Time(t)), Some(T::Date(d))) => tval(T::Timestamp(
-            date_to_ts(d).checked_add(t).ok_or_else(ts_range)?,
-        )),
-        // timestamp ± interval
-        (BinOp::Add, Some(T::Timestamp(t)), Some(T::Interval(iv)))
-        | (BinOp::Add, Some(T::Interval(iv)), Some(T::Timestamp(t))) => {
-            tval(T::Timestamp(ts_plus(t, iv)?))
-        }
-        (BinOp::Sub, Some(T::Timestamp(t)), Some(T::Interval(iv))) => {
-            tval(T::Timestamp(ts_plus(t, iv.neg()?)?))
-        }
-        (BinOp::Add, Some(T::TimestampTz(t, _)), Some(T::Interval(iv)))
-        | (BinOp::Add, Some(T::Interval(iv)), Some(T::TimestampTz(t, _))) => {
-            tval(T::TimestampTz(tz_plus(t, iv)?, None))
-        }
-        (BinOp::Sub, Some(T::TimestampTz(t, _)), Some(T::Interval(iv))) => {
-            tval(T::TimestampTz(tz_plus(t, iv.neg()?)?, None))
-        }
-        // time ± interval (wraps), time - time
-        (BinOp::Add, Some(T::Time(t)), Some(T::Interval(iv)))
-        | (BinOp::Add, Some(T::Interval(iv)), Some(T::Time(t))) => tval(T::Time(
-            (t + iv.micros % USECS_PER_DAY).rem_euclid(USECS_PER_DAY),
-        )),
-        (BinOp::Sub, Some(T::Time(t)), Some(T::Interval(iv))) => tval(T::Time(
-            (t - iv.micros % USECS_PER_DAY).rem_euclid(USECS_PER_DAY),
-        )),
-        (BinOp::Sub, Some(T::Time(a)), Some(T::Time(b))) => tval(T::Interval(Interval {
-            micros: a - b,
-            ..Default::default()
-        })),
-        // timestamp - timestamp → interval (justified to days + time)
-        (BinOp::Sub, Some(a @ (T::Timestamp(_) | T::TimestampTz(..) | T::Date(_))), Some(b))
-            if matches!(b, T::Timestamp(_) | T::TimestampTz(..) | T::Date(_)) =>
-        {
-            ts_diff(a, b)
-        }
-        // interval ± interval, interval * / number
-        (BinOp::Add, Some(T::Interval(a)), Some(T::Interval(b))) => tval(T::Interval(a.add(b)?)),
-        (BinOp::Sub, Some(T::Interval(a)), Some(T::Interval(b))) => {
-            tval(T::Interval(a.add(b.neg()?)?))
-        }
-        (BinOp::Mul, Some(T::Interval(iv)), None) | (BinOp::Mul, None, Some(T::Interval(iv))) => {
-            let f = num_of(if lt.is_some() { r } else { l }).ok_or_else(|| op_err(op, l, r))?;
-            tval(T::Interval(iv_mul(iv, f)?))
-        }
-        (BinOp::Div, Some(T::Interval(iv)), None) => {
-            let f = num_of(r).ok_or_else(|| op_err(op, l, r))?;
-            if f == 0.0 {
-                return Err(EngineError::sql("division by zero"));
-            }
-            tval(T::Interval(iv_mul(iv, 1.0 / f)?))
-        }
-        _ => Err(op_err(op, l, r)),
+    // Commutative forms put the date/time (non-interval) operand on the left.
+    let swap = matches!(op, BinOp::Add | BinOp::Mul)
+        && match (as_t(l), as_t(r)) {
+            (None, Some(_)) => true,
+            (Some(T::Interval(_)), Some(t)) => !matches!(t, T::Interval(_)),
+            _ => false,
+        };
+    if swap {
+        return arith_typed(op, r, l);
     }
+    let res = match as_t(l) {
+        Some(T::Date(d)) => date_ops(op, d, r),
+        Some(T::Interval(iv)) => interval_ops(op, iv, r),
+        Some(t) => clock_ops(op, t, r),
+        None => None,
+    };
+    res.unwrap_or_else(|| Err(op_err(op, l, r)))
+}
+
+/// `date ± integer`, `date − date`, `date ± interval`, `date + time`,
+/// `date − timestamp`. `None` = no such operator.
+fn date_ops(op: BinOp, d: i32, r: &Value) -> Option<Result<Value>> {
+    use Temporal as T;
+    Some(match (op, as_t(r)) {
+        (BinOp::Add, None) => date_plus_days(d, int_operand(r)?),
+        (BinOp::Sub, None) => date_plus_days(d, int_operand(r)?.checked_neg()?),
+        (BinOp::Sub, Some(T::Date(b))) => {
+            if !is_finite_date(d) || !is_finite_date(b) {
+                return Some(Err(EngineError::sql("cannot subtract infinite dates")));
+            }
+            Ok(Value::Int(d as i64 - b as i64))
+        }
+        (BinOp::Add, Some(T::Interval(iv))) => {
+            ts_plus(date_to_ts(d), iv).and_then(|t| tval(T::Timestamp(t)))
+        }
+        (BinOp::Sub, Some(T::Interval(iv))) => iv
+            .neg()
+            .and_then(|n| ts_plus(date_to_ts(d), n))
+            .and_then(|t| tval(T::Timestamp(t))),
+        (BinOp::Add, Some(T::Time(t))) => date_to_ts(d)
+            .checked_add(t)
+            .ok_or_else(ts_range)
+            .and_then(|v| tval(T::Timestamp(v))),
+        (BinOp::Sub, Some(b @ (T::Timestamp(_) | T::TimestampTz(..)))) => ts_diff(T::Date(d), b),
+        _ => return None,
+    })
+}
+
+/// `timestamp[tz] ± interval`, `timestamp[tz] − timestamp[tz]/date`,
+/// `time ± interval`, `time − time`, `time + date`.
+fn clock_ops(op: BinOp, t: Temporal, r: &Value) -> Option<Result<Value>> {
+    use Temporal as T;
+    let iv = match (op, as_t(r)) {
+        (BinOp::Add, Some(T::Interval(iv))) => Ok(iv),
+        (BinOp::Sub, Some(T::Interval(iv))) => iv.neg(),
+        (BinOp::Sub, Some(b)) if !matches!(t, T::Time(_)) => {
+            return matches!(b, T::Timestamp(_) | T::TimestampTz(..) | T::Date(_))
+                .then(|| ts_diff(t, b));
+        }
+        (BinOp::Sub, Some(T::Time(b))) => {
+            let T::Time(a) = t else { return None };
+            return Some(tval(T::Interval(Interval {
+                micros: a - b,
+                ..Default::default()
+            })));
+        }
+        (BinOp::Add, Some(T::Date(_))) if matches!(t, T::Time(_)) => {
+            return Some(arith_typed(op, r, &Value::Temporal(t)));
+        }
+        _ => return None,
+    };
+    Some(iv.and_then(|iv| match t {
+        T::Timestamp(v) => ts_plus(v, iv).and_then(|v| tval(T::Timestamp(v))),
+        T::TimestampTz(v, _) => tz_plus(v, iv).and_then(|v| tval(T::TimestampTz(v, None))),
+        T::Time(v) => tval(T::Time(
+            (v + iv.micros % USECS_PER_DAY).rem_euclid(USECS_PER_DAY),
+        )),
+        other => Err(op_err(op, &Value::Temporal(other), r)),
+    }))
+}
+
+/// `interval ± interval`, `interval * number`, `interval / number`.
+fn interval_ops(op: BinOp, iv: Interval, r: &Value) -> Option<Result<Value>> {
+    use Temporal as T;
+    Some(match (op, as_t(r)) {
+        (BinOp::Add, Some(T::Interval(b))) => iv.add(b).and_then(|v| tval(T::Interval(v))),
+        (BinOp::Sub, Some(T::Interval(b))) => b
+            .neg()
+            .and_then(|n| iv.add(n))
+            .and_then(|v| tval(T::Interval(v))),
+        (BinOp::Mul, None) => iv_mul(iv, num_of(r)?).and_then(|v| tval(T::Interval(v))),
+        (BinOp::Div, None) => {
+            let f = num_of(r)?;
+            if f == 0.0 {
+                Err(EngineError::sql("division by zero"))
+            } else {
+                iv_mul(iv, 1.0 / f).and_then(|v| tval(T::Interval(v)))
+            }
+        }
+        _ => return None,
+    })
 }
 
 fn int_operand(v: &Value) -> Option<i64> {
@@ -1543,8 +1558,14 @@ pub fn negate(t: Temporal) -> Result<Value> {
 /// native-temporal call, so the stage-6C text/epoch implementation keeps
 /// serving text and integer arguments unchanged.
 pub fn call(name: &str, args: &[Value]) -> Option<Result<Value>> {
-    let first_t = args.first().and_then(as_t);
-    let second_t = args.get(1).and_then(as_t);
+    clock_func(name)
+        .or_else(|| field_func(name, args))
+        .or_else(|| ctor_func(name, args))
+        .or_else(|| interval_func(name, args))
+}
+
+/// `now()` / `current_*` / `localtimestamp` / `clock_timestamp()`.
+fn clock_func(name: &str) -> Option<Result<Value>> {
     Some(match name {
         "now" | "current_timestamp" | "transaction_timestamp" | "statement_timestamp" => {
             tval(Temporal::TimestampTz(stmt_now(), None))
@@ -1556,60 +1577,74 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value>> {
         "current_time" | "localtime" => tval(Temporal::Time(
             to_local(&session_zone(), stmt_now()).rem_euclid(USECS_PER_DAY),
         )),
-        "timezone" => {
-            return Some(null_or(args, 2).unwrap_or_else(|| at_time_zone(&args[0], &args[1])))
+        _ => return None,
+    })
+}
+
+/// `timezone()` (AT TIME ZONE), `date_trunc`, `extract`, `date_part` on
+/// native values (text/epoch arguments stay with the 6C library).
+fn field_func(name: &str, args: &[Value]) -> Option<Result<Value>> {
+    let second_t = args.get(1).and_then(as_t);
+    Some(match (name, second_t) {
+        ("timezone", _) => null_or(args, 2).unwrap_or_else(|| at_time_zone(&args[0], &args[1])),
+        ("date_trunc", Some(t)) => {
+            null_or(args, 2).unwrap_or_else(|| date_trunc(&args[0], t, args.get(2)))
         }
-        "date_trunc" if second_t.is_some() => {
-            null_or(args, 2).unwrap_or_else(|| date_trunc(&args[0], second_t.unwrap(), args.get(2)))
-        }
-        "extract" if second_t.is_some() => {
-            null_or(args, 2).unwrap_or_else(|| extract(&args[0], second_t.unwrap(), true))
-        }
-        "date_part" => null_or(args, 2).unwrap_or_else(|| {
+        ("extract", Some(t)) => null_or(args, 2).unwrap_or_else(|| extract(&args[0], t, true)),
+        ("date_part", _) => null_or(args, 2).unwrap_or_else(|| {
             let t = match second_t {
                 Some(t) => t,
-                None => match parse_as(TemporalKind::TimestampTz, &text(&args[1])) {
-                    Ok(t) => t,
-                    Err(e) => return Err(e),
-                },
+                None => parse_as(TemporalKind::TimestampTz, &text(&args[1]))?,
             };
             extract(&args[0], t, false)
         }),
+        _ => return None,
+    })
+}
+
+/// `make_*` constructors and `to_timestamp(epoch)`.
+fn ctor_func(name: &str, args: &[Value]) -> Option<Result<Value>> {
+    Some(match name {
         "make_interval" => make_interval(args),
         "make_date" => null_or(args, 3).unwrap_or_else(|| make_date(args)),
         "make_time" => null_or(args, 3).unwrap_or_else(|| make_time(args)),
         "make_timestamp" => null_or(args, 6).unwrap_or_else(|| {
             make_timestamp(args).map(|t| Value::Temporal(Temporal::Timestamp(t)))
         }),
-        "make_timestamptz" => null_or(args, 6).unwrap_or_else(|| {
-            let local = make_timestamp(args)?;
-            let zone = match args.get(6) {
-                Some(Value::Null) => return Ok(Value::Null),
-                Some(z) => zone_arg(z)?,
-                None => session_zone(),
-            };
-            tval(Temporal::TimestampTz(to_utc(&zone, local), None))
-        }),
-        "to_timestamp" if args.len() == 1 => match &args[0] {
-            Value::Null => Ok(Value::Null),
-            v => match num_of(v) {
-                Some(secs) if secs.is_finite() => tval(Temporal::TimestampTz(
-                    (secs * 1e6).round() as i64 - PG_EPOCH_SECS * USECS_PER_SEC,
-                    None,
-                )),
-                Some(secs) => tval(Temporal::TimestampTz(
-                    if secs > 0.0 {
-                        TS_INFINITY
-                    } else {
-                        TS_NEG_INFINITY
-                    },
-                    None,
-                )),
-                None => Err(EngineError::sql(
-                    "to_timestamp(text, format) is not supported",
-                )),
-            },
-        },
+        "make_timestamptz" => null_or(args, 6).unwrap_or_else(|| make_timestamptz(args)),
+        "to_timestamp" if args.len() == 1 => to_timestamp(&args[0]),
+        _ => return None,
+    })
+}
+
+fn make_timestamptz(args: &[Value]) -> Result<Value> {
+    let local = make_timestamp(args)?;
+    let zone = match args.get(6) {
+        Some(Value::Null) => return Ok(Value::Null),
+        Some(z) => zone_arg(z)?,
+        None => session_zone(),
+    };
+    tval(Temporal::TimestampTz(to_utc(&zone, local), None))
+}
+
+fn to_timestamp(v: &Value) -> Result<Value> {
+    if v.is_null() {
+        return Ok(Value::Null);
+    }
+    let secs =
+        num_of(v).ok_or_else(|| EngineError::sql("to_timestamp(text, format) is not supported"))?;
+    let us = match secs {
+        s if s.is_finite() => (s * 1e6).round() as i64 - PG_EPOCH_SECS * USECS_PER_SEC,
+        s if s > 0.0 => TS_INFINITY,
+        _ => TS_NEG_INFINITY,
+    };
+    tval(Temporal::TimestampTz(us, None))
+}
+
+/// `justify_*`, `age`, `isfinite`.
+fn interval_func(name: &str, args: &[Value]) -> Option<Result<Value>> {
+    let first_t = args.first().and_then(as_t);
+    Some(match name {
         "justify_days" | "justify_hours" | "justify_interval" => match first_t {
             Some(Temporal::Interval(iv)) => tval(Temporal::Interval(match name {
                 "justify_days" => justify_days(iv),
@@ -1620,14 +1655,11 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value>> {
             _ => Err(EngineError::sql(format!("{name}() expects an interval"))),
         },
         "age" => null_or(args, args.len().max(1)).unwrap_or_else(|| age(args)),
-        "isfinite" => match first_t {
-            Some(Temporal::Date(d)) => Ok(Value::Int(is_finite_date(d) as i64)),
-            Some(Temporal::Timestamp(t) | Temporal::TimestampTz(t, _)) => {
-                Ok(Value::Int(is_finite_ts(t) as i64))
-            }
-            Some(_) => Ok(Value::Int(1)),
-            None => return None,
-        },
+        "isfinite" => Ok(Value::Int(match first_t? {
+            Temporal::Date(d) => is_finite_date(d),
+            Temporal::Timestamp(t) | Temporal::TimestampTz(t, _) => is_finite_ts(t),
+            _ => true,
+        } as i64)),
         _ => return None,
     })
 }

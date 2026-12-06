@@ -743,3 +743,55 @@ fn foreign_keys_and_purge_handle_temporal_values() {
         .unwrap();
     let _ = fs::remove_file(&p);
 }
+
+#[test]
+fn read_only_open_reads_temporal_columns() {
+    // #137 × #142: a `?mode=ro` snapshot replays and reads native date/time.
+    let p = db_path("ro");
+    {
+        let mut db = Connection::open(&url(&p)).unwrap();
+        db.exec("CREATE TABLE r (id INTEGER PRIMARY KEY, d DATE, at TIMESTAMPTZ, iv INTERVAL)")
+            .unwrap();
+        db.exec("INSERT INTO r VALUES (1, '2024-02-29', '2024-02-29 12:00+07', '1 day 02:00:00')")
+            .unwrap();
+    }
+    let mut ro = Connection::open(&format!("{}?mode=ro", url(&p))).unwrap();
+    let rs = ro
+        .query("SELECT d + 1, at, iv * 2 FROM r WHERE at < now()")
+        .unwrap();
+    assert_eq!(cell(&rs, 0, 0), "2024-03-01");
+    assert_eq!(cell(&rs, 0, 1), "2024-02-29 05:00:00+00");
+    assert_eq!(cell(&rs, 0, 2), "2 days 04:00:00");
+    ro.exec("SET TIME ZONE 'Asia/Jakarta'").unwrap();
+    assert_eq!(
+        scalar(&mut ro, "SELECT at FROM r"),
+        "2024-02-29 12:00:00+07"
+    );
+    assert!(ro.exec("INSERT INTO r (id) VALUES (2)").is_err());
+    let _ = fs::remove_file(&p);
+}
+
+#[test]
+fn date_foreign_keys_match_and_zone_does_not_matter() {
+    let (mut db, p) = open("fkdate");
+    db.exec("CREATE TABLE cal (day DATE PRIMARY KEY)").unwrap();
+    db.exec("CREATE TABLE shift (id INTEGER PRIMARY KEY, day DATE REFERENCES cal(day), at TIMESTAMPTZ REFERENCES slot2(at))")
+        .unwrap_err(); // slot2 does not exist yet
+    db.exec("CREATE TABLE slot2 (at TIMESTAMPTZ PRIMARY KEY)")
+        .unwrap();
+    db.exec("CREATE TABLE shift (id INTEGER PRIMARY KEY, day DATE REFERENCES cal(day), at TIMESTAMPTZ REFERENCES slot2(at))")
+        .unwrap();
+    db.exec("INSERT INTO cal VALUES ('2024-02-29')").unwrap();
+    db.exec("INSERT INTO slot2 VALUES ('2024-02-29 09:00Z')")
+        .unwrap();
+    db.exec("SET TIME ZONE 'America/New_York'").unwrap();
+    // Same instant, written in the session zone (EST = UTC-5).
+    db.exec("INSERT INTO shift VALUES (1, DATE '2024-02-29', '2024-02-29 04:00')")
+        .unwrap();
+    let e = db
+        .exec("INSERT INTO shift VALUES (2, '2024-03-01', NULL)")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("(day)=(2024-03-01)"), "{e}");
+    let _ = fs::remove_file(&p);
+}
