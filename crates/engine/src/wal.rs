@@ -718,10 +718,10 @@ fn put_value(b: &mut Vec<u8>, v: &Value) {
             match *t {
                 T::Date(d) => put_u32(b, d as u32),
                 T::Time(us) | T::Timestamp(us) | T::TimestampTz(us, _) => put_u64(b, us as u64),
-                T::Interval(iv) => {
-                    put_u32(b, iv.months as u32);
-                    put_u32(b, iv.days as u32);
-                    put_u64(b, iv.micros as u64);
+                T::Interval(ivl) => {
+                    put_u32(b, ivl.months as u32);
+                    put_u32(b, ivl.days as u32);
+                    put_u64(b, ivl.micros as u64);
                 }
             }
         }
@@ -959,7 +959,7 @@ mod temporal_tests {
         let tys: Vec<ColumnType> = schema.columns.iter().map(|c| c.ty).collect();
         assert_eq!(tys, kinds.map(ColumnType::Temporal).to_vec());
 
-        let iv = Interval {
+        let ivl = Interval {
             months: -14,
             days: 3,
             micros: -4_000_001,
@@ -969,7 +969,7 @@ mod temporal_tests {
             Value::Temporal(Temporal::Time(86_399_999_999)),
             Value::Temporal(Temporal::Timestamp(i64::MAX)),
             Value::Temporal(Temporal::TimestampTz(-1, Some(3600))),
-            Value::Temporal(Temporal::Interval(iv)),
+            Value::Temporal(Temporal::Interval(ivl)),
         ];
         let rec = WalOp::Insert {
             table: "t".into(),
@@ -986,7 +986,7 @@ mod temporal_tests {
             values[3],
             Value::Temporal(Temporal::TimestampTz(-1, None))
         ));
-        assert!(matches!(values[4], Value::Temporal(Temporal::Interval(i)) if i == iv));
+        assert!(matches!(values[4], Value::Temporal(Temporal::Interval(i)) if i == ivl));
     }
 
     #[test]

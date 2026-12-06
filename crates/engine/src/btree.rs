@@ -172,9 +172,9 @@ fn encode_temporal(out: &mut Vec<u8>, t: &Temporal) {
         Temporal::Time(us) => (CLASS_TIME, flip64(us)),
         Temporal::Timestamp(us) => (CLASS_TIMESTAMP, flip64(us)),
         Temporal::TimestampTz(us, _) => (CLASS_TIMESTAMPTZ, flip64(us)),
-        Temporal::Interval(iv) => (
+        Temporal::Interval(ivl) => (
             CLASS_INTERVAL,
-            ((iv.span() as u128) ^ (1u128 << 127))
+            ((ivl.span() as u128) ^ (1u128 << 127))
                 .to_be_bytes()
                 .to_vec(),
         ),
