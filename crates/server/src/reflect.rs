@@ -352,6 +352,8 @@ mod tests {
                     columns: vec!["author_id".into()],
                     foreign_table: "authors".into(),
                     foreign_columns: vec!["id".into()],
+                    on_delete: "NO ACTION".into(),
+                    on_update: "NO ACTION".into(),
                 }],
             },
         ];

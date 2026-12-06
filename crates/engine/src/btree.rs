@@ -73,6 +73,10 @@ const SEEN_TEXT: u8 = 4;
 const SEEN_BLOB: u8 = 8;
 const SEEN_VECTOR: u8 = 16;
 const SEEN_NAN: u8 = 32;
+/// An exact NUMERIC (#135). It shares the numeric class (encoded by its `f64`
+/// image), but NUMERIC also compares *exactly* with INTEGER and with numeric
+/// TEXT, so the planner tracks it separately (see [`probe_ok`]).
+const SEEN_DECIMAL: u8 = 64;
 
 /// Append the ascending encoding of a non-NULL value (class tag + payload) and
 /// return its "seen" bit. NULL is handled by [`encode_part`].
@@ -80,6 +84,20 @@ fn encode_value(out: &mut Vec<u8>, v: &Value) -> u8 {
     match v {
         Value::Int(i) => encode_f64(out, *i as f64),
         Value::Real(r) => encode_f64(out, *r),
+        // NUMERIC (#135) joins the numeric class through its `f64` image. `f64`
+        // rounding is monotone, so values that compare equal (exactly, or as
+        // `f64` against REAL) always encode equal, and `a < b` never encodes
+        // `a > b`: probes stay supersets (rechecked by the caller). Distinct
+        // decimals may share an image, so index *ordering* is refused for a
+        // part that holds NUMERIC (`order_direction`).
+        Value::Numeric(d) => {
+            let seen = encode_f64(out, d.to_f64());
+            if seen == SEEN_NAN {
+                seen
+            } else {
+                SEEN_DECIMAL
+            }
+        }
         Value::Text(s) => {
             out.push(CLASS_TEXT);
             escape(out, s.as_bytes());
@@ -858,6 +876,11 @@ fn index_for_columns<'s>(
     best
 }
 
+/// Whether some B-tree on `table` is led by exactly the columns `cols`.
+pub(crate) fn covers(store: &Store, table: &str, cols: &[usize]) -> bool {
+    index_for_columns(store, table, cols).is_some()
+}
+
 /// Candidate vids of versions of `table` whose columns `cols` may equal the
 /// corresponding values of `row` — via the narrowest index led by those columns.
 /// `None` when no such index exists (the caller falls back to a scan). The
@@ -869,6 +892,14 @@ pub(crate) fn key_candidates(
     row: &[Value],
 ) -> Option<Vec<u64>> {
     let (ix, perm) = index_for_columns(store, table, cols)?;
+    if ix
+        .seen
+        .iter()
+        .zip(&perm)
+        .any(|(&seen, &p)| !probe_ok(seen, &row[cols[p]]))
+    {
+        return None;
+    }
     let mut prefix = Vec::new();
     for (part, &p) in ix.def.keys.iter().zip(&perm) {
         encode_part(&mut prefix, &row[cols[p]], part.desc, part.nulls_first);
@@ -880,6 +911,26 @@ pub(crate) fn key_candidates(
     let mut out: Vec<u64> = ix.range(&prefix, &hi).map(|(_, v)| *v).collect();
     out.sort_unstable();
     Some(out)
+}
+
+/// [`key_candidates`] for a projected key (`key[i]` is the value of column
+/// `cols[i]`): candidate vids, ascending and deduplicated, or `None` when no
+/// index led by `cols` can serve the probe (the caller scans).
+pub(crate) fn key_candidates_for(
+    store: &Store,
+    table: &str,
+    cols: &[usize],
+    key: &[Value],
+) -> Option<Vec<u64>> {
+    let width = cols.iter().copied().max().map_or(0, |m| m + 1);
+    let mut row = vec![Value::Null; width];
+    for (&c, k) in cols.iter().zip(key) {
+        row[c] = k.clone();
+    }
+    let mut vids = key_candidates(store, table, cols, &row)?;
+    vids.sort_unstable();
+    vids.dedup();
+    Some(vids)
 }
 
 /// **Lookup helper for other engine paths** (e.g. FK enforcement, #133): every
@@ -907,16 +958,8 @@ pub fn rows_with_key<'t>(
             .zip(key)
             .all(|(&c, k)| r.values.get(c).and_then(|v| v.sql_eq(k)) == Some(true))
     };
-    // `key_candidates` encodes from a full-width row; lay the key out that way.
-    let width = cols.iter().copied().max().map_or(0, |m| m + 1);
-    let mut row = vec![Value::Null; width];
-    for (&c, k) in cols.iter().zip(key) {
-        row[c] = k.clone();
-    }
-    match key_candidates(store, table, cols, &row) {
-        Some(mut vids) => {
-            vids.sort_unstable();
-            vids.dedup();
+    match key_candidates_for(store, table, cols, key) {
+        Some(vids) => {
             vids.into_iter()
                 .filter_map(|v| t.version(v))
                 .filter(|r| matches(r))
@@ -1007,6 +1050,36 @@ enum Constraint {
     Range(Option<Value>, Option<Value>),
 }
 
+/// Whether probing a key part that has held the classes in `seen` with `v` can
+/// only miss rows SQL would *not* match. Classes never compare equal — except
+/// NUMERIC, which compares exactly with numeric TEXT (#135): a NUMERIC probe
+/// into a part holding TEXT, or a TEXT probe into a part holding NUMERIC, could
+/// miss a match, so the planner leaves that conjunct to the scan.
+fn probe_ok(seen: u8, v: &Value) -> bool {
+    match v {
+        Value::Numeric(_) => seen & SEEN_TEXT == 0,
+        Value::Text(_) => seen & SEEN_DECIMAL == 0,
+        _ => true,
+    }
+}
+
+/// The comparison-class bit of a value (`0` for NULL) — lets a caller detect
+/// key columns where NUMERIC meets TEXT ([`risky_classes`]).
+pub(crate) fn class_bit(v: &Value) -> u8 {
+    match v {
+        Value::Null => 0,
+        Value::Numeric(_) => SEEN_DECIMAL,
+        Value::Text(_) => SEEN_TEXT,
+        _ => SEEN_NUMERIC,
+    }
+}
+
+/// Whether two sides' class masks could compare NUMERIC with TEXT — then an
+/// encoding-equality lookup (hash join) is not a safe superset.
+pub(crate) fn risky_classes(a: u8, b: u8) -> bool {
+    (a & SEEN_DECIMAL != 0 && b & SEEN_TEXT != 0) || (a & SEEN_TEXT != 0 && b & SEEN_DECIMAL != 0)
+}
+
 /// Split a `WHERE` into its top-level `AND` conjuncts.
 fn conjuncts<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
     match e {
@@ -1028,7 +1101,7 @@ fn is_const(e: &Expr) -> bool {
     match e {
         Expr::Null
         | Expr::Int(_)
-        | Expr::Real(_)
+        | Expr::Numeric(_)
         | Expr::Str(_)
         | Expr::Lit(_)
         | Expr::Param(_)
@@ -1168,11 +1241,19 @@ fn plan_index(
     let mut eqs: Vec<Vec<Value>> = Vec::new();
     let mut used: Vec<String> = Vec::new();
     let mut range: Option<(Option<Value>, Option<Value>)> = None;
-    for part in keys {
+    for (i, part) in keys.iter().enumerate() {
         let mut eq: Option<Vec<Value>> = None;
         let mut rng: Option<(Option<Value>, Option<Value>)> = None;
         for c in conj {
-            match constraint_on(c, &part.expr, schema, params) {
+            let found = constraint_on(c, &part.expr, schema, params);
+            let found = found.filter(|k| match k {
+                Constraint::Eq(vs) => vs.iter().all(|v| probe_ok(ix.seen[i], v)),
+                Constraint::Range(lo, hi) => [lo, hi]
+                    .into_iter()
+                    .flatten()
+                    .all(|v| probe_ok(ix.seen[i], v)),
+            });
+            match found {
                 Some(Constraint::Eq(v)) if eq.is_none() => {
                     eq = Some(v);
                     used.push(render(c).unwrap_or_else(|| "…".into()));
@@ -1325,8 +1406,9 @@ fn order_direction(
             return None;
         }
         let seen = ix.seen[i];
-        // Mixed classes / NaN are not totally ordered under `sql_cmp`.
-        if (seen & !SEEN_NULL).count_ones() > 1 || seen & SEEN_NAN != 0 {
+        // Mixed classes / NaN are not totally ordered under `sql_cmp`; NUMERIC
+        // keys may share an `f64` image while differing exactly.
+        if (seen & !SEEN_NULL).count_ones() > 1 || seen & (SEEN_NAN | SEEN_DECIMAL) != 0 {
             return None;
         }
         let no_nulls = seen & SEEN_NULL == 0;
@@ -1454,7 +1536,7 @@ pub(crate) fn expr_eq(a: &Expr, b: &Expr, schema: &TableSchema) -> bool {
     match (a, b) {
         (Expr::Null, Expr::Null) => true,
         (Expr::Int(x), Expr::Int(y)) => x == y,
-        (Expr::Real(x), Expr::Real(y)) => x == y,
+        (Expr::Numeric(x), Expr::Numeric(y)) => x == y,
         (Expr::Str(x), Expr::Str(y)) => x == y,
         (Expr::Lit(x), Expr::Lit(y)) => x == y,
         (Expr::Func { name: n1, args: a1 }, Expr::Func { name: n2, args: a2 }) => {
@@ -1635,7 +1717,7 @@ pub(crate) fn render(e: &Expr) -> Option<String> {
     Some(match e {
         Expr::Null => "NULL".into(),
         Expr::Int(i) => i.to_string(),
-        Expr::Real(r) => format!("{r:?}"),
+        Expr::Numeric(d) => d.to_string(),
         Expr::Str(s) => format!("'{}'", s.replace('\'', "''")),
         Expr::Lit(v) => match v {
             Value::Null => "NULL".into(),
@@ -1679,10 +1761,12 @@ pub(crate) fn render(e: &Expr) -> Option<String> {
         },
         Expr::Cast { e, target } => {
             let t = match target {
-                CastTarget::Int => "bigint",
-                CastTarget::Real => "double precision",
-                CastTarget::Text => "text",
-                CastTarget::Bool => "boolean",
+                CastTarget::Int => "bigint".to_string(),
+                CastTarget::Real => "double precision".to_string(),
+                CastTarget::Text => "text".to_string(),
+                CastTarget::Bool => "boolean".to_string(),
+                CastTarget::Numeric(None) => "numeric".to_string(),
+                CastTarget::Numeric(Some((p, s))) => format!("numeric({p},{s})"),
                 CastTarget::Passthrough => return None,
             };
             format!("({})::{t}", render(e)?)

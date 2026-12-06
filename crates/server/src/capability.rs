@@ -431,6 +431,26 @@ pub const SQL_FEATURES: &[SqlFeatureCap] = &[
         support: Support::Errored,
         note: "syntax_error (42601); btree opclasses (`*_ops`) are accepted and ignored",
     },
+    SqlFeatureCap {
+        feature: "FOREIGN KEY / REFERENCES enforcement (single + composite, MATCH SIMPLE)",
+        support: Support::Answered,
+        note: "foreign_key_violation (23503) with Postgres' message; checked at end of statement (#133)",
+    },
+    SqlFeatureCap {
+        feature: "ON DELETE / ON UPDATE NO ACTION, RESTRICT, CASCADE, SET NULL, SET DEFAULT",
+        support: Support::Answered,
+        note: "multi-level + self-referencing cascades; RESTRICT = NO ACTION (never deferred)",
+    },
+    SqlFeatureCap {
+        feature: "ALTER TABLE … ADD/DROP CONSTRAINT (foreign keys); DROP TABLE … CASCADE",
+        support: Support::Answered,
+        note: "ADD validates existing rows; DROP of a referenced table without CASCADE is 2BP01",
+    },
+    SqlFeatureCap {
+        feature: "DEFERRABLE / INITIALLY DEFERRED constraints; MATCH FULL / PARTIAL",
+        support: Support::Errored,
+        note: "feature_not_supported (0A000)",
+    },
 ];
 
 /// Lowercase `sql` and collapse every run of ASCII whitespace to a single space,

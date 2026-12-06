@@ -4,7 +4,8 @@
 //! DML + queries + transaction control); anything outside it is rejected with
 //! `ENGINE_ERR_SQL` rather than silently mis-parsed.
 
-use crate::catalog::PolicyCommand;
+use crate::catalog::{FkAction, PolicyCommand};
+use crate::decimal::{check_typmod, Decimal};
 use crate::error::{EngineError, Result};
 use crate::lex::{lex, Tok};
 use crate::value::{ColumnType, Value};
@@ -37,6 +38,9 @@ pub enum Stmt {
     DropTable {
         name: String,
         if_exists: bool,
+        /// `DROP TABLE … CASCADE` (#133): also drop the foreign-key constraints
+        /// of other tables that reference it (the referencing tables stay).
+        cascade: bool,
     },
     CreateIndex {
         name: String,
@@ -198,6 +202,8 @@ pub struct ColumnSpec {
     /// An inline `REFERENCES <table>[(<col>)]` constraint: the referenced table
     /// and, optionally, the referenced column (defaulting to its primary key).
     pub references: Option<(String, Option<String>)>,
+    /// The inline reference's `(ON DELETE, ON UPDATE)` actions (#133).
+    pub ref_actions: (FkAction, FkAction),
 }
 
 /// One `ALTER TABLE` action (stage 6D). Transactional like all DDL (#136).
@@ -217,6 +223,13 @@ pub enum AlterAction {
     },
     /// `{ENABLE|DISABLE} ROW LEVEL SECURITY` (Phase 7 RLS).
     SetRls(bool),
+    /// `ADD [CONSTRAINT n] FOREIGN KEY (…) REFERENCES …` (#133).
+    AddForeignKey(ForeignKeySpec),
+    /// `DROP CONSTRAINT [IF EXISTS] n` (#133; foreign keys only).
+    DropConstraint {
+        name: String,
+        if_exists: bool,
+    },
 }
 
 /// A foreign key as parsed from `CREATE TABLE` (inline or table-level). The
@@ -228,6 +241,8 @@ pub struct ForeignKeySpec {
     pub columns: Vec<String>,
     pub foreign_table: String,
     pub foreign_columns: Vec<String>,
+    pub on_delete: FkAction,
+    pub on_update: FkAction,
 }
 
 #[derive(Debug, Clone)]
@@ -346,7 +361,9 @@ pub enum AggArg {
 pub enum Expr {
     Null,
     Int(i64),
-    Real(f64),
+    /// A decimal literal (`1.50`, `1e3`, or an integer beyond `i64`): an exact
+    /// NUMERIC at the literal's own scale, as Postgres types it (#135).
+    Numeric(Decimal),
     Str(String),
     Vector(Vec<f32>),
     /// A pre-computed value — produced when the relational planner folds a
@@ -459,6 +476,8 @@ pub enum CastTarget {
     Real,
     Text,
     Bool,
+    /// `::numeric` / `::numeric(p,s)` / `::decimal(p,s)` — exact decimal (#135).
+    Numeric(Option<(u16, u16)>),
     Passthrough,
 }
 
@@ -468,9 +487,8 @@ impl CastTarget {
         match w.to_ascii_lowercase().as_str() {
             "int" | "integer" | "int2" | "int4" | "int8" | "smallint" | "bigint" | "oid"
             | "serial" | "bigserial" => CastTarget::Int,
-            "real" | "float" | "float4" | "float8" | "double" | "numeric" | "decimal" => {
-                CastTarget::Real
-            }
+            "real" | "float" | "float4" | "float8" | "double" => CastTarget::Real,
+            "numeric" | "decimal" | "dec" => CastTarget::Numeric(None),
             "text" | "varchar" | "character" | "char" | "name" | "json" | "jsonb" | "uuid"
             | "citext" | "bytea" | "bpchar" => CastTarget::Text,
             "bool" | "boolean" => CastTarget::Bool,
@@ -1136,6 +1154,8 @@ impl Parser {
                         columns: vec![col.name.clone()],
                         foreign_table: ft,
                         foreign_columns: fc.into_iter().collect(),
+                        on_delete: col.ref_actions.0,
+                        on_update: col.ref_actions.1,
                     });
                 }
                 if let Some(c) = &col.check_sql {
@@ -1170,9 +1190,24 @@ impl Parser {
         let _ = self.eat_kw("if") && self.eat_kw("exists");
         let table = self.ident()?;
         let action = if self.eat_kw("add") {
-            let _ = self.eat_kw("column");
-            AlterAction::AddColumn(self.column_spec()?)
+            if self.is_kw("constraint") || self.is_kw("foreign") {
+                self.alter_add_constraint()?
+            } else {
+                let _ = self.eat_kw("column");
+                AlterAction::AddColumn(self.column_spec()?)
+            }
         } else if self.eat_kw("drop") {
+            if self.eat_kw("constraint") {
+                let if_exists = self.eat_kw("if") && self.eat_kw("exists");
+                let name = self.ident()?;
+                // `RESTRICT` is the default; `CASCADE` has nothing further to
+                // drop for a foreign key, so both are accepted.
+                let _ = self.eat_kw("restrict") || self.eat_kw("cascade");
+                return Ok(Stmt::AlterTable {
+                    table,
+                    action: AlterAction::DropConstraint { name, if_exists },
+                });
+            }
             let _ = self.eat_kw("column");
             let if_exists = self.eat_kw("if") && self.eat_kw("exists");
             AlterAction::DropColumn {
@@ -1231,6 +1266,7 @@ impl Parser {
         let mut not_null = false;
         let mut unique = false;
         let mut references = None;
+        let mut ref_actions = (FkAction::NoAction, FkAction::NoAction);
         let mut default_sql = None;
         let mut check_sql = None;
         loop {
@@ -1257,6 +1293,7 @@ impl Parser {
                 check_sql = Some(self.capture_paren_expr_sql()?);
             } else if self.eat_kw("references") {
                 references = Some(self.references_target()?);
+                ref_actions = self.ref_actions()?;
             } else if self.eat_kw("collate") {
                 let _ = self.ident()?; // collation name accepted and ignored
             } else if self.eat_kw("generated") {
@@ -1275,6 +1312,7 @@ impl Parser {
             default_sql,
             check_sql,
             references,
+            ref_actions,
         })
     }
 
@@ -1309,6 +1347,93 @@ impl Parser {
         Ok((table, column))
     }
 
+    /// The optional clauses after a `REFERENCES` target (#133): `MATCH SIMPLE`,
+    /// `ON DELETE <action>`, `ON UPDATE <action>` in any order, plus the
+    /// non-deferrable spellings. Returns `(on_delete, on_update)`, defaulting to
+    /// `NO ACTION`. `MATCH FULL`/`PARTIAL` and deferrable constraints are
+    /// rejected as unsupported rather than silently weakened.
+    fn ref_actions(&mut self) -> Result<(FkAction, FkAction)> {
+        let mut on_delete = FkAction::NoAction;
+        let mut on_update = FkAction::NoAction;
+        loop {
+            if self.eat_kw("match") {
+                if !self.eat_kw("simple") {
+                    return Err(EngineError::sql(
+                        "foreign key MATCH FULL / MATCH PARTIAL is not supported (MATCH SIMPLE only)",
+                    ));
+                }
+            } else if self.is_kw("on") {
+                let is_delete = self.next_is_kw("delete");
+                if !is_delete && !self.next_is_kw("update") {
+                    break;
+                }
+                self.bump();
+                self.bump();
+                let action = self.fk_action()?;
+                if is_delete {
+                    on_delete = action;
+                } else {
+                    on_update = action;
+                }
+            } else if self.is_kw("not") && self.next_is_kw("deferrable") {
+                self.bump();
+                self.bump();
+            } else if self.is_kw("deferrable") {
+                return Err(EngineError::sql(
+                    "DEFERRABLE foreign keys are not supported",
+                ));
+            } else if self.eat_kw("initially") {
+                if !self.eat_kw("immediate") {
+                    return Err(EngineError::sql(
+                        "INITIALLY DEFERRED foreign keys are not supported",
+                    ));
+                }
+            } else {
+                break;
+            }
+        }
+        Ok((on_delete, on_update))
+    }
+
+    /// One referential action: `NO ACTION | RESTRICT | CASCADE | SET NULL | SET DEFAULT`.
+    fn fk_action(&mut self) -> Result<FkAction> {
+        if self.eat_kw("no") {
+            self.expect_kw("action")?;
+            Ok(FkAction::NoAction)
+        } else if self.eat_kw("restrict") {
+            Ok(FkAction::Restrict)
+        } else if self.eat_kw("cascade") {
+            Ok(FkAction::Cascade)
+        } else if self.eat_kw("set") {
+            if self.eat_kw("null") {
+                Ok(FkAction::SetNull)
+            } else if self.eat_kw("default") {
+                Ok(FkAction::SetDefault)
+            } else {
+                Err(EngineError::sql("expected NULL or DEFAULT after SET"))
+            }
+        } else {
+            Err(EngineError::sql(format!(
+                "expected a referential action (NO ACTION, RESTRICT, CASCADE, SET NULL, SET DEFAULT), found {:?}",
+                self.peek()
+            )))
+        }
+    }
+
+    /// `ALTER TABLE … ADD [CONSTRAINT n] FOREIGN KEY (cols) REFERENCES t [(cols)]
+    /// [actions]` (#133). Other table constraints are not addable after creation.
+    fn alter_add_constraint(&mut self) -> Result<AlterAction> {
+        let (mut fks, mut pks, mut uniques, mut checks) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        self.table_constraint(&mut fks, &mut pks, &mut uniques, &mut checks)?;
+        match fks.pop() {
+            Some(fk) => Ok(AlterAction::AddForeignKey(fk)),
+            None => Err(EngineError::sql(
+                "ALTER TABLE … ADD CONSTRAINT supports FOREIGN KEY only (PRIMARY KEY / UNIQUE / CHECK are not supported after CREATE TABLE)",
+            )),
+        }
+    }
+
     /// Does the next token begin a table-level constraint clause?
     fn peek_table_constraint(&self) -> bool {
         self.peek_word().is_some_and(|w| {
@@ -1341,11 +1466,14 @@ impl Parser {
             } else {
                 Vec::new()
             };
+            let (on_delete, on_update) = self.ref_actions()?;
             fks.push(ForeignKeySpec {
                 name,
                 columns,
                 foreign_table,
                 foreign_columns,
+                on_delete,
+                on_update,
             });
             return Ok(());
         }
@@ -1382,16 +1510,20 @@ impl Parser {
         if !self.skip(Tok::LParen) {
             return Ok(ty);
         }
-        let mut first_int: Option<i64> = None;
+        let mut ints: Vec<i64> = Vec::new();
+        let mut neg = false;
         while self.peek() != &Tok::RParen && self.peek() != &Tok::Eof {
-            if first_int.is_none() {
-                if let Tok::Int(n) = self.peek() {
-                    first_int = Some(*n);
-                }
+            match self.bump() {
+                Tok::Minus => neg = true,
+                Tok::Int(n) => ints.push(if std::mem::take(&mut neg) { -n } else { n }),
+                _ => {}
             }
-            self.bump();
         }
         self.expect(Tok::RParen)?;
+        let first_int = ints.first().copied();
+        if let ColumnType::Numeric(_) = ty {
+            return Ok(ColumnType::Numeric(Some(numeric_typmod(&ints)?)));
+        }
         if matches!(ty, ColumnType::Vector(_)) {
             let d = first_int.unwrap_or(0);
             if d <= 0 {
@@ -1607,7 +1739,15 @@ impl Parser {
             false
         };
         let name = self.ident()?;
-        Ok(Stmt::DropTable { name, if_exists })
+        let cascade = self.eat_kw("cascade");
+        if !cascade {
+            let _ = self.eat_kw("restrict");
+        }
+        Ok(Stmt::DropTable {
+            name,
+            if_exists,
+            cascade,
+        })
     }
 
     /// Whether the `CREATE` at the cursor introduces a view: `CREATE [OR REPLACE]
@@ -2609,14 +2749,23 @@ impl Parser {
         if self.skip(Tok::Dot) {
             word = self.ident()?; // schema-qualified: `pg_catalog.text`
         }
-        let target = CastTarget::from_word(&word);
+        let mut target = CastTarget::from_word(&word);
         self.eat_type_modifiers(&word);
         if self.skip(Tok::LParen) {
             // precision/scale, e.g. `(255)` or `(10, 2)` — consume balanced
+            let mut ints = Vec::new();
+            let mut neg = false;
             while self.peek() != &Tok::RParen && self.peek() != &Tok::Eof {
-                self.bump();
+                match self.bump() {
+                    Tok::Minus => neg = true,
+                    Tok::Int(n) => ints.push(if std::mem::take(&mut neg) { -n } else { n }),
+                    _ => {}
+                }
             }
             self.expect(Tok::RParen)?;
+            if let CastTarget::Numeric(_) = target {
+                target = CastTarget::Numeric(Some(numeric_typmod(&ints)?));
+            }
         }
         while self.skip(Tok::LBracket) {
             self.expect(Tok::RBracket)?; // array marker `[]`
@@ -2880,9 +3029,9 @@ impl Parser {
                 self.bump();
                 Ok(Expr::Int(n))
             }
-            Tok::Real(r) => {
+            Tok::Real(text) => {
                 self.bump();
-                Ok(Expr::Real(r))
+                Ok(Expr::Numeric(Decimal::parse(&text)?))
             }
             Tok::Str(s) => {
                 self.bump();
@@ -2980,7 +3129,7 @@ impl Parser {
         let neg = self.skip(Tok::Minus);
         let v = match self.bump() {
             Tok::Int(n) => n as f32,
-            Tok::Real(r) => r as f32,
+            Tok::Real(r) => r.parse::<f32>().unwrap_or(f32::NAN),
             other => {
                 return Err(EngineError::sql(format!(
                     "vector literal expects numbers, found {other:?}"
@@ -3089,11 +3238,21 @@ fn needs_space(prev: &Tok, cur: &Tok) -> bool {
         && !matches!(prev, Tok::LParen | Tok::DColon | Tok::Dot)
 }
 
+/// `(p)` / `(p, s)` integers of a NUMERIC/DECIMAL type → a validated typmod
+/// (`NUMERIC(p)` means scale 0, as in Postgres).
+fn numeric_typmod(ints: &[i64]) -> Result<(u16, u16)> {
+    match ints {
+        [p] => check_typmod(*p, 0),
+        [p, s] => check_typmod(*p, *s),
+        _ => Err(EngineError::sql("invalid NUMERIC type modifier")),
+    }
+}
+
 fn render_token(t: &Tok) -> String {
     match t {
         Tok::Word(w) => w.clone(),
         Tok::Int(n) => n.to_string(),
-        Tok::Real(r) => format!("{r}"),
+        Tok::Real(r) => r.clone(),
         Tok::Str(s) => format!("'{}'", s.replace('\'', "''")),
         Tok::Param => "?".to_string(),
         Tok::NumParam(n) => format!("${n}"),

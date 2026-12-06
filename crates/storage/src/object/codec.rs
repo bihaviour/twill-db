@@ -14,16 +14,23 @@
 //!   `(page_id, lsn) -> image` records over a bounded LSN span.
 //! * **image layer** — the immutable full-page snapshot compaction produces:
 //!   one materialized version per `page_id` as of an image LSN. The read floor.
+//! * **erasure checkpoint** (#139) — the base image that replaces an erased log
+//!   prefix: the horizon, the first retained log slot and the LSN just before
+//!   it, the page-erasure floor, and the engine's base WAL records.
 
 use crate::types::{StorageError, PAGE_SIZE};
 
 const SEG_MAGIC: &[u8; 6] = b"BDLOG1";
 const DELTA_MAGIC: &[u8; 6] = b"BDDEL1";
 const IMAGE_MAGIC: &[u8; 6] = b"BDIMG1";
+const CKPT_MAGIC: &[u8; 6] = b"BDCKP1";
 
 // Log-item tags.
 const ITEM_WAL: u8 = 1;
 const ITEM_PAGE: u8 = 2;
+/// An erased item (#139): keeps its LSN slot, holds no bytes. A build that
+/// predates erasure rejects the tag, so it fails loudly on a purged log.
+const ITEM_SKIP: u8 = 3;
 
 /// One durable item inside a commit-log segment. Each item consumes exactly one
 /// LSN on replay, keeping the LSN stream gap-free across both write paths.
@@ -33,6 +40,8 @@ pub enum LogItem {
     Wal(Vec<u8>),
     /// A versioned page image written via `put_page`.
     Page { page_id: u64, image: Vec<u8> },
+    /// An item erased by a purge: it still consumes its LSN, but stores nothing.
+    Skip,
 }
 
 /// A `(page_id, version_lsn, image)` triple — the unit a delta/image layer holds.
@@ -63,6 +72,7 @@ pub fn encode_segment(items: &[LogItem]) -> Vec<u8> {
                 body.extend_from_slice(&(image.len() as u32).to_le_bytes());
                 body.extend_from_slice(image);
             }
+            LogItem::Skip => body.push(ITEM_SKIP),
         }
     }
     finish(body)
@@ -92,6 +102,7 @@ pub fn decode_segment(bytes: &[u8]) -> Result<Vec<LogItem>, StorageError> {
                     image: r.take(len)?.to_vec(),
                 });
             }
+            ITEM_SKIP => items.push(LogItem::Skip),
             other => {
                 return Err(StorageError::Corruption(format!(
                     "log segment: unknown item tag {other}"
@@ -161,6 +172,65 @@ fn decode_layer(
         });
     }
     Ok(out)
+}
+
+// ---- erasure checkpoint (#139) -------------------------------------------
+
+/// The base image standing in for an erased log prefix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// Every record with LSN `<= horizon` is erased; `base` stands in for them.
+    pub horizon: u64,
+    /// First log slot still read; slots below it are erased.
+    pub first_seq: u64,
+    /// LSN of the item just before slot `first_seq`'s first item.
+    pub lsn_before: u64,
+    /// Every page version with LSN `<= page_floor` is erased.
+    pub page_floor: u64,
+    /// The engine's base WAL records, stamped `horizon-n+1 ..= horizon`.
+    pub base: Vec<Vec<u8>>,
+}
+
+/// Serialize an erasure checkpoint (CRC-checked).
+pub fn encode_checkpoint(c: &Checkpoint) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(CKPT_MAGIC);
+    for v in [c.horizon, c.first_seq, c.lsn_before, c.page_floor] {
+        body.extend_from_slice(&v.to_le_bytes());
+    }
+    body.extend_from_slice(&(c.base.len() as u32).to_le_bytes());
+    for r in &c.base {
+        body.extend_from_slice(&(r.len() as u32).to_le_bytes());
+        body.extend_from_slice(r);
+    }
+    finish(body)
+}
+
+/// Parse an erasure checkpoint, rejecting a torn / corrupt / inconsistent one.
+pub fn decode_checkpoint(bytes: &[u8]) -> Result<Checkpoint, StorageError> {
+    let mut r = Reader::open(bytes, CKPT_MAGIC, "erasure checkpoint")?;
+    let horizon = r.u64()?;
+    let first_seq = r.u64()?;
+    let lsn_before = r.u64()?;
+    let page_floor = r.u64()?;
+    let count = r.u32()? as usize;
+    if count == 0 || count as u64 > horizon || lsn_before > horizon {
+        return Err(StorageError::Corruption(
+            "erasure checkpoint: inconsistent header".into(),
+        ));
+    }
+    let mut base = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = r.u32()? as usize;
+        base.push(r.take(len)?.to_vec());
+    }
+    Ok(Checkpoint {
+        horizon,
+        first_seq,
+        lsn_before,
+        page_floor,
+        base,
+    })
 }
 
 // ---- framing helpers ------------------------------------------------------
@@ -275,6 +345,20 @@ mod tests {
         ];
         let bytes = encode_segment(&items);
         assert_eq!(decode_segment(&bytes).unwrap(), items);
+    }
+
+    #[test]
+    fn skip_and_checkpoint_roundtrip() {
+        let items = vec![LogItem::Skip, LogItem::Wal(b"k".to_vec()), LogItem::Skip];
+        assert_eq!(decode_segment(&encode_segment(&items)).unwrap(), items);
+        let c = Checkpoint {
+            horizon: 9,
+            first_seq: 4,
+            lsn_before: 7,
+            page_floor: 12,
+            base: vec![b"a".to_vec(), b"bc".to_vec()],
+        };
+        assert_eq!(decode_checkpoint(&encode_checkpoint(&c)).unwrap(), c);
     }
 
     #[test]

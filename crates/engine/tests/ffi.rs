@@ -293,6 +293,67 @@ fn ddl_inside_transaction_via_c_abi() {
 }
 
 #[test]
+fn numeric_crosses_the_c_abi_as_exact_text() {
+    // #135: an exact decimal needs no new ABI symbol or type code — it renders
+    // to its exact text (scale preserved), and an `s…` text bind into a
+    // NUMERIC(p,s) column is parsed exactly (no float round-trip).
+    let p = db_path();
+    let url = cs(&format!("file://{}", p.display()));
+    let h = engine_open(url.as_ptr());
+    assert!(!h.is_null());
+    assert_eq!(
+        engine_exec(
+            h,
+            cs("CREATE TABLE pay (id INTEGER PRIMARY KEY, amt NUMERIC(24,2))").as_ptr()
+        ),
+        0
+    );
+    let mut st: *mut EngineStmt = ptr::null_mut();
+    assert_eq!(
+        engine_prepare(h, cs("INSERT INTO pay VALUES (1, ?)").as_ptr(), &mut st),
+        0
+    );
+    assert_eq!(
+        engine_bind(st, 1, cs("s1234567890123456789.125").as_ptr()),
+        0
+    );
+    let mut done = -1;
+    assert_eq!(engine_step(st, &mut done), 0);
+    assert_eq!(engine_finalize(st), 0);
+
+    let mut out: *mut EngineResult = ptr::null_mut();
+    assert_eq!(
+        engine_query(
+            h,
+            cs("SELECT amt, amt + 0.01, 0.1 + 0.2 FROM pay").as_ptr(),
+            &mut out
+        ),
+        0
+    );
+    assert_eq!(
+        rd(engine_result_value(out, 0, 0)).as_deref(),
+        Some("1234567890123456789.13")
+    );
+    assert_eq!(
+        rd(engine_result_value(out, 0, 1)).as_deref(),
+        Some("1234567890123456789.14")
+    );
+    assert_eq!(rd(engine_result_value(out, 0, 2)).as_deref(), Some("0.3"));
+    engine_result_free(out);
+
+    // Overflow is an ENGINE_ERR_SQL with the Postgres message.
+    assert_eq!(
+        engine_exec(h, cs("INSERT INTO pay VALUES (2, 1e30)").as_ptr()),
+        1
+    );
+    let msg = rd(engine_last_error(h)).unwrap();
+    assert!(msg.starts_with("numeric field overflow"), "{msg}");
+
+    engine_close(h);
+    let _ = std::fs::remove_file(&p);
+}
+
+#[test]
 fn misuse_on_null_handle() {
     // Operating on a NULL handle is misuse, not a crash.
     assert_eq!(engine_exec(ptr::null_mut(), cs("SELECT 1").as_ptr()), 6); // ENGINE_ERR_MISUSE

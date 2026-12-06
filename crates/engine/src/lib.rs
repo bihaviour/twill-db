@@ -26,8 +26,11 @@ mod catalog;
 mod datetime;
 mod db;
 mod ddl;
+mod decimal;
+mod erasure;
 mod error;
 mod exec;
+mod fk;
 mod group_commit;
 mod json;
 mod lex;
@@ -48,6 +51,8 @@ pub use conn::{
     Statement,
 };
 pub use db::{Database, EngineStats};
+pub use decimal::Decimal;
+pub use erasure::{ExpiredBranches, PurgeHorizon, PurgeOptions, PurgeReport};
 pub use error::{EngineError, EngineStatus, Result};
 pub use exec::ResultSet;
 pub use value::{ColumnType, Value};
@@ -56,6 +61,10 @@ pub use vector::{IndexParams, Metric};
 /// Re-export the storage observability snapshot so embedders reading
 /// [`EngineStats::storage`] need not depend on `twill-storage` directly (#53).
 pub use twill_storage::StorageStats;
+
+/// Re-export the verify-purge scan result (#139) so a consumer of
+/// [`Connection::verify_erased`] need not depend on `twill-storage` directly.
+pub use twill_storage::ErasureScan;
 
 /// Re-export the copy-on-write branch identifiers so a consumer (the management
 /// CLI's `branch` commands) can name and reflect branches without depending on

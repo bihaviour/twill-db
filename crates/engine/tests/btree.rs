@@ -491,11 +491,17 @@ fn null_and_mixed_type_semantics_match_scan() {
         let a = q(&mut db, &format!("SELECT id FROM m WHERE {pred}"));
         let b = q(&mut db, &format!("SELECT id FROM m WHERE NOT NOT ({pred})"));
         assert_eq!(a, b, "{pred}");
-        assert!(
-            plan(&mut db, &format!("SELECT id FROM m WHERE {pred}")).contains("m_v"),
-            "{pred}"
-        );
+        // `1.0` / `2.5` are NUMERIC literals (#135), and NUMERIC equals numeric
+        // TEXT (`1.0 = '1'`), so a TEXT probe into this mixed column is left to
+        // the scan; every other shape is index-served.
+        if !pred.contains("'1'") {
+            assert!(
+                plan(&mut db, &format!("SELECT id FROM m WHERE {pred}")).contains("m_v"),
+                "{pred}"
+            );
+        }
     }
+    assert_eq!(q(&mut db, "SELECT id FROM m WHERE v = '1'"), [["3"], ["4"]]);
     // Mixed classes in the key: the index is not used for ordering.
     assert!(plan(&mut db, "SELECT id FROM m ORDER BY v LIMIT 2").contains("Seq Scan"));
     let _ = fs::remove_file(&p);
@@ -759,5 +765,107 @@ fn equi_join_probe_matches_nested_loop() {
             "SELECT p.name, t.title FROM proj p JOIN task t ON NOT NOT (p.k = t.k) ORDER BY t.id"
         )
     );
+    let _ = fs::remove_file(&p);
+}
+
+
+/// #135 interplay: NUMERIC keys and probes. Integer columns probed with NUMERIC
+/// literals, NUMERIC columns probed with INTEGER/REAL/NUMERIC, ranges, and
+/// NUMERIC-vs-TEXT equality must all match the full scan.
+#[test]
+fn numeric_keys_and_probes_match_scan() {
+    let p = db_path("numeric");
+    let mut db = open(&p);
+    db.exec("CREATE TABLE n (id INTEGER PRIMARY KEY, i INTEGER, d NUMERIC(20,4), x)")
+        .unwrap();
+    db.exec("CREATE INDEX n_i ON n (i)").unwrap();
+    db.exec("CREATE INDEX n_d ON n (d)").unwrap();
+    db.exec("CREATE INDEX n_x ON n (x)").unwrap();
+    db.exec(
+        "INSERT INTO n VALUES (1, 1, 1.5, 1.0), (2, 2, 2, '2'), (3, 3, 0.1, 0.1), \
+         (4, 9007199254740993, 9007199254740993, 2.50), (5, -1, -0.0001, 'abc'), \
+         (6, NULL, NULL, 3), (7, 2, 2.0000, 2.0)",
+    )
+    .unwrap();
+    for pred in [
+        "i = 1.0",
+        "i = 2",
+        "i > 1.5",
+        "i BETWEEN 0.5 AND 2.5",
+        "i = 9007199254740993",
+        "i IN (2.0, 3)",
+        "d = 2",
+        "d = 2.0",
+        "d = 1.5",
+        "d > 0",
+        "d < 0.1",
+        "d = 9007199254740993",
+        "d BETWEEN 0.1 AND 2",
+        "x = 2",
+        "x = 2.5",
+        "x = '2'",
+        "x = 0.1",
+        "x > 1",
+    ] {
+        let a = q(&mut db, &format!("SELECT id FROM n WHERE {pred}"));
+        let b = q(&mut db, &format!("SELECT id FROM n WHERE NOT NOT ({pred})"));
+        assert_eq!(a, b, "{pred}");
+    }
+    assert!(plan(&mut db, "SELECT id FROM n WHERE i = 1.0").contains("n_i"));
+    assert!(plan(&mut db, "SELECT id FROM n WHERE d = 2").contains("n_d"));
+    assert_eq!(q(&mut db, "SELECT id FROM n WHERE d = 2"), [["2"], ["7"]]);
+    // NUMERIC keys are not used for index ordering (distinct decimals can share
+    // an f64 image), but the sort is still right.
+    assert!(plan(&mut db, "SELECT id FROM n ORDER BY d LIMIT 3").contains("Seq Scan"));
+    assert_eq!(
+        q(&mut db, "SELECT id FROM n ORDER BY d LIMIT 3"),
+        q(&mut db, "SELECT id FROM n ORDER BY d + 0 LIMIT 3")
+    );
+    // A UNIQUE NUMERIC column: 2 and 2.00 collide.
+    db.exec("CREATE TABLE price (sku INTEGER PRIMARY KEY, amt NUMERIC(10,2) UNIQUE)")
+        .unwrap();
+    db.exec("INSERT INTO price VALUES (1, 2)").unwrap();
+    assert_eq!(
+        db.exec("INSERT INTO price VALUES (2, 2.00)").unwrap_err().status,
+        EngineStatus::ErrConstraint
+    );
+    // A join on a NUMERIC/TEXT pair falls back to the nested loop and still matches.
+    assert_eq!(
+        q(&mut db, "SELECT a.id, b.id FROM n a JOIN n b ON a.d = b.x ORDER BY a.id, b.id"),
+        q(&mut db, "SELECT a.id, b.id FROM n a JOIN n b ON NOT NOT (a.d = b.x) ORDER BY a.id, b.id")
+    );
+    let _ = fs::remove_file(&p);
+}
+
+/// #139 interplay: a history purge rewrites the log as a base image (catalog
+/// ops, then live rows); the index definition survives and is rebuilt on reopen.
+#[test]
+fn index_survives_purge_and_reopen() {
+    let p = db_path("purge");
+    let mut db = open(&p);
+    seed_people(&mut db, 120);
+    db.exec("CREATE UNIQUE INDEX people_lname ON people ((lower(name)), id)")
+        .unwrap();
+    db.exec("CREATE INDEX people_proj ON people (project_id) WHERE age > 10")
+        .unwrap();
+    db.exec("DELETE FROM people WHERE project_id = 5").unwrap();
+    db.exec("UPDATE people SET project_id = 5 WHERE id = 1").unwrap();
+    let before = q(&mut db, "SELECT id FROM people WHERE project_id = 5 AND age > 10");
+    let report = db
+        .purge_history(engine::PurgeOptions::new(engine::PurgeHorizon::Head))
+        .unwrap();
+    assert!(report.purged, "{report:?}");
+    for _ in 0..2 {
+        assert!(index_names(&db).contains(&"people_proj".to_string()));
+        let sql = "SELECT id FROM people WHERE project_id = 5 AND age > 10";
+        assert!(plan(&mut db, sql).contains("people_proj"));
+        assert_eq!(q(&mut db, sql), before);
+        assert_eq!(
+            db.exec("INSERT INTO people VALUES (1, 0, 'x', 0)").unwrap_err().status,
+            EngineStatus::ErrConstraint
+        );
+        drop(db);
+        db = open(&p);
+    }
     let _ = fs::remove_file(&p);
 }

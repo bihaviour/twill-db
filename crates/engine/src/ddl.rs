@@ -88,7 +88,19 @@ pub(crate) fn check_schema_conflict(store: &Store, table: &str, snapshot: u64) -
 /// The existing tables a DDL statement changes (conflict check + `touched`).
 fn target_tables(store: &Store, stmt: &Stmt) -> Vec<String> {
     match stmt {
-        Stmt::CreateTable { name, .. } | Stmt::DropTable { name, .. } => vec![name.clone()],
+        Stmt::CreateTable { name, .. } => vec![name.clone()],
+        Stmt::DropTable { name, cascade, .. } => {
+            let mut v = vec![name.clone()];
+            if *cascade {
+                // `CASCADE` also drops the referencing tables' constraints.
+                v.extend(
+                    crate::fk::referencing(store, name)
+                        .into_iter()
+                        .map(|(t, _)| t),
+                );
+            }
+            v
+        }
         Stmt::AlterTable { table, action } => match action {
             AlterAction::RenameTable { to } => vec![table.clone(), to.clone()],
             _ => vec![table.clone()],
@@ -180,15 +192,23 @@ fn dispatch(ov: &mut DdlOverlay, stmt: &Stmt) -> Result<Vec<WalOp>> {
             Ok(vec![WalOp::CreateTable { schema }])
         }
         Stmt::AlterTable { table, action } => alter(store, table, action),
-        Stmt::DropTable { name, if_exists } => {
+        Stmt::DropTable {
+            name,
+            if_exists,
+            cascade,
+        } => {
             if !store.has_table(name) {
                 if *if_exists {
                     return Ok(Vec::new());
                 }
                 return Err(EngineError::sql(format!("no such table: {name}")));
             }
+            // #133: a table other tables reference cannot be dropped unless
+            // `CASCADE`, which drops those foreign-key constraints (Postgres).
+            let mut ops = crate::fk::drop_table_dependents(store, name, *cascade)?;
             store.drop_table(name);
-            Ok(vec![WalOp::DropTable { name: name.clone() }])
+            ops.push(WalOp::DropTable { name: name.clone() });
+            Ok(ops)
         }
         Stmt::CreateIndex {
             name,
@@ -363,6 +383,52 @@ fn alter(store: &mut Store, table: &str, action: &AlterAction) -> Result<Vec<Wal
     let Some(t) = store.table(table) else {
         return Err(EngineError::sql(format!("no such table: {table}")));
     };
+    // Foreign-key actions (#133) and the column add/drop interplay with them.
+    let mut ops: Vec<WalOp> = Vec::new();
+    match action {
+        AlterAction::AddForeignKey(spec) => {
+            let schema = t.schema.clone();
+            let fk = resolve_one_fk(store, table, &schema.columns, &schema.foreign_keys, spec)?;
+            crate::fk::validate_existing(store, table, &fk)?;
+            let op = WalOp::AddForeignKey {
+                table: table.to_string(),
+                fk,
+            };
+            crate::db::apply_alter(store, &op);
+            return Ok(vec![op]);
+        }
+        AlterAction::DropConstraint { name, if_exists } => {
+            let has = t
+                .schema
+                .foreign_keys
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case(name));
+            if !has {
+                if *if_exists {
+                    return Ok(Vec::new());
+                }
+                return Err(EngineError::sql(format!(
+                    "constraint \"{name}\" of relation \"{table}\" does not exist"
+                )));
+            }
+            let op = WalOp::DropConstraint {
+                table: table.to_string(),
+                name: name.clone(),
+            };
+            crate::db::apply_alter(store, &op);
+            return Ok(vec![op]);
+        }
+        AlterAction::DropColumn { name, .. } if t.schema.column_index(name).is_some() => {
+            ops = crate::fk::drop_column_dependents(store, table, name)?;
+        }
+        AlterAction::RenameTable { to } if store.has_table(to) || store.has_view(to) => {
+            return Err(EngineError::sql(format!(
+                "relation \"{to}\" already exists"
+            )));
+        }
+        _ => {}
+    }
+    let t = store.table(table).expect("table checked above");
     let op = match action {
         AlterAction::AddColumn(spec) => {
             if t.schema.column_index(&spec.name).is_some() {
@@ -397,11 +463,21 @@ fn alter(store: &mut Store, table: &str, action: &AlterAction) -> Result<Vec<Wal
                 column: name.clone(),
             }
         }
-        AlterAction::RenameColumn { from, to } => WalOp::AlterRenameColumn {
-            table: table.to_string(),
-            from: from.clone(),
-            to: to.clone(),
-        },
+        AlterAction::RenameColumn { from, to } => {
+            if t.schema.column_index(from).is_none() {
+                return Err(EngineError::sql(format!("no such column: {table}.{from}")));
+            }
+            if !from.eq_ignore_ascii_case(to) && t.schema.column_index(to).is_some() {
+                return Err(EngineError::sql(format!(
+                    "column {to} already exists in {table}"
+                )));
+            }
+            WalOp::AlterRenameColumn {
+                table: table.to_string(),
+                from: from.clone(),
+                to: to.clone(),
+            }
+        }
         AlterAction::RenameTable { to } => WalOp::AlterRenameTable {
             table: table.to_string(),
             to: to.clone(),
@@ -410,68 +486,192 @@ fn alter(store: &mut Store, table: &str, action: &AlterAction) -> Result<Vec<Wal
             table: table.to_string(),
             enabled: *enabled,
         },
+        AlterAction::AddForeignKey(_) | AlterAction::DropConstraint { .. } => {
+            unreachable!("handled above")
+        }
     };
+    for o in &ops {
+        crate::db::apply_alter(store, o);
+    }
     crate::db::apply_alter(store, &op);
-    Ok(vec![op])
+    ops.push(op);
+    // `ADD COLUMN c … REFERENCES p` also adds the constraint (the new column
+    // holds only its default, which is validated like any existing row).
+    if let AlterAction::AddColumn(spec) = action {
+        if let Some((ft, fc)) = &spec.references {
+            let fspec = ForeignKeySpec {
+                name: None,
+                columns: vec![spec.name.clone()],
+                foreign_table: ft.clone(),
+                foreign_columns: fc.iter().cloned().collect(),
+                on_delete: spec.ref_actions.0,
+                on_update: spec.ref_actions.1,
+            };
+            let schema = store.table(table).expect("table exists").schema.clone();
+            let fk = resolve_one_fk(store, table, &schema.columns, &schema.foreign_keys, &fspec)?;
+            crate::fk::validate_existing(store, table, &fk)?;
+            let op = WalOp::AddForeignKey {
+                table: table.to_string(),
+                fk,
+            };
+            crate::db::apply_alter(store, &op);
+            ops.push(op);
+        }
+    }
+    Ok(ops)
 }
 
 /// Resolve parsed foreign keys into catalog form: default the referenced
-/// columns to the referenced table's primary key, validate the column counts
-/// agree, and synthesize a `<table>_<cols>_fkey` name when none was declared.
+/// columns to the referenced table's primary key, validate the columns exist on
+/// both sides, that the referenced columns form a primary key / `UNIQUE` set
+/// (Postgres 42830), and synthesize a `<table>_<cols>_fkey` name when none was
+/// declared.
 fn resolve_foreign_keys(
     store: &Store,
     table: &str,
     local_columns: &[Column],
     specs: &[ForeignKeySpec],
 ) -> Result<Vec<ForeignKey>> {
-    // The primary-key column(s) of a referenced table — looked up in the
-    // store, or among the columns being created for a self-reference.
-    let referenced_pk = |ft: &str| -> Option<Vec<String>> {
-        let pk_of = |cols: &[Column]| -> Vec<String> {
-            cols.iter()
-                .filter(|c| c.primary_key)
-                .map(|c| c.name.clone())
-                .collect()
-        };
-        let pk = if ft.eq_ignore_ascii_case(table) {
-            pk_of(local_columns)
-        } else {
-            pk_of(&store.table(ft)?.schema.columns)
-        };
-        (!pk.is_empty()).then_some(pk)
-    };
-
-    let mut out = Vec::with_capacity(specs.len());
+    let mut out: Vec<ForeignKey> = Vec::with_capacity(specs.len());
     for fk in specs {
-        let foreign_columns = if fk.foreign_columns.is_empty() {
-            referenced_pk(&fk.foreign_table).ok_or_else(|| {
-                EngineError::sql(format!(
-                    "foreign key on {table} references {} which has no known primary key",
-                    fk.foreign_table
-                ))
-            })?
-        } else {
-            fk.foreign_columns.clone()
-        };
-        if foreign_columns.len() != fk.columns.len() {
-            return Err(EngineError::sql(format!(
-                "foreign key on {table}: {} local column(s) reference {} column(s)",
-                fk.columns.len(),
-                foreign_columns.len()
-            )));
-        }
-        let name = fk
-            .name
-            .clone()
-            .unwrap_or_else(|| format!("{table}_{}_fkey", fk.columns.join("_")));
-        out.push(ForeignKey {
-            name,
-            columns: fk.columns.clone(),
-            foreign_table: fk.foreign_table.clone(),
-            foreign_columns,
-        });
+        let resolved = resolve_one_fk(store, table, local_columns, &out, fk)?;
+        out.push(resolved);
     }
     Ok(out)
+}
+
+/// Resolve and validate one foreign key of `table` (whose columns are
+/// `local_columns`; `existing` are its already-declared FKs, for name clashes).
+/// A self-reference resolves against `local_columns` (the table may not exist yet).
+fn resolve_one_fk(
+    store: &Store,
+    table: &str,
+    local_columns: &[Column],
+    existing: &[ForeignKey],
+    fk: &ForeignKeySpec,
+) -> Result<ForeignKey> {
+    let self_ref = fk.foreign_table.eq_ignore_ascii_case(table);
+    // The referenced table's (columns, unique key sets).
+    let (ref_cols, ref_uniques): (Vec<Column>, Vec<Vec<String>>) = if self_ref {
+        let mut sets: Vec<Vec<String>> = Vec::new();
+        let pk: Vec<String> = local_columns
+            .iter()
+            .filter(|c| c.primary_key)
+            .map(|c| c.name.clone())
+            .collect();
+        if !pk.is_empty() {
+            sets.push(pk);
+        }
+        sets.extend(
+            local_columns
+                .iter()
+                .filter(|c| c.unique)
+                .map(|c| vec![c.name.clone()]),
+        );
+        if let Some(t) = store.table(table) {
+            sets.extend(t.schema.uniques.iter().cloned());
+        }
+        (local_columns.to_vec(), sets)
+    } else {
+        let t = store.table(&fk.foreign_table).ok_or_else(|| {
+            EngineError::sql(format!(
+                "foreign key on {table} references relation \"{}\" which does not exist",
+                fk.foreign_table
+            ))
+        })?;
+        let sets = t
+            .schema
+            .unique_sets()
+            .into_iter()
+            .map(|s| {
+                s.into_iter()
+                    .map(|i| t.schema.columns[i].name.clone())
+                    .collect()
+            })
+            .collect();
+        (t.schema.columns.clone(), sets)
+    };
+    let foreign_columns = if fk.foreign_columns.is_empty() {
+        let pk: Vec<String> = ref_cols
+            .iter()
+            .filter(|c| c.primary_key)
+            .map(|c| c.name.clone())
+            .collect();
+        if pk.is_empty() {
+            return Err(EngineError::sql(format!(
+                "foreign key on {table} references {} which has no known primary key",
+                fk.foreign_table
+            )));
+        }
+        pk
+    } else {
+        fk.foreign_columns.clone()
+    };
+    if foreign_columns.len() != fk.columns.len() {
+        return Err(EngineError::sql(format!(
+            "foreign key on {table}: {} local column(s) reference {} column(s)",
+            fk.columns.len(),
+            foreign_columns.len()
+        )));
+    }
+    let has = |cols: &[Column], n: &str| cols.iter().any(|c| c.name.eq_ignore_ascii_case(n));
+    for c in &fk.columns {
+        if !has(local_columns, c) {
+            return Err(EngineError::sql(format!(
+                "foreign key on {table} names unknown column {c}"
+            )));
+        }
+    }
+    for c in &foreign_columns {
+        if !has(&ref_cols, c) {
+            return Err(EngineError::sql(format!(
+                "foreign key on {table} references unknown column {}.{c}",
+                fk.foreign_table
+            )));
+        }
+    }
+    // Postgres 42830: the referenced columns must be a PRIMARY KEY or UNIQUE set.
+    let same_set = |set: &[String]| {
+        set.len() == foreign_columns.len()
+            && set
+                .iter()
+                .all(|a| foreign_columns.iter().any(|b| a.eq_ignore_ascii_case(b)))
+    };
+    if !ref_uniques.iter().any(|s| same_set(s)) {
+        return Err(EngineError::sql(format!(
+            "there is no unique constraint matching given keys for referenced table \"{}\"",
+            fk.foreign_table
+        )));
+    }
+    let taken = |n: &str| existing.iter().any(|f| f.name.eq_ignore_ascii_case(n));
+    let name = match &fk.name {
+        Some(n) if taken(n) => {
+            return Err(EngineError::sql(format!(
+                "constraint \"{n}\" for relation \"{table}\" already exists"
+            )));
+        }
+        Some(n) => n.clone(),
+        None => {
+            // Synthesize `<table>_<cols>_fkey`, suffixing a counter on a clash
+            // (two FKs over the same columns), like Postgres.
+            let base = format!("{table}_{}_fkey", fk.columns.join("_"));
+            let mut n = base.clone();
+            let mut i = 1;
+            while taken(&n) {
+                n = format!("{base}{i}");
+                i += 1;
+            }
+            n
+        }
+    };
+    Ok(ForeignKey {
+        name,
+        columns: fk.columns.clone(),
+        foreign_table: fk.foreign_table.clone(),
+        foreign_columns,
+        on_delete: fk.on_delete,
+        on_update: fk.on_update,
+    })
 }
 
 /// Whether registering view `new_name` with body `query` would create a cycle in

@@ -8,6 +8,11 @@
 //! C1 (durability after ack) and C4 (fencing) are unconditional gates: a backend
 //! that fails either is rejected outright, no matter how fast it is.
 //!
+//! C9 (#139) gates physical erasure: `purge_history` must replace the log prefix
+//! with the base image, erase every stored copy of the purged bytes (proven by
+//! `scan_for_bytes`), keep every record above the horizon at its LSN, refuse a
+//! stale fence, and survive reopen.
+//!
 //! Note for Phase 1: C7 exercises the *creation* semantics of branches (no base
 //! mutation, correct resolve, PITR bound). Full copy-on-write branch-write
 //! isolation is a Phase 4 concern (the trait has no per-branch write path yet).
@@ -47,6 +52,7 @@ pub fn run_conformance(make: &Factory) {
     batch_read_equivalence(make); // C6
     branch_isolation(make); // C7
     retention_safety(make); // C8
+    purge_erases_history(make); // C9
 }
 
 /// C1 · durability after ack — no ack-before-durable.
@@ -279,4 +285,116 @@ pub fn retention_safety(make: &Factory) {
     );
     block_on(s.get_page(PageId(5), block_on(s.durable_lsn()).unwrap()))
         .expect("C8: read at/above floor succeeds");
+}
+
+/// C9 · physical erasure (#139) — the purged prefix is gone from every stored
+/// artifact, the suffix is intact at its LSNs, the fence is enforced, and the
+/// result survives reopen and further appends gap-free.
+pub fn purge_erases_history(make: &Factory) {
+    let secret = b"c9-secret-alice@example.com";
+    let page_secret = b"c9-page-secret-bob@example.com";
+    let (h, kept, stale) = {
+        let s = make();
+        // Earlier checks may have left branches below the horizon; a purge
+        // refuses while one exists (it would read through erased history).
+        for b in block_on(s.list_branches()).unwrap() {
+            block_on(s.delete_branch(b.id)).unwrap();
+        }
+        let stale = acquire(&*s);
+        block_on(s.append_wal(&stale, &[WalRecord::new(secret.to_vec()), rec("c9-c")])).unwrap();
+        block_on(s.put_page(&stale, PageId(9_009), &padded(page_secret))).unwrap();
+        let h = block_on(s.append_wal(&stale, &[rec("c9-h")])).unwrap();
+        let kept = block_on(s.append_wal(&stale, &[rec("c9-kept")])).unwrap();
+        (h, kept, stale)
+    };
+
+    let s = make();
+    let t = acquire(&*s);
+    let base = [rec("c9-base-1"), rec("c9-base-2")];
+    assert!(
+        matches!(
+            block_on(s.purge_history(&stale, h, &base)),
+            Err(StorageError::Fenced { .. })
+        ),
+        "C9: a stale fence token cannot purge"
+    );
+    let before = block_on(s.scan_for_bytes(secret)).unwrap();
+    assert!(
+        !before.matches.is_empty(),
+        "C9: the secret is stored before purge"
+    );
+
+    let out = block_on(s.purge_history(&t, h, &base)).expect("C9: purge");
+    assert_eq!(out.horizon, h);
+    assert!(out.wal_records_erased >= 3, "C9: the prefix was erased");
+
+    let check = |s: &dyn Storage, phase: &str| {
+        assert_eq!(
+            block_on(s.pitr_floor()).unwrap(),
+            h,
+            "C9 {phase}: floor == horizon"
+        );
+        let entries = block_on(s.scan_wal(Lsn::ZERO)).unwrap();
+        assert_eq!(entries[0].lsn, Lsn(h.0 - 1), "C9 {phase}: base ends at h");
+        assert_eq!(entries[0].record.bytes, b"c9-base-1");
+        assert_eq!(entries[1].lsn, h);
+        assert_eq!(entries[1].record.bytes, b"c9-base-2");
+        let last = entries.last().unwrap();
+        assert_eq!(last.lsn, kept);
+        assert_eq!(last.record.bytes, b"c9-kept");
+        assert!(
+            entries.windows(2).all(|w| w[0].lsn < w[1].lsn),
+            "C9 {phase}: LSNs strictly increasing"
+        );
+        assert!(entries
+            .iter()
+            .all(|e| e.lsn > h || e.record.bytes.starts_with(b"c9-base")));
+        for needle in [&secret[..], &page_secret[..]] {
+            let scan = block_on(s.scan_for_bytes(needle)).unwrap();
+            assert!(scan.artifacts_scanned > 0);
+            assert!(
+                scan.matches.is_empty(),
+                "C9 {phase}: purged bytes still stored in {:?}",
+                scan.matches
+            );
+        }
+        assert!(
+            !block_on(s.scan_for_bytes(b"c9-kept"))
+                .unwrap()
+                .matches
+                .is_empty(),
+            "C9 {phase}: records above the horizon are still stored"
+        );
+        assert!(matches!(
+            block_on(s.get_page(PageId(9_009), kept)),
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(
+            matches!(
+                block_on(s.create_branch("too-old", Lsn(h.0 - 1))),
+                Err(StorageError::NotFound(_))
+            ),
+            "C9 {phase}: no branch / PITR target below the horizon"
+        );
+    };
+    check(&*s, "live");
+    assert!(
+        matches!(
+            block_on(s.purge_history(&t, Lsn(h.0 - 1), &base)),
+            Err(StorageError::Invalid(_))
+        ),
+        "C9: a horizon below the floor is refused"
+    );
+    block_on(s.purge_history(&t, h, &base)).expect("C9: re-purge at the floor is idempotent");
+    drop(s);
+
+    let s = make();
+    check(&*s, "reopen");
+    let t = acquire(&*s);
+    let next = block_on(s.append_wal(&t, &[rec("c9-after")])).unwrap();
+    assert_eq!(
+        next.0,
+        kept.0 + 1,
+        "C9: appends continue gap-free after a purge"
+    );
 }

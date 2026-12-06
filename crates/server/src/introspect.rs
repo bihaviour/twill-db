@@ -79,7 +79,8 @@ pub enum CatalogKind {
     /// `twill.catalog` — one row per column: `(tbl, col, typ, notnull, pk)`.
     Columns,
     /// `twill.relationships` — one row per foreign key:
-    /// `(tbl, name, cols, ftable, fcols)` (column lists comma-joined).
+    /// `(tbl, name, cols, ftable, fcols, on_delete, on_update)` (column lists
+    /// comma-joined; the actions are the SQL spellings, #133).
     Relationships,
     /// `twill.indexes` — one row per index (#134), from
     /// [`engine::Connection::indexes`]: `(tbl, name, method, uniq, pk, cons, def)`.
@@ -294,6 +295,8 @@ fn sql_type_name(ty: ColumnType) -> String {
         ColumnType::Text => "text".to_string(),
         ColumnType::Blob => "blob".to_string(),
         ColumnType::Vector(n) => format!("vector({n})"),
+        ColumnType::Numeric(Some((p, s))) => format!("numeric({p},{s})"),
+        ColumnType::Numeric(None) => "numeric".to_string(),
     }
 }
 
@@ -370,7 +373,9 @@ fn catalog_columns_rows(catalog: &[CatalogTable]) -> Canned {
 }
 
 /// `twill.relationships`: one row per foreign key, `(tbl, name, cols, ftable,
-/// fcols)`, with the local/foreign column lists comma-joined.
+/// fcols, on_delete, on_update)`, with the local/foreign column lists
+/// comma-joined. The two action columns (#133) are trailing and additive, so an
+/// older CLI that reads only the first five still works.
 fn catalog_relationships_rows(catalog: &[CatalogTable]) -> Canned {
     let mut rows = Vec::new();
     for t in catalog {
@@ -381,15 +386,25 @@ fn catalog_relationships_rows(catalog: &[CatalogTable]) -> Canned {
                 Value::Text(fk.columns.join(",")),
                 Value::Text(fk.foreign_table.clone()),
                 Value::Text(fk.foreign_columns.join(",")),
+                Value::Text(fk.on_delete.clone()),
+                Value::Text(fk.on_update.clone()),
             ]);
         }
     }
     let n = rows.len();
     Canned::Rows {
-        columns: ["tbl", "name", "cols", "ftable", "fcols"]
-            .iter()
-            .map(|c| c.to_string())
-            .collect(),
+        columns: [
+            "tbl",
+            "name",
+            "cols",
+            "ftable",
+            "fcols",
+            "on_delete",
+            "on_update",
+        ]
+        .iter()
+        .map(|c| c.to_string())
+        .collect(),
         oids: vec![],
         rows,
         tag: format!("SELECT {n}"),
